@@ -601,6 +601,13 @@ async fn logged_time_is_read_back() {
     reply_json(
         &server,
         "GET",
+        "/time_entries.json",
+        json!({"time_entries": [], "total_count": 0}),
+    )
+    .await;
+    reply_json(
+        &server,
+        "GET",
         "/time_entries/300.json",
         json!({"time_entry": {
             "id": 300, "issue": {"id": 14136}, "hours": 1.5, "activity": {"id": 9},
@@ -661,6 +668,52 @@ async fn a_lost_time_entry_without_a_match_is_unknown() {
         "{text}"
     );
     assert!(text.contains("- time entry: not applied"), "{text}");
+}
+
+/// The morning's identical entry must not pass for the one this call lost.
+#[tokio::test]
+async fn an_identical_earlier_entry_does_not_verify_a_lost_one() {
+    let server = MockServer::start().await;
+    redmine_lists(&server).await;
+    reply_json(
+        &server,
+        "GET",
+        "/enumerations/time_entry_activities.json",
+        json!({"time_entry_activities": [{"id": 9, "name": "Dev"}]}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/time_entries.json"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/time_entries.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "time_entries": [{
+                "id": 250, "issue": {"id": 14136}, "hours": 1.0, "activity": {"id": 9},
+                "spent_on": "2026-12-14", "comments": ""
+            }],
+            "total_count": 1
+        })))
+        .mount(&server)
+        .await;
+
+    let (failed, text) = call(
+        &client("redmine", &server),
+        "redmine_write",
+        json!({"op": "log_time", "id": 14136, "hours": 1, "activity": "Dev", "spent_on": "2026-12-14"}),
+    )
+    .await;
+
+    assert!(failed, "{text}");
+    assert!(
+        text.starts_with("OUTCOME UNKNOWN: log 1 h (Dev) on #14136"),
+        "{text}"
+    );
+    assert!(text.contains("may or may not have been applied"), "{text}");
+    assert_eq!(writes(&server).await, 1, "no automatic retry");
 }
 
 #[tokio::test]

@@ -9,6 +9,8 @@ use std::time::Duration;
 /// A replica can lag: one more re-read after this delay before concluding.
 const REREAD_DELAY: Duration = Duration::from_secs(1);
 const DO_NOT_REPORT: &str = "Do not report this change as done.";
+const UNVERIFIED: &str = "UNVERIFIED — it may or may not have been applied; check the remote \
+                          state before any retry, which could apply it twice.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
@@ -100,7 +102,8 @@ where
         Err(error) => {
             let cause = transport.map(|t| format!(" ({t})")).unwrap_or_default();
             return Err(anyhow!(
-                "OUTCOME UNKNOWN: {what}{cause}; the re-read failed: {error:#}. {DO_NOT_REPORT}"
+                "OUTCOME UNKNOWN: {what}{cause}; the re-read failed: {error:#}. {UNVERIFIED} \
+                 {DO_NOT_REPORT}"
             ));
         }
     };
@@ -116,7 +119,7 @@ where
         ));
     }
     let verdict = match (&transport, applied) {
-        (Some(t), _) => format!("OUTCOME UNKNOWN: {what} ({t})"),
+        (Some(t), _) => format!("OUTCOME UNKNOWN: {what} ({t}). {UNVERIFIED}"),
         (None, 0) => format!("NOT APPLIED: {what}"),
         (None, _) => format!("PARTIALLY APPLIED: {what}"),
     };

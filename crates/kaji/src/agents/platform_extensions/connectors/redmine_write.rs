@@ -404,6 +404,21 @@ fn spent_on_of(params: &Params) -> Result<String> {
     }
 }
 
+/// Redmine's largest page: with more entries than this on one issue and day,
+/// the earlier ids are not all known.
+const SAME_DAY_LIMIT: u32 = 100;
+
+/// The ids of a same-day listing, or `None` when the page does not hold them all.
+fn listed_ids(list: &Value) -> Option<Vec<String>> {
+    let entries = items(list, "/time_entries");
+    let total = list
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(entries.len() as u64);
+    (total <= entries.len() as u64)
+        .then(|| entries.iter().map(|entry| scalar(entry, "/id")).collect())
+}
+
 struct TimeRequest<'a> {
     issue: &'a str,
     hours: f64,
@@ -411,9 +426,22 @@ struct TimeRequest<'a> {
     spent_on: &'a str,
     comments: &'a str,
     my_id: &'a str,
+    /// Ids of this user's entries on that issue and day before the write;
+    /// `None` when they could not all be listed.
+    earlier: Option<Vec<String>>,
 }
 
 impl TimeRequest<'_> {
+    fn same_day_query(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("issue_id", self.issue.to_owned()),
+            ("user_id", self.my_id.to_owned()),
+            ("from", self.spent_on.to_owned()),
+            ("to", self.spent_on.to_owned()),
+            ("limit", SAME_DAY_LIMIT.to_string()),
+        ]
+    }
+
     fn checks(&self, entry: &Value) -> Vec<Check> {
         let hours = entry.get("hours").and_then(Value::as_f64);
         vec![
@@ -454,6 +482,20 @@ async fn log_time(target: &Target<'_>, params: &Params) -> Result<String> {
         required(&params.activity, TOOL, op, "activity")?,
     )?;
     let my_id = target.my_id().await?;
+    let issue = id.to_string();
+    let mut request = TimeRequest {
+        issue: &issue,
+        hours,
+        activity_id: &activity_id,
+        spent_on: &spent_on,
+        comments: &comments,
+        my_id: &my_id,
+        earlier: None,
+    };
+    let earlier = target
+        .read(&["time_entries.json"], &request.same_day_query())
+        .await?;
+    request.earlier = listed_ids(&earlier);
 
     let body = json!({"time_entry": {
         "issue_id": id,
@@ -470,15 +512,6 @@ async fn log_time(target: &Target<'_>, params: &Params) -> Result<String> {
         .map(|reply| scalar(reply, "/time_entry/id"))
         .filter(|id| !id.is_empty());
 
-    let issue = id.to_string();
-    let request = TimeRequest {
-        issue: &issue,
-        hours,
-        activity_id: &activity_id,
-        spent_on: &spent_on,
-        comments: &comments,
-        my_id: &my_id,
-    };
     let what = match &entry_id {
         Some(entry) => format!("log {hours} h ({activity_name}) on #{id}, time entry {entry}"),
         None => format!("log {hours} h ({activity_name}) on #{id}"),
@@ -490,8 +523,9 @@ async fn log_time(target: &Target<'_>, params: &Params) -> Result<String> {
     .await
 }
 
-/// Re-reads the new entry; when its id was lost with the answer, looks for an
-/// exact match so a retry by the model does not log the time twice.
+/// Re-reads the new entry. When its id was lost with the answer, only an exact
+/// match that did not exist before the write counts: an identical earlier
+/// entry proves nothing.
 async fn reread_time(
     target: &Target<'_>,
     entry_id: Option<&str>,
@@ -502,24 +536,23 @@ async fn reread_time(
         let document = target.read(&["time_entries", file.as_str()], &[]).await?;
         return Ok(request.checks(document.get("time_entry").unwrap_or(&Value::Null)));
     }
+    let Some(earlier) = &request.earlier else {
+        return Ok(vec![Check::new(
+            "time entry",
+            "logged",
+            "cannot tell: too many entries that day to list the earlier ones",
+        )]);
+    };
     let list = target
-        .read(
-            &["time_entries.json"],
-            &[
-                ("issue_id", request.issue.to_owned()),
-                ("user_id", request.my_id.to_owned()),
-                ("from", request.spent_on.to_owned()),
-                ("to", request.spent_on.to_owned()),
-            ],
-        )
+        .read(&["time_entries.json"], &request.same_day_query())
         .await?;
     Ok(
         match items(&list, "/time_entries")
             .iter()
-            .find(|entry| request.matches(entry))
+            .find(|entry| !earlier.contains(&scalar(entry, "/id")) && request.matches(entry))
         {
             Some(entry) => request.checks(entry),
-            None => vec![Check::new("time entry", "logged", "not found")],
+            None => vec![Check::new("time entry", "logged", "no new entry found")],
         },
     )
 }
