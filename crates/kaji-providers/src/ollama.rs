@@ -1,6 +1,6 @@
 use super::api_client::ApiClient;
 use super::base::{ConfigKey, MessageStream, Provider, ProviderMetadata};
-use super::openai_compatible::handle_status;
+use super::openai_compatible::{handle_status, send_streaming, FirstByteTimeout, StreamBody};
 use super::retry::{ProviderRetry, RetryConfig};
 use crate::api_client::{AuthMethod, TlsConfig};
 use crate::base::ProviderDescriptor;
@@ -243,7 +243,7 @@ fn apply_ollama_options(payload: &mut Value, options: &OllamaOptions, model_conf
     if let Some(obj) = payload.as_object_mut() {
         // Gate stream_options behind OLLAMA_STREAM_USAGE (default: true).
         // Older Ollama builds that don't support stream_options may stall before
-        // emitting any SSE data. take_first_line() now bounds that stall to
+        // emitting any SSE data. The first-byte bound in stream() caps that stall at
         // OLLAMA_FIRST_BYTE_TIMEOUT (~45s, retried) instead of the 600s client
         // timeout, but users on older builds should still set
         // OLLAMA_STREAM_USAGE=false to avoid burning through retries.
@@ -428,32 +428,32 @@ impl Provider for OllamaProvider {
         apply_ollama_options(&mut payload, &self.options, model_config);
         let mut log = start_log(model_config, &payload)?;
 
-        let first_byte_timeout = self.options.first_byte_timeout_secs;
-        let (first_line, lines) = self
-            .with_retry(|| async {
-                let resp = self
-                    .api_client
-                    .request("v1/chat/completions")
-                    .model_headers(model_config)?
-                    .streaming(true)
-                    .response_post(&payload)
-                    .await?;
-                let resp = handle_status(resp).await?;
-
-                let byte_stream = resp.bytes_stream().map_err(std::io::Error::other);
-                let stream_reader = StreamReader::new(byte_stream);
-                let framed = FramedRead::new(stream_reader, LinesCodec::new()).map_err(Error::from);
-                take_first_line(Box::pin(framed), first_byte_timeout).await
+        let first_byte_timeout = FirstByteTimeout {
+            duration: Duration::from_secs(self.options.first_byte_timeout_secs),
+            advice: "If this keeps happening, try increasing OLLAMA_FIRST_BYTE_TIMEOUT; on older \
+                     Ollama builds that don't support stream_options, set OLLAMA_STREAM_USAGE=false.",
+        };
+        let response = self
+            .with_retry(|| {
+                send_streaming(first_byte_timeout, async {
+                    let resp = self
+                        .api_client
+                        .request("v1/chat/completions")
+                        .model_headers(model_config)?
+                        .streaming(true)
+                        .response_post(&payload)
+                        .await?;
+                    handle_status(resp).await
+                })
             })
             .await
             .inspect_err(|e| {
                 let _ = log.error(e);
             })?;
 
-        let lines: LineStream = match first_line {
-            Some(line) => Box::pin(futures::stream::iter([Ok(line)]).chain(lines)),
-            None => lines,
-        };
+        let stream_reader = StreamReader::new(StreamBody::from(response).into_bytes_stream());
+        let lines: LineStream =
+            Box::pin(FramedRead::new(stream_reader, LinesCodec::new()).map_err(Error::from));
         stream_ollama(lines, self.options.chunk_timeout_secs, log)
     }
 
@@ -497,29 +497,6 @@ pub const OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS: u64 = 45;
 
 type LineStream = Pin<Box<dyn Stream<Item = anyhow::Result<String>> + Send>>;
 
-/// Bounds the wait for the first SSE line of an Ollama streaming response.
-/// Runs inside the retried closure in `stream()` so that a connection that
-/// never delivers data (zombie pooled connection, load balancer routing to a
-/// dead backend) is retried on a fresh connection instead of hanging until
-/// the 600s client timeout.
-async fn take_first_line(
-    mut lines: LineStream,
-    timeout_secs: u64,
-) -> Result<(Option<String>, LineStream), ProviderError> {
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), lines.next()).await {
-        Ok(Some(Ok(line))) => Ok((Some(line), lines)),
-        Ok(Some(Err(e))) => Err(ProviderError::NetworkError(format!(
-            "Connection closed before receiving any SSE data: {e}"
-        ))),
-        Ok(None) => Ok((None, lines)),
-        Err(_) => Err(ProviderError::NetworkError(format!(
-            "no SSE data received within {timeout_secs}s. If this keeps happening, try \
-             increasing OLLAMA_FIRST_BYTE_TIMEOUT; on older Ollama builds that don't support \
-             stream_options, set OLLAMA_STREAM_USAGE=false."
-        ))),
-    }
-}
-
 /// Wraps a line stream with a per-item timeout at the raw SSE level.
 /// This detects dead connections without false-positive stalls during long
 /// tool-call generations where response_to_streaming_message_ollama buffers.
@@ -530,14 +507,6 @@ fn with_line_timeout(
     let timeout = Duration::from_secs(timeout_secs);
     Box::pin(try_stream! {
         let mut stream = stream;
-
-        // The first item was already prefetched by take_first_line() under the
-        // first-byte timeout before this stream was built, so this read
-        // resolves immediately rather than waiting on the network.
-        match stream.next().await {
-            Some(first_item) => yield first_item?,
-            None => return,
-        }
         loop {
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(item)) => yield item?,
@@ -811,58 +780,44 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn take_first_line_times_out_when_no_data_arrives() {
-        let lines: LineStream = Box::pin(futures::stream::pending());
-
-        match take_first_line(lines, 5).await {
-            Err(ProviderError::NetworkError(message)) => {
-                assert!(
-                    message.contains("OLLAMA_FIRST_BYTE_TIMEOUT"),
-                    "message should mention OLLAMA_FIRST_BYTE_TIMEOUT: {message}"
-                );
-            }
-            Err(other) => panic!("expected NetworkError, got {other:?}"),
-            Ok(_) => panic!("expected timeout to produce an error"),
-        }
-    }
-
+    /// A server that never sends its headers is abandoned after the first-byte
+    /// timeout and retried. The bound used to start only once headers arrived,
+    /// so the first attempt waited out the whole client timeout.
     #[tokio::test]
-    async fn take_first_line_returns_first_line_and_remaining_stream_in_order() {
-        let lines: LineStream = Box::pin(futures::stream::iter([
-            Ok("a".to_string()),
-            Ok("b".to_string()),
-        ]));
+    async fn a_server_that_never_sends_headers_is_retried_after_the_first_byte_timeout() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let (first, mut rest) = take_first_line(lines, 5).await.unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3600)))
+            .mount(&server)
+            .await;
+        let api_client = ApiClient::new_with_tls(server.uri(), AuthMethod::NoAuth, None).unwrap();
+        let provider = OllamaProviderBuilder::new(api_client)
+            .options(OllamaOptions {
+                first_byte_timeout_secs: 1,
+                ..OllamaOptions::default()
+            })
+            .build();
 
-        assert_eq!(first, Some("a".to_string()));
-        assert_eq!(rest.next().await.unwrap().unwrap(), "b");
-        assert!(rest.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn take_first_line_returns_none_for_empty_stream() {
-        let lines: LineStream = Box::pin(futures::stream::empty());
-
-        let (first, mut rest) = take_first_line(lines, 5).await.unwrap();
-
-        assert!(first.is_none());
-        assert!(rest.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn take_first_line_returns_network_error_when_first_item_errs() {
-        let lines: LineStream = Box::pin(futures::stream::iter([Err(anyhow::anyhow!(
-            "connection reset"
-        ))]));
-
-        match take_first_line(lines, 5).await {
-            Err(err) => assert!(
-                matches!(err, ProviderError::NetworkError(_)),
-                "expected NetworkError, got {err:?}"
+        let still_waiting = tokio::time::timeout(
+            Duration::from_secs(6),
+            provider.stream(
+                &ModelConfig::new("m"),
+                "system",
+                &[Message::user().with_text("hi")],
+                &[],
             ),
-            Ok(_) => panic!("expected first-item error to surface"),
-        }
+        )
+        .await
+        .is_err();
+
+        let attempts = server.received_requests().await.unwrap().len();
+        assert!(
+            still_waiting && attempts >= 2,
+            "expected the silent attempt to be retried, got {attempts} request(s)"
+        );
     }
 }

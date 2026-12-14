@@ -242,12 +242,26 @@ pub use super::http_status::handle_response as handle_response_openai_compat;
 /// timeout. Once data flows, the response is no longer bound by it.
 pub const DEFAULT_FIRST_BYTE_TIMEOUT_SECS: u64 = 60;
 
-pub fn first_byte_timeout() -> Duration {
-    std::env::var("KAJI_FIRST_BYTE_TIMEOUT")
+/// How long a streaming request may stay silent, and what to tell the user
+/// when it does.
+#[derive(Clone, Copy, Debug)]
+pub struct FirstByteTimeout {
+    pub duration: Duration,
+    pub advice: &'static str,
+}
+
+/// `KAJI_FIRST_BYTE_TIMEOUT` (seconds), shared by every streaming provider
+/// without a setting of its own.
+pub fn first_byte_timeout() -> FirstByteTimeout {
+    let secs = std::env::var("KAJI_FIRST_BYTE_TIMEOUT")
         .ok()
         .and_then(|value| value.parse().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(DEFAULT_FIRST_BYTE_TIMEOUT_SECS))
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_FIRST_BYTE_TIMEOUT_SECS);
+    FirstByteTimeout {
+        duration: Duration::from_secs(secs),
+        advice: "Set KAJI_FIRST_BYTE_TIMEOUT (seconds) to wait longer.",
+    }
 }
 
 /// A streaming response whose first body chunk has already been read.
@@ -259,7 +273,7 @@ pub struct PrefetchedResponse {
 /// Sends a streaming request and waits for its first body chunk within
 /// `timeout`. A silent provider surfaces as a retryable network error.
 pub async fn send_streaming(
-    timeout: Duration,
+    timeout: FirstByteTimeout,
     request: impl Future<Output = Result<Response, ProviderError>>,
 ) -> Result<PrefetchedResponse, ProviderError> {
     let first_chunk = async {
@@ -274,20 +288,43 @@ pub async fn send_streaming(
             response,
         })
     };
-    tokio::time::timeout(timeout, first_chunk)
+    tokio::time::timeout(timeout.duration, first_chunk)
         .await
         .unwrap_or_else(|_| {
             Err(ProviderError::NetworkError(format!(
-                "The provider sent no response within {}s. Set KAJI_FIRST_BYTE_TIMEOUT \
-                 (seconds) to wait longer.",
-                timeout.as_secs()
+                "The provider sent no response within {}s. {}",
+                timeout.duration.as_secs(),
+                timeout.advice
             )))
         })
 }
 
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+/// The retried send of a streaming request, each attempt bounded by
+/// `KAJI_FIRST_BYTE_TIMEOUT`.
+pub async fn retry_streaming<P, F, Fut>(
+    provider: &P,
+    send: F,
+) -> Result<PrefetchedResponse, ProviderError>
+where
+    P: ProviderRetry + Sync,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Response, ProviderError>> + Send,
+{
+    let timeout = first_byte_timeout();
+    provider
+        .with_retry(|| send_streaming(timeout, send()))
+        .await
+}
+
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 pub struct StreamBody(ByteStream);
+
+impl StreamBody {
+    pub fn into_bytes_stream(self) -> ByteStream {
+        self.0
+    }
+}
 
 impl From<Response> for StreamBody {
     fn from(response: Response) -> Self {
@@ -364,11 +401,18 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
+    fn timeout_of(secs: u64) -> FirstByteTimeout {
+        FirstByteTimeout {
+            duration: Duration::from_secs(secs),
+            ..first_byte_timeout()
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_provider_that_never_answers_fails_after_the_first_byte_timeout() {
         let silent = std::future::pending::<Result<Response, ProviderError>>();
 
-        match send_streaming(Duration::from_secs(5), silent).await {
+        match send_streaming(timeout_of(5), silent).await {
             Err(ProviderError::NetworkError(message)) => {
                 assert!(message.contains("no response within 5s"), "{message}");
                 assert!(message.contains("KAJI_FIRST_BYTE_TIMEOUT"), "{message}");
@@ -391,9 +435,7 @@ mod tests {
                 .map_err(|e| ProviderError::NetworkError(e.to_string()))
         };
 
-        let prefetched = send_streaming(Duration::from_secs(5), request)
-            .await
-            .unwrap();
+        let prefetched = send_streaming(timeout_of(5), request).await.unwrap();
         let body: Vec<Bytes> = StreamBody::from(prefetched).0.try_collect().await.unwrap();
 
         assert_eq!(body.concat(), b"data: first\n");

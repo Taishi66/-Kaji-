@@ -1,3 +1,4 @@
+use super::openai_compatible::retry_streaming;
 use crate::formats::openai::{
     extract_reasoning_effort, is_openai_responses_model, openai_reasoning_effort_for_thinking,
 };
@@ -28,7 +29,6 @@ use crate::openai_compatible::{
     stream_responses_compat,
 };
 use crate::request_log::{start_log, LoggerHandleExt};
-use crate::retry::ProviderRetry;
 use crate::retry::{
     RetryConfig, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_INITIAL_RETRY_INTERVAL_MS,
     DEFAULT_MAX_RETRIES, DEFAULT_MAX_RETRY_INTERVAL_MS,
@@ -594,22 +594,21 @@ impl Provider for DatabricksProvider {
 
             let mut log = start_log(model_config, &payload)?;
 
-            let response = self
-                .with_retry(|| async {
-                    let payload_clone = payload.clone();
-                    let resp = self
-                        .api_client
-                        .request(&path)
-                        .model_headers(model_config)?
-                        .streaming(true)
-                        .response_post(&payload_clone)
-                        .await?;
-                    handle_status(resp).await
-                })
-                .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
-                })?;
+            let response = retry_streaming(self, || async {
+                let payload_clone = payload.clone();
+                let resp = self
+                    .api_client
+                    .request(&path)
+                    .model_headers(model_config)?
+                    .streaming(true)
+                    .response_post(&payload_clone)
+                    .await?;
+                handle_status(resp).await
+            })
+            .await
+            .inspect_err(|e| {
+                let _ = log.error(e);
+            })?;
 
             stream_responses_compat(response, log)
         } else {
@@ -661,33 +660,32 @@ impl Provider for DatabricksProvider {
             }
 
             let mut log = start_log(model_config, &payload)?;
-            let response = self
-                .with_retry(|| async {
-                    let resp = self
-                        .api_client
-                        .request(&path)
-                        .model_headers(model_config)?
-                        .streaming(true)
-                        .response_post(&payload)
-                        .await?;
-                    if !resp.status().is_success() {
-                        let status = resp.status();
-                        let url = sanitize_url(resp.url().as_str());
-                        let error_text = crate::http_status::read_error_body(resp)
-                            .await
-                            .unwrap_or_default();
+            let response = retry_streaming(self, || async {
+                let resp = self
+                    .api_client
+                    .request(&path)
+                    .model_headers(model_config)?
+                    .streaming(true)
+                    .response_post(&payload)
+                    .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let url = sanitize_url(resp.url().as_str());
+                    let error_text = crate::http_status::read_error_body(resp)
+                        .await
+                        .unwrap_or_default();
 
-                        let json_payload = serde_json::from_str::<Value>(&error_text).ok();
-                        return Err(map_http_error_to_provider_error(status, json_payload, &url));
-                    }
-                    Ok(resp)
-                })
-                .await;
+                    let json_payload = serde_json::from_str::<Value>(&error_text).ok();
+                    return Err(map_http_error_to_provider_error(status, json_payload, &url));
+                }
+                Ok(resp)
+            })
+            .await;
 
             let response = match response {
                 Err(e) if e.to_string().contains("stream_options") => {
                     payload.as_object_mut().unwrap().remove("stream_options");
-                    self.with_retry(|| async {
+                    retry_streaming(self, || async {
                         let resp = self
                             .api_client
                             .request(&path)

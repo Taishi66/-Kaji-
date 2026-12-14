@@ -1,7 +1,6 @@
 use super::api_client::{ApiClient, AuthMethod};
 use super::base::{ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata};
 use super::openai_compatible::{handle_status, stream_openai_compat};
-use super::retry::ProviderRetry;
 use crate::conversation::message::Message;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -10,6 +9,7 @@ use kaji_providers::errors::ProviderError;
 use kaji_providers::formats::openai::create_request;
 use kaji_providers::images::ImageFormat;
 use kaji_providers::model::ModelConfig;
+use kaji_providers::openai_compatible::retry_streaming;
 use kaji_providers::request_log::{start_log, LoggerHandleExt};
 use rmcp::model::Tool;
 
@@ -192,21 +192,20 @@ impl Provider for NanoGptProvider {
 
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async {
-                let resp = self
-                    .api_client
-                    .request("chat/completions")
-                    .model_headers(model_config)?
-                    .streaming(true)
-                    .response_post(&payload)
-                    .await?;
-                handle_status(resp).await
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            let resp = self
+                .api_client
+                .request("chat/completions")
+                .model_headers(model_config)?
+                .streaming(true)
+                .response_post(&payload)
+                .await?;
+            handle_status(resp).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
         stream_openai_compat(response, log)
     }

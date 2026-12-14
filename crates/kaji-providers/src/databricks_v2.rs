@@ -1,3 +1,4 @@
+use super::openai_compatible::{retry_streaming, StreamBody};
 use crate::formats::anthropic::{AnthropicFormatOptions, ANTHROPIC_PROVIDER_NAME};
 use crate::formats::openai::{self, extract_reasoning_effort, is_openai_responses_model};
 use crate::images::ImageFormat;
@@ -7,7 +8,6 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use serde::Serialize;
 use serde_json::Value;
-use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::pin;
@@ -27,7 +27,6 @@ use crate::formats::openai_responses;
 use crate::model::ModelConfig;
 use crate::openai_compatible::{handle_status, stream_openai_compat, stream_responses_compat};
 use crate::request_log::{start_log, LoggerHandleExt};
-use crate::retry::ProviderRetry;
 use crate::retry::{
     RetryConfig, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_INITIAL_RETRY_INTERVAL_MS,
     DEFAULT_MAX_RETRIES, DEFAULT_MAX_RETRY_INTERVAL_MS,
@@ -201,21 +200,20 @@ impl DatabricksV2Provider {
         payload["stream"] = Value::Bool(true);
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async {
-                let resp = self
-                    .api_client
-                    .request("ai-gateway/openai/v1/responses")
-                    .model_headers(model_config)?
-                    .streaming(true)
-                    .response_post(&payload)
-                    .await?;
-                handle_status(resp).await
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            let resp = self
+                .api_client
+                .request("ai-gateway/openai/v1/responses")
+                .model_headers(model_config)?
+                .streaming(true)
+                .response_post(&payload)
+                .await?;
+            handle_status(resp).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
         stream_responses_compat(response, log)
     }
@@ -240,21 +238,20 @@ impl DatabricksV2Provider {
         }
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async {
-                let resp = self
-                    .api_client
-                    .request("ai-gateway/mlflow/v1/chat/completions")
-                    .model_headers(model_config)?
-                    .streaming(true)
-                    .response_post(&payload)
-                    .await?;
-                handle_status(resp).await
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            let resp = self
+                .api_client
+                .request("ai-gateway/mlflow/v1/chat/completions")
+                .model_headers(model_config)?
+                .streaming(true)
+                .response_post(&payload)
+                .await?;
+            handle_status(resp).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
         stream_openai_compat(response, log)
     }
@@ -277,23 +274,22 @@ impl DatabricksV2Provider {
         payload["stream"] = Value::Bool(true);
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async {
-                let resp = self
-                    .api_client
-                    .request("ai-gateway/anthropic/v1/messages")
-                    .model_headers(model_config)?
-                    .streaming(true)
-                    .response_post(&payload)
-                    .await?;
-                handle_status(resp).await
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            let resp = self
+                .api_client
+                .request("ai-gateway/anthropic/v1/messages")
+                .model_headers(model_config)?
+                .streaming(true)
+                .response_post(&payload)
+                .await?;
+            handle_status(resp).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = StreamBody::from(response).into_bytes_stream();
 
         Ok(Box::pin(try_stream! {
             let stream_reader = StreamReader::new(stream);

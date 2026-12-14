@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use reqwest::StatusCode;
 use serde_json::Value;
-use std::io;
 use tokio::pin;
 use tokio_util::io::StreamReader;
 
@@ -19,8 +18,7 @@ use super::formats::anthropic::{
     create_request_for_model, response_to_streaming_message, AnthropicFormatOptions,
     ANTHROPIC_PROVIDER_NAME,
 };
-use super::openai_compatible::handle_status;
-use super::retry::ProviderRetry;
+use super::openai_compatible::{handle_status, retry_streaming, StreamBody};
 use crate::conversation::message::Message;
 use crate::model::ModelConfig;
 use rmcp::model::Tool;
@@ -182,23 +180,22 @@ impl AnthropicProvider {
         )?;
         payload["stream"] = Value::Bool(true);
         let mut log = start_log(model_config, &payload)?;
-        let response = self
-            .with_retry(|| async {
-                handle_status(
-                    self.api_client
-                        .request("v1/messages")
-                        .model_headers(model_config)?
-                        .streaming(true)
-                        .response_post(&payload)
-                        .await?,
-                )
-                .await
-            })
+        let response = retry_streaming(self, || async {
+            handle_status(
+                self.api_client
+                    .request("v1/messages")
+                    .model_headers(model_config)?
+                    .streaming(true)
+                    .response_post(&payload)
+                    .await?,
+            )
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
+        let stream = StreamBody::from(response).into_bytes_stream();
         Ok(Box::pin(try_stream! {
             let reader = StreamReader::new(stream);
             let framed = tokio_util::codec::FramedRead::new(reader, tokio_util::codec::LinesCodec::new()).map_err(anyhow::Error::from);
@@ -492,6 +489,43 @@ mod tests {
             skip_canonical_filtering: false,
             format_options: AnthropicFormatOptions::default(),
         }
+    }
+
+    /// A provider that never sends its headers is abandoned after
+    /// `KAJI_FIRST_BYTE_TIMEOUT` and retried, instead of holding the first
+    /// attempt for the whole client timeout.
+    #[tokio::test]
+    async fn a_silent_server_is_retried_after_the_first_byte_timeout() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _env = env_lock::lock_env([("KAJI_FIRST_BYTE_TIMEOUT", Some("1"))]);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3600)))
+            .mount(&server)
+            .await;
+        let provider = make_provider_with_custom_models(&server.uri(), vec!["m".to_string()]);
+
+        let still_waiting = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.stream(
+                &ModelConfig::new("m"),
+                "system",
+                &[Message::user().with_text("hi")],
+                &[],
+            ),
+        )
+        .await
+        .is_err();
+
+        let attempts = server.received_requests().await.unwrap().len();
+        assert!(
+            still_waiting && attempts >= 2,
+            "expected the silent attempt to be retried, got {attempts} request(s)"
+        );
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ use kaji_providers::errors::ProviderError;
 use kaji_providers::formats::openai::extract_reasoning_effort;
 use kaji_providers::formats::openai_responses::create_responses_request;
 use kaji_providers::model::ModelConfig;
+use kaji_providers::openai_compatible::retry_streaming;
 use kaji_providers::request_log::{start_log, LoggerHandleExt};
 use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use rmcp::model::{object, CallToolRequestParams, ErrorCode, ErrorData, Tool};
@@ -789,12 +790,13 @@ impl Provider for BedrockProvider {
             payload["stream"] = Value::Bool(true);
             let mut log = start_log(model_config, &payload).map_err(anyhow::Error::from)?;
 
-            let response = self
-                .with_retry(|| self.post_mantle_streaming(session_id_opt, &payload))
-                .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
-                })?;
+            let response = retry_streaming(self, || {
+                self.post_mantle_streaming(session_id_opt, &payload)
+            })
+            .await
+            .inspect_err(|e| {
+                let _ = log.error(e);
+            })?;
 
             return stream_responses_compat(response, log);
         }

@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use kaji_providers::errors::ProviderError;
 use kaji_providers::formats::openai::is_openai_responses_model;
 use kaji_providers::images::ImageFormat;
+use kaji_providers::openai_compatible::retry_streaming;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -424,25 +425,24 @@ impl GithubCopilotProvider {
 
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async {
-                let mut payload_clone = payload.clone();
-                let resp = self
-                    .post(
-                        model_config,
-                        "responses",
-                        is_user_initiated,
-                        &mut payload_clone,
-                        has_images,
-                        true,
-                    )
-                    .await?;
-                handle_status(resp).await
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            let mut payload_clone = payload.clone();
+            let resp = self
+                .post(
+                    model_config,
+                    "responses",
+                    is_user_initiated,
+                    &mut payload_clone,
+                    has_images,
+                    true,
+                )
+                .await?;
+            handle_status(resp).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
         stream_responses_compat(response, log)
     }
@@ -472,25 +472,24 @@ impl GithubCopilotProvider {
             )?;
             let mut log = start_log(model_config, &payload)?;
 
-            let response = self
-                .with_retry(|| async {
-                    let mut payload_clone = payload.clone();
-                    let resp = self
-                        .post(
-                            model_config,
-                            "chat/completions",
-                            is_user_initiated,
-                            &mut payload_clone,
-                            has_images,
-                            true,
-                        )
-                        .await?;
-                    handle_status(resp).await
-                })
-                .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
-                })?;
+            let response = retry_streaming(self, || async {
+                let mut payload_clone = payload.clone();
+                let resp = self
+                    .post(
+                        model_config,
+                        "chat/completions",
+                        is_user_initiated,
+                        &mut payload_clone,
+                        has_images,
+                        true,
+                    )
+                    .await?;
+                handle_status(resp).await
+            })
+            .await
+            .inspect_err(|e| {
+                let _ = log.error(e);
+            })?;
 
             stream_openai_compat(response, log)
         } else {

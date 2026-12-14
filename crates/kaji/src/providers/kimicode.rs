@@ -5,11 +5,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use kaji_providers::formats::anthropic::{AnthropicFormatOptions, ANTHROPIC_PROVIDER_NAME};
+use kaji_providers::openai_compatible::{retry_streaming, StreamBody};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io;
 use std::time::Duration as StdDuration;
 use tokio::pin;
 use tokio_util::io::StreamReader;
@@ -26,7 +26,6 @@ use super::oauth_device_flow::{
     DeviceFlowTokens, RequestEncoding,
 };
 use super::openai_compatible::handle_status;
-use super::retry::ProviderRetry;
 use crate::conversation::message::Message;
 use futures::future::BoxFuture;
 use kaji_providers::errors::ProviderError;
@@ -439,17 +438,16 @@ impl Provider for KimiCodeProvider {
         let mut log = start_log(model_config, &payload)
             .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
 
-        let response = self
-            .with_retry(|| async {
-                let resp = self.post(&payload).await?;
-                handle_status(resp).await
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            let resp = self.post(&payload).await?;
+            handle_status(resp).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = StreamBody::from(response).into_bytes_stream();
 
         Ok(Box::pin(try_stream! {
             let stream_reader = StreamReader::new(stream);

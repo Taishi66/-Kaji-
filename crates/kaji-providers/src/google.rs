@@ -1,9 +1,9 @@
+use super::openai_compatible::{retry_streaming, StreamBody};
 use crate::api_client::{ApiClient, AuthMethod};
 use crate::base::MessageStream;
 use crate::conversation::message::Message;
 use crate::errors::ProviderError;
 use crate::openai_compatible::{handle_status, map_http_error_to_provider_error, sanitize_url};
-use crate::retry::ProviderRetry;
 
 use crate::base::{ConfigKey, Provider, ProviderMetadata};
 use crate::formats::google::{create_request_with_thinking_budget, response_to_streaming_message};
@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use rmcp::model::Tool;
 use serde_json::Value;
-use std::io;
 use tokio::pin;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -192,14 +191,15 @@ impl Provider for GoogleProvider {
         )?;
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async { self.post_stream(model_config, &payload).await })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            self.post_stream(model_config, &payload).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = StreamBody::from(response).into_bytes_stream();
 
         Ok(Box::pin(try_stream! {
             let stream_reader = StreamReader::new(stream);

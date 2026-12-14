@@ -4,7 +4,6 @@ use super::openai_compatible::{
     handle_response_openai_compat, handle_status, map_http_error_to_provider_error,
     stream_openai_compat,
 };
-use super::retry::ProviderRetry;
 use crate::config::signup_tetrate::TETRATE_DEFAULT_MODEL;
 use crate::conversation::message::Message;
 use anyhow::Result;
@@ -12,6 +11,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use kaji_providers::errors::ProviderError;
 use kaji_providers::images::ImageFormat;
+use kaji_providers::openai_compatible::retry_streaming;
 
 use kaji_providers::formats::openai::create_request;
 use kaji_providers::model::ModelConfig;
@@ -148,50 +148,49 @@ impl Provider for TetrateProvider {
 
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async {
-                let resp = self
-                    .api_client
-                    .request("v1/chat/completions")
-                    .model_headers(model_config)?
-                    .streaming(true)
-                    .response_post(&payload)
-                    .await?;
-                let resp = handle_status(resp)
+        let response = retry_streaming(self, || async {
+            let resp = self
+                .api_client
+                .request("v1/chat/completions")
+                .model_headers(model_config)?
+                .streaming(true)
+                .response_post(&payload)
+                .await?;
+            let resp = handle_status(resp)
+                .await
+                .map_err(Self::enrich_credits_error)?;
+
+            let is_json = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_ascii_lowercase())
+                .is_some_and(|v| v.contains("json"));
+
+            if is_json {
+                let body = kaji_providers::http_status::read_error_body(resp)
                     .await
-                    .map_err(Self::enrich_credits_error)?;
-
-                let is_json = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.to_ascii_lowercase())
-                    .is_some_and(|v| v.contains("json"));
-
-                if is_json {
-                    let body = kaji_providers::http_status::read_error_body(resp)
-                        .await
-                        .unwrap_or_default();
-                    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if payload.get("error").is_some() {
-                            return Err(Self::error_from_tetrate_error_payload(
-                                payload,
-                                "v1/chat/completions",
-                            ));
-                        }
+                    .unwrap_or_default();
+                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if payload.get("error").is_some() {
+                        return Err(Self::error_from_tetrate_error_payload(
+                            payload,
+                            "v1/chat/completions",
+                        ));
                     }
-
-                    return Err(ProviderError::ExecutionError(format!(
-                        "Expected streaming response but received non-streaming payload: {body}"
-                    )));
                 }
 
-                Ok(resp)
-            })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+                return Err(ProviderError::ExecutionError(format!(
+                    "Expected streaming response but received non-streaming payload: {body}"
+                )));
+            }
+
+            Ok(resp)
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
         stream_openai_compat(response, log)
     }

@@ -2,13 +2,13 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use kaji_providers::images::ImageFormat;
+use kaji_providers::openai_compatible::{retry_streaming, PrefetchedResponse};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::api_client::{ApiClient, AuthMethod};
 use super::base::{ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata};
 use super::openai_compatible::{handle_status, stream_openai_compat};
-use super::retry::ProviderRetry;
 use crate::conversation::message::Message;
 use crate::providers::formats::openrouter as openrouter_format;
 use kaji_providers::cache_semantics::{apply_chat_payload_breakpoints, CacheSemantics};
@@ -79,8 +79,8 @@ impl OpenRouterProvider {
         &self,
         model_config: &ModelConfig,
         payload: &Value,
-    ) -> Result<reqwest::Response, ProviderError> {
-        self.with_retry(|| async {
+    ) -> Result<PrefetchedResponse, ProviderError> {
+        retry_streaming(self, || async {
             let resp = self
                 .api_client
                 .request("api/v1/chat/completions")

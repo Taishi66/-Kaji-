@@ -7,7 +7,6 @@ use crate::providers::base::{
 };
 use crate::providers::openai_compatible::handle_status;
 use crate::providers::private_file::write_private_file;
-use crate::providers::retry::ProviderRetry;
 use anyhow::{anyhow, Result};
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -21,6 +20,7 @@ use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
 use kaji_providers::errors::ProviderError;
 use kaji_providers::formats::openai_responses::responses_api_to_streaming_message;
 use kaji_providers::model::ModelConfig;
+use kaji_providers::openai_compatible::{retry_streaming, StreamBody};
 use rmcp::model::{ContentBlock, Role, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1003,14 +1003,13 @@ impl Provider for ChatGptCodexProvider {
             .map_err(|e| ProviderError::ExecutionError(e.to_string()))?;
         payload["stream"] = serde_json::Value::Bool(true);
 
-        let response = self
-            .with_retry(|| async {
-                let payload_clone = payload.clone();
-                self.post_streaming(&payload_clone).await
-            })
-            .await?;
+        let response = retry_streaming(self, || async {
+            let payload_clone = payload.clone();
+            self.post_streaming(&payload_clone).await
+        })
+        .await?;
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = StreamBody::from(response).into_bytes_stream();
 
         Ok(Box::pin(try_stream! {
             let stream_reader = StreamReader::new(stream);

@@ -10,11 +10,11 @@ use crate::providers::google::GOOGLE_DOC_URL;
 use crate::providers::private_file::write_private_file;
 use kaji_providers::errors::ProviderError;
 use kaji_providers::model::ModelConfig;
+use kaji_providers::openai_compatible::{retry_streaming, StreamBody};
 use kaji_providers::request_log::{start_log, LoggerHandleExt};
 
 const GEMINI_OAUTH_DEFAULT_MODEL: &str = "gemini-3-flash-preview";
 const GEMINI_OAUTH_DEFAULT_FAST_MODEL: &str = "gemini-2.5-flash-lite";
-use crate::providers::retry::ProviderRetry;
 use anyhow::{anyhow, Result};
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -27,7 +27,6 @@ use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -994,14 +993,15 @@ impl Provider for GeminiOAuthProvider {
         let payload = create_request(model_config, system, messages, tools)?;
         let mut log = start_log(model_config, &payload)?;
 
-        let response = self
-            .with_retry(|| async { self.post_stream(&model_config.model_name, &payload).await })
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = retry_streaming(self, || async {
+            self.post_stream(&model_config.model_name, &payload).await
+        })
+        .await
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
-        let stream = response.bytes_stream().map_err(io::Error::other);
+        let stream = StreamBody::from(response).into_bytes_stream();
 
         Ok(Box::pin(try_stream! {
             let stream_reader = StreamReader::new(stream);
