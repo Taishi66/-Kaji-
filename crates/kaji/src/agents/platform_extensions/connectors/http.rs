@@ -41,7 +41,7 @@ impl Auth {
 
     fn header(&self) -> Result<(HeaderName, HeaderValue)> {
         let (name, raw) = match self {
-            Auth::Header { name, token } => (HeaderName::from_static(*name), token.clone()),
+            Auth::Header { name, token } => (HeaderName::from_static(name), token.clone()),
             Auth::Bearer(token) => (AUTHORIZATION, format!("Bearer {token}")),
             Auth::BasicUser(token) => (
                 AUTHORIZATION,

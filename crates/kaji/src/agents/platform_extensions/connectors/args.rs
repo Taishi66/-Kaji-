@@ -25,7 +25,7 @@ pub fn lenient_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
         Some(NumberOrText::Number(number)) => Ok(Some(number)),
         Some(NumberOrText::Text(text)) => text
             .trim()
-            .trim_start_matches(|ch: char| ch == '#' || ch == '!')
+            .trim_start_matches(['#', '!'])
             .parse()
             .map(Some)
             .map_err(|_| serde::de::Error::custom(format!("expected a number, got {text:?}"))),

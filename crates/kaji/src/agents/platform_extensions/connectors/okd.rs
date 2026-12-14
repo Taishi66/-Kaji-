@@ -185,11 +185,7 @@ pub async fn call(
         "namespace",
         required(&params.namespace, TOOL, op, "namespace")?,
     )?;
-    if !allowed_namespaces.is_empty()
-        && !allowed_namespaces
-            .iter()
-            .any(|allowed| *allowed == namespace)
-    {
+    if !allowed_namespaces.is_empty() && !allowed_namespaces.contains(&namespace) {
         bail!(
             "okd: namespace {namespace:?} is not in connectors.okd.namespaces ({})",
             allowed_namespaces.join(", ")
