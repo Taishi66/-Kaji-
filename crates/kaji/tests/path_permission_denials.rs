@@ -20,6 +20,22 @@ use rmcp::object;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
+/// Whether two spellings name one existing file, which a case-insensitive or
+/// normalizing file system decides, not the strings.
+#[cfg(unix)]
+fn same_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left), Ok(right)) => (left.dev(), left.ino()) == (right.dev(), right.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &Path, _right: &Path) -> bool {
+    false
+}
+
 fn denied(tool: &str, rule: &str, call: &Path, cwd: &Path) -> bool {
     call_denied_by_any(
         &[GrantRule::new(tool, Some(Spec::exact(rule)))],
@@ -245,15 +261,29 @@ fn existing_files_are_denied_whatever_their_spelling() {
         (nfc, nfd),
         (nfd, nfc),
     ] {
-        let same_file = root.path().join(call).exists();
         assert_eq!(
             denied("write", rule, Path::new(call), root.path()),
-            same_file,
+            same_file(&root.path().join(rule), &root.path().join(call)),
             "write({rule:?}) against {call:?}"
         );
     }
     if cfg!(target_os = "macos") {
         assert!(root.path().join("SECRET.txt").exists());
+    }
+    if !root.path().join("SECRET.txt").exists() {
+        std::fs::write(root.path().join("SECRET.txt"), "another file").unwrap();
+        for (rule, call, expected) in [
+            ("secret.txt", "SECRET.txt", false),
+            ("SECRET.txt", "secret.txt", false),
+            ("secret.txt", "secret.txt", true),
+            ("SECRET.txt", "SECRET.txt", true),
+        ] {
+            assert_eq!(
+                denied("write", rule, Path::new(call), root.path()),
+                expected,
+                "case-sensitive write({rule:?}) against {call:?}"
+            );
+        }
     }
     std::fs::hard_link(root.path().join("secret.txt"), root.path().join("hard")).unwrap();
     assert!(denied(
