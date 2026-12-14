@@ -267,6 +267,17 @@ prompt: |
   including refreshed custom providers. Never print or change real credentials.
   This checks environment inheritance only; shell profiles/files remain accessible.
 
+  ### Path Permission Denials
+  From a kaji source checkout, run `cargo test -p kaji --no-default-features
+  --features rustls-tls --test path_permission_denials` only in standard/deep mode
+  when compilation is explicitly authorised. In quick mode, inspect an existing
+  report and otherwise record SKIPPED. The isolated fixtures cover absolute and
+  relative paths, symbolic links (including dangling targets and link/..), denial
+  precedence, both agent engines and replay after filesystem/policy changes.
+  Never edit the user's permission file or weaken the current approval mode.
+  This checks path matching at inspection time; it does not establish OS isolation
+  or prevent a concurrent link replacement before tool execution.
+
   ### Responsive Terminal Reading
   From a kaji source checkout, verify the responsive reading fixture at 40, 80,
   120 and 200 columns: complete table cells without ellipsis, narrow records,

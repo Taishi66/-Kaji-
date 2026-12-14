@@ -1582,6 +1582,7 @@ mod tests {
                 idgen_seed: "seed".to_string(),
             },
             llm_responses: std::collections::HashMap::new(),
+            tool_inspections: std::collections::HashMap::new(),
             tool_results: std::collections::HashMap::new(),
             memory_blocks: std::collections::HashMap::new(),
             turn_contexts: std::collections::HashMap::new(),

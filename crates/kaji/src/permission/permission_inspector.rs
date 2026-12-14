@@ -179,6 +179,47 @@ impl ToolInspector for PermissionInspector {
         let permission_manager = &self.permission_manager;
         let mut llm_detect_candidates: Vec<&ToolRequest> = Vec::new();
 
+        let path_requests: Vec<_> = tool_requests
+            .iter()
+            .filter_map(|request| {
+                let call = request.tool_call.as_ref().ok()?;
+                permission_manager
+                    .has_path_denials(&call.name)
+                    .then(|| (request.id.clone(), call.clone()))
+            })
+            .collect();
+        let checked_paths: HashSet<_> = path_requests.iter().map(|(id, _)| id.clone()).collect();
+        let path_denials = if matches!(kaji_mode, KajiMode::Approve | KajiMode::SmartApprove)
+            && !path_requests.is_empty()
+        {
+            let working_dir = self
+                .session_manager
+                .get_session(session_id, false)
+                .await
+                .ok()
+                .map(|session| session.working_dir);
+            let manager = Arc::clone(permission_manager);
+            let fallback: HashSet<_> = path_requests.iter().map(|(id, _)| id.clone()).collect();
+            tokio::task::spawn_blocking(move || {
+                path_requests
+                    .into_iter()
+                    .filter_map(|(id, call)| {
+                        manager
+                            .is_call_denied(
+                                &call.name,
+                                call.arguments.as_ref(),
+                                working_dir.as_deref(),
+                            )
+                            .then_some(id)
+                    })
+                    .collect::<HashSet<_>>()
+            })
+            .await
+            .unwrap_or(fallback)
+        } else {
+            HashSet::new()
+        };
+
         for request in tool_requests {
             if let Ok(tool_call) = &request.tool_call {
                 let tool_name = &tool_call.name;
@@ -189,7 +230,11 @@ impl ToolInspector for PermissionInspector {
                     KajiMode::Auto => InspectionAction::Allow,
                     KajiMode::Approve | KajiMode::SmartApprove => {
                         // 1. Denials, then session grants, then persisted grants
-                        if permission_manager.is_call_denied(tool_name, arguments) {
+                        if path_denials.contains(&request.id)
+                            || ((!checked_paths.contains(&request.id)
+                                || !permission_manager.has_path_denials(tool_name))
+                                && permission_manager.is_call_denied(tool_name, arguments, None))
+                        {
                             InspectionAction::Deny
                         } else if self.session_allows(session_id, tool_name, arguments)
                             || permission_manager.is_call_allowed(tool_name, arguments)

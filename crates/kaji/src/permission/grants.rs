@@ -1,6 +1,8 @@
 //! Call-level permission grants: `tool_name(spec)` rules, prefix derivation and matching.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use rmcp::model::JsonObject;
@@ -134,11 +136,6 @@ pub struct GrantRule {
 
 impl GrantRule {
     pub fn new(tool_name: &str, spec: Option<Spec>) -> Self {
-        let spec = if is_path_tool(tool_name) {
-            spec.map(Spec::with_normalized_path)
-        } else {
-            spec
-        };
         Self {
             tool_name: tool_name.to_string(),
             spec,
@@ -184,7 +181,7 @@ pub fn is_shell_tool(tool_name: &str) -> bool {
     SHELL_TOOLS.contains(&tool_name)
 }
 
-fn is_path_tool(tool_name: &str) -> bool {
+pub(crate) fn is_path_tool(tool_name: &str) -> bool {
     PATH_TOOLS.contains(&tool_name)
 }
 
@@ -197,11 +194,11 @@ pub fn primary_argument(tool_name: &str, arguments: &JsonObject) -> Option<Strin
     } else {
         return None;
     };
-    let value = arguments.get(key)?.as_str()?.trim();
+    let value = arguments.get(key)?.as_str()?;
     if is_path_tool(tool_name) {
-        Some(normalize_path(value))
-    } else {
         Some(value.to_string())
+    } else {
+        Some(value.trim().to_string())
     }
 }
 
@@ -348,6 +345,13 @@ pub fn call_allowed_by_any(
         return false;
     };
 
+    if is_path_tool(tool_name) {
+        let argument = normalize_path(&call.argument);
+        return specs
+            .iter()
+            .any(|spec| (**spec).clone().with_normalized_path().matches(&argument));
+    }
+
     if specs.iter().any(|spec| spec.is_exactly(&call.argument)) {
         return true;
     }
@@ -373,6 +377,7 @@ pub fn call_denied_by_any(
     rules: &[GrantRule],
     tool_name: &str,
     arguments: Option<&JsonObject>,
+    working_dir: Option<&Path>,
 ) -> bool {
     let specs = match collect_specs(rules, tool_name) {
         SpecSet::ToolWide => return true,
@@ -383,9 +388,87 @@ pub fn call_denied_by_any(
         return false;
     };
 
+    if is_path_tool(tool_name) {
+        let Some(working_dir) = working_dir.filter(|dir| dir.is_absolute()) else {
+            return true;
+        };
+        let Ok(paths) = path_identities(&call.argument, working_dir) else {
+            return true;
+        };
+        return specs.iter().any(|spec| {
+            let (Spec::Exact(text) | Spec::Prefix(text)) = spec;
+            let Ok(rule_paths) = path_identities(text, working_dir) else {
+                return true;
+            };
+            rule_paths.iter().any(|rule_path| {
+                let resolved_spec = match spec {
+                    Spec::Exact(_) => Spec::Exact(rule_path.to_string_lossy().into_owned()),
+                    Spec::Prefix(_) => Spec::Prefix(rule_path.to_string_lossy().into_owned()),
+                };
+                paths
+                    .iter()
+                    .any(|path| resolved_spec.matches(&path.to_string_lossy()))
+            })
+        });
+    }
+
     specs.iter().any(|spec| {
         spec.matches(&call.argument) || call.stages.iter().any(|stage| spec.matches(stage))
     })
+}
+
+fn path_identities(text: &str, working_dir: &Path) -> io::Result<[PathBuf; 2]> {
+    let absolute = working_dir.join(text);
+    if !absolute.is_absolute() {
+        return Err(io::Error::other(
+            "path requires an absolute session working directory",
+        ));
+    }
+    let lexical = PathBuf::from(normalize_path(&absolute.to_string_lossy()));
+    Ok([lexical, resolve_missing_path(&absolute)?])
+}
+
+// Unlike lexical normalization, the kernel follows a link before interpreting
+// a subsequent `..`. Missing components also matter when write creates parents.
+fn resolve_missing_path(path: &Path) -> io::Result<PathBuf> {
+    let mut pending: VecDeque<_> = path
+        .components()
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    let mut components = 0;
+    while let Some(part) = pending.pop_front() {
+        components += 1;
+        if components > 4096 {
+            return Err(io::Error::other("path resolution component limit exceeded"));
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        resolved.push(&part);
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return Err(io::Error::other("path resolution symlink limit exceeded"));
+                }
+                let target = std::fs::read_link(&resolved)?;
+                resolved.pop();
+                for component in target.components().rev() {
+                    pending.push_front(component.as_os_str().to_owned());
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resolved)
 }
 
 enum SpecSet<'a> {
@@ -685,14 +768,20 @@ mod tests {
             "true\r\nrm -rf /",
         ] {
             assert!(
-                call_denied_by_any(&denied, SHELL, Some(&shell(command))),
+                call_denied_by_any(
+                    &denied,
+                    SHELL,
+                    Some(&shell(command)),
+                    Some(Path::new("/kaji-permission-test"))
+                ),
                 "{command} should be denied"
             );
         }
         assert!(!call_denied_by_any(
             &denied,
             SHELL,
-            Some(&shell("cargo test"))
+            Some(&shell("cargo test")),
+            Some(Path::new("/kaji-permission-test"))
         ));
     }
 
@@ -707,14 +796,20 @@ mod tests {
             "sub//../secrets.env",
         ] {
             assert!(
-                call_denied_by_any(&denied, "write", Some(&object!({ "path": path }))),
+                call_denied_by_any(
+                    &denied,
+                    "write",
+                    Some(&object!({ "path": path })),
+                    Some(Path::new("/kaji-permission-test"))
+                ),
                 "{path} should be denied"
             );
         }
         assert!(!call_denied_by_any(
             &denied,
             "write",
-            Some(&object!({ "path": "notes.md" }))
+            Some(&object!({ "path": "notes.md" })),
+            Some(Path::new("/kaji-permission-test"))
         ));
     }
 
@@ -724,7 +819,8 @@ mod tests {
         assert!(call_denied_by_any(
             &denied,
             "write",
-            Some(&object!({ "path": "secrets.env" }))
+            Some(&object!({ "path": "secrets.env" })),
+            Some(Path::new("/kaji-permission-test"))
         ));
     }
 
@@ -744,9 +840,15 @@ mod tests {
         assert!(call_denied_by_any(
             &denied,
             SHELL,
-            Some(&shell("cargo test"))
+            Some(&shell("cargo test")),
+            Some(Path::new("/kaji-permission-test"))
         ));
-        assert!(!call_denied_by_any(&denied, "other__tool", None));
+        assert!(!call_denied_by_any(
+            &denied,
+            "other__tool",
+            None,
+            Some(Path::new("/kaji-permission-test"))
+        ));
     }
 
     #[test_case("developer__shell", "developer__shell", None; "bare_tool_name")]

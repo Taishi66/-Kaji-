@@ -1194,6 +1194,7 @@ mod tests {
                 idgen_seed: "seed".to_string(),
             },
             llm_responses: HashMap::new(),
+            tool_inspections: HashMap::new(),
             tool_results: HashMap::new(),
             memory_blocks: HashMap::new(),
             turn_contexts: HashMap::new(),

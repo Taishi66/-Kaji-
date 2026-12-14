@@ -249,6 +249,7 @@ mod tests {
                     error: None,
                 },
             )]),
+            tool_inspections: HashMap::new(),
             tool_results: HashMap::new(),
             memory_blocks: HashMap::new(),
             turn_contexts: HashMap::new(),

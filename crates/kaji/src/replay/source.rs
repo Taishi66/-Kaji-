@@ -25,6 +25,27 @@ pub struct ReplaySource {
 }
 
 impl ReplaySource {
+    pub fn tool_inspection(
+        &self,
+        request_id: &str,
+    ) -> Option<Vec<crate::tool_inspection::InspectionResult>> {
+        self.cursor
+            .tool_inspections
+            .get(&(
+                self.turn(),
+                self.position.call().saturating_sub(1),
+                request_id.to_string(),
+            ))
+            .cloned()
+    }
+
+    pub fn has_tool_inspections(&self) -> bool {
+        self.cursor
+            .tool_inspections
+            .keys()
+            .any(|(turn, _, _)| *turn == self.turn())
+    }
+
     pub fn new(cursor: Arc<EventCursor>, position: Arc<ReplayPosition>) -> Self {
         Self { cursor, position }
     }
@@ -229,6 +250,7 @@ mod tests {
                 idgen_seed: "seed".to_string(),
             },
             llm_responses: HashMap::new(),
+            tool_inspections: HashMap::new(),
             tool_results: HashMap::new(),
             memory_blocks: HashMap::from([((2, 0), "bloc du tour 2".to_string())]),
             turn_contexts: HashMap::from([(

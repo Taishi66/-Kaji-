@@ -8,7 +8,7 @@ use crate::permission::permission_inspector::PermissionInspector;
 use crate::permission::permission_judge::PermissionCheckResult;
 
 /// Result of inspecting a tool call
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InspectionResult {
     pub tool_request_id: String,
     pub action: InspectionAction,
@@ -19,7 +19,7 @@ pub struct InspectionResult {
 }
 
 /// Action to take based on inspection result
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InspectionAction {
     /// Allow the tool to execute without user intervention
     Allow,
@@ -126,6 +126,58 @@ impl ToolInspectionManager {
         Ok(all_results)
     }
 
+    pub async fn inspect_tools_for_turn(
+        &self,
+        session_id: &str,
+        tool_requests: &[ToolRequest],
+        messages: &[Message],
+        kaji_mode: KajiMode,
+        context: InspectionContext<'_>,
+    ) -> Result<Vec<InspectionResult>> {
+        if let Some(replay) = context.replay {
+            let mut results = Vec::new();
+            let mut historical = Vec::new();
+            for request in tool_requests {
+                if let Some(recorded) = replay.tool_inspection(&request.id) {
+                    results.extend(recorded);
+                } else if replay.has_tool_inspections()
+                    || request.tool_call.as_ref().is_ok_and(|call| {
+                        crate::permission::grants::is_path_tool(&call.name)
+                            && matches!(kaji_mode, KajiMode::Approve | KajiMode::SmartApprove)
+                    })
+                {
+                    anyhow::bail!("replay: missing tool inspection for request {}", request.id);
+                } else {
+                    historical.push(request.clone());
+                }
+            }
+            if !historical.is_empty() {
+                results.extend(
+                    self.inspect_tools(session_id, &historical, messages, kaji_mode)
+                        .await?,
+                );
+            }
+            return Ok(results);
+        }
+
+        let results = self
+            .inspect_tools(session_id, tool_requests, messages, kaji_mode)
+            .await?;
+        if let Some(recorder) = context.recorder {
+            for request in tool_requests {
+                let recorded: Vec<_> = results
+                    .iter()
+                    .filter(|result| result.tool_request_id == request.id)
+                    .cloned()
+                    .collect();
+                recorder
+                    .record_tool_inspection(&request.id, &recorded)
+                    .await;
+            }
+        }
+        Ok(results)
+    }
+
     /// Drops the inspectors a replayed turn must not run. Called once when the
     /// agent enters replay, so both loops — which share this manager — see the
     /// same inspector list.
@@ -194,6 +246,12 @@ impl ToolInspectionManager {
             inspector.process_inspection_results(remaining_requests, inspection_results)
         })
     }
+}
+
+#[derive(Default)]
+pub struct InspectionContext<'a> {
+    pub recorder: Option<&'a crate::replay::record::TurnRecorder>,
+    pub replay: Option<&'a crate::replay::source::ReplaySource>,
 }
 
 impl Default for ToolInspectionManager {

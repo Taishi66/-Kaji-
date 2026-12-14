@@ -1,5 +1,7 @@
 use crate::config::paths::Paths;
-use crate::permission::grants::{call_allowed_by_any, call_denied_by_any, GrantRule, Spec};
+use crate::permission::grants::{
+    call_allowed_by_any, call_denied_by_any, is_path_tool, GrantRule, Spec,
+};
 use rmcp::model::{JsonObject, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -234,9 +236,22 @@ impl PermissionManager {
     }
 
     /// Whether any rule of the user's `never_allow` list catches this call.
-    pub fn is_call_denied(&self, tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    pub fn is_call_denied(
+        &self,
+        tool_name: &str,
+        arguments: Option<&JsonObject>,
+        working_dir: Option<&Path>,
+    ) -> bool {
         let rules = self.rules_of(|config| &config.never_allow);
-        call_denied_by_any(&rules, tool_name, arguments)
+        call_denied_by_any(&rules, tool_name, arguments, working_dir)
+    }
+
+    pub(crate) fn has_path_denials(&self, tool_name: &str) -> bool {
+        is_path_tool(tool_name)
+            && self
+                .rules_of(|config| &config.never_allow)
+                .iter()
+                .any(|rule| rule.tool_name == tool_name && rule.spec.is_some())
     }
 
     fn rules_of(&self, list: impl Fn(&PermissionConfig) -> &Vec<String>) -> Vec<GrantRule> {
@@ -552,7 +567,7 @@ mod tests {
         manager.update_user_permission(SHELL, PermissionLevel::AlwaysAllow);
 
         assert!(manager.is_call_allowed(SHELL, Some(&shell_call("rm -rf /"))));
-        assert!(!manager.is_call_denied(SHELL, Some(&shell_call("rm -rf /"))));
+        assert!(!manager.is_call_denied(SHELL, Some(&shell_call("rm -rf /")), None));
     }
 
     #[test]
@@ -560,7 +575,7 @@ mod tests {
         let (manager, _temp_dir) = create_test_permission_manager();
         manager.update_user_permission(SHELL, PermissionLevel::NeverAllow);
 
-        assert!(manager.is_call_denied(SHELL, Some(&shell_call("cargo test"))));
+        assert!(manager.is_call_denied(SHELL, Some(&shell_call("cargo test")), None));
         assert!(!manager.is_call_allowed(SHELL, Some(&shell_call("cargo test"))));
     }
 
@@ -575,12 +590,12 @@ mod tests {
                 .push("shell(rm -rf *)".to_string());
         }
 
-        assert!(manager.is_call_denied(SHELL, Some(&shell_call("rm -rf /"))));
-        assert!(manager.is_call_denied(SHELL, Some(&shell_call("rm -rf / && true"))));
-        assert!(manager.is_call_denied(SHELL, Some(&shell_call("true && rm -rf /"))));
-        assert!(manager.is_call_denied(SHELL, Some(&shell_call("true\nrm -rf /"))));
-        assert!(manager.is_call_denied(SHELL, Some(&shell_call("true\r\nrm -rf /"))));
-        assert!(!manager.is_call_denied(SHELL, Some(&shell_call("cargo test"))));
+        assert!(manager.is_call_denied(SHELL, Some(&shell_call("rm -rf /")), None));
+        assert!(manager.is_call_denied(SHELL, Some(&shell_call("rm -rf / && true")), None));
+        assert!(manager.is_call_denied(SHELL, Some(&shell_call("true && rm -rf /")), None));
+        assert!(manager.is_call_denied(SHELL, Some(&shell_call("true\nrm -rf /")), None));
+        assert!(manager.is_call_denied(SHELL, Some(&shell_call("true\r\nrm -rf /")), None));
+        assert!(!manager.is_call_denied(SHELL, Some(&shell_call("cargo test")), None));
     }
 
     #[test]
@@ -617,7 +632,7 @@ mod tests {
             manager.get_user_permission("other__tool"),
             Some(PermissionLevel::NeverAllow)
         );
-        assert!(manager.is_call_denied("other__tool", None));
+        assert!(manager.is_call_denied("other__tool", None, None));
     }
 
     #[test]

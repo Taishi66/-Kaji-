@@ -285,6 +285,25 @@ pub struct TurnRecorder {
 }
 
 impl TurnRecorder {
+    pub async fn record_tool_inspection(
+        &self,
+        request_id: &str,
+        results: &[crate::tool_inspection::InspectionResult],
+    ) {
+        // Inspection follows the provider call; the counter already points to the next one.
+        self.sink
+            .append(
+                self.turn_seq,
+                "tool_inspection",
+                json!({
+                    "call_idx": self.current_call_idx().saturating_sub(1),
+                    "request_id": request_id,
+                    "results": results,
+                }),
+            )
+            .await;
+    }
+
     pub fn new(session_manager: Arc<SessionManager>, session_id: String, turn_seq: i64) -> Self {
         Self {
             sink: RecordSink::new(session_manager, session_id),

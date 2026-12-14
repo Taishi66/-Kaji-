@@ -67,6 +67,8 @@ pub struct LlmExchange {
 
 /// Le journal v2 d'une session, prêt à être interrogé par clé.
 pub struct EventCursor {
+    pub tool_inspections:
+        HashMap<(i64, u32, String), Vec<crate::tool_inspection::InspectionResult>>,
     pub log_meta: LogMeta,
     pub llm_responses: HashMap<(i64, u32), LlmExchange>,
     pub tool_results: HashMap<String, String>,
@@ -232,6 +234,7 @@ impl EventCursor {
         }
 
         let mut cursor = Self {
+            tool_inspections: HashMap::new(),
             log_meta,
             llm_responses: HashMap::new(),
             tool_results: HashMap::new(),
@@ -261,9 +264,43 @@ impl EventCursor {
 
         for event in &events {
             let Some(payload) = payload(event) else {
+                anyhow::ensure!(
+                    event.kind != "tool_inspection",
+                    "replay: malformed tool inspection JSON"
+                );
                 continue;
             };
             match event.kind.as_str() {
+                "tool_inspection" => {
+                    let call_idx = payload
+                        .get("call_idx")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("replay: malformed tool inspection call index")
+                        })?;
+                    let id = payload
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("replay: malformed tool inspection request id")
+                        })?;
+                    let results =
+                        serde_json::from_value::<Vec<crate::tool_inspection::InspectionResult>>(
+                            payload.get("results").cloned().unwrap_or(Value::Null),
+                        )?;
+                    anyhow::ensure!(
+                        results.iter().all(|result| result.tool_request_id == id),
+                        "replay: tool inspection request id mismatch"
+                    );
+                    anyhow::ensure!(
+                        cursor
+                            .tool_inspections
+                            .insert((event.turn_seq, call_idx, id.to_string()), results)
+                            .is_none(),
+                        "replay: duplicate tool inspection for request {id}"
+                    );
+                }
                 "llm_request" => {
                     let (Some(key), Some(hash)) = (
                         call_key(event, &payload),

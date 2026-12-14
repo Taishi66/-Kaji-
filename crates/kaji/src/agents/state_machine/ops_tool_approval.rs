@@ -27,6 +27,7 @@ pub struct ToolApprovalOperation<'a> {
     kaji_mode: &'a Mutex<KajiMode>,
     tool_inspection_manager: &'a ToolInspectionManager,
     replay_source: Option<crate::replay::source::ReplaySource>,
+    turn_recorder: Option<std::sync::Arc<crate::replay::record::TurnRecorder>>,
 }
 
 impl<'a> ToolApprovalOperation<'a> {
@@ -38,7 +39,16 @@ impl<'a> ToolApprovalOperation<'a> {
             kaji_mode,
             tool_inspection_manager,
             replay_source: None,
+            turn_recorder: None,
         }
+    }
+
+    pub fn with_turn_recorder(
+        mut self,
+        recorder: Option<std::sync::Arc<crate::replay::record::TurnRecorder>>,
+    ) -> Self {
+        self.turn_recorder = recorder;
+        self
     }
 
     /// En rejeu, la réponse d'approbation vient du journal : la boucle machine
@@ -98,11 +108,15 @@ impl Operation for ToolApprovalOperation<'_> {
         if !pending_requests.is_empty() {
             let inspection_results = self
                 .tool_inspection_manager
-                .inspect_tools(
+                .inspect_tools_for_turn(
                     &session.id,
                     &pending_requests,
                     conversation.messages(),
                     kaji_mode,
+                    crate::tool_inspection::InspectionContext {
+                        recorder: self.turn_recorder.as_deref(),
+                        replay: self.replay_source.as_ref(),
+                    },
                 )
                 .await?;
             let permission_check_result = self

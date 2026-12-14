@@ -2313,6 +2313,7 @@ impl Agent {
             ),
             Arc::new(
                 ToolApprovalOperation::new(&self.current_kaji_mode, &self.tool_inspection_manager)
+                    .with_turn_recorder(self.turn_recorder())
                     .with_replay_source(self.replay_source()),
             ),
             Arc::new(DoctorOperation),
@@ -3648,11 +3649,15 @@ impl Agent {
                                 } else {
                                     // Run all tool inspectors
                                     let inspection_results = self.tool_inspection_manager
-                                        .inspect_tools(
+                                        .inspect_tools_for_turn(
                                             &session_config.id,
                                             &remaining_requests,
                                             conversation.messages(),
                                             kaji_mode,
+                                            crate::tool_inspection::InspectionContext {
+                                                recorder: self.turn_recorder().as_deref(),
+                                                replay: self.replay_source().as_ref(),
+                                            },
                                         )
                                         .await?;
 

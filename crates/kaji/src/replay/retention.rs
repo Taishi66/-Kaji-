@@ -31,7 +31,8 @@ pub const RETENTION_DAYS_KEY: &str = "KAJI_REPLAY_RETENTION_DAYS";
 
 /// Les kinds effacés par la rétention. Tout kind absent de cette liste est
 /// permanent — la purge ne le voit jamais.
-pub const PURGEABLE_KINDS: [&str; 13] = [
+pub const PURGEABLE_KINDS: [&str; 14] = [
+    "tool_inspection",
     "hook_output",
     "llm_request",
     "llm_response",

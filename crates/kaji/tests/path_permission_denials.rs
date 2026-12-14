@@ -1,0 +1,660 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kaji::config::permission::{PermissionLevel, PermissionManager};
+use kaji::config::KajiMode;
+use kaji::conversation::message::ToolRequest;
+use kaji::permission::grants::{call_allowed_by, call_denied_by_any, GrantRule, Spec};
+use kaji::permission::PermissionInspector;
+use kaji::replay::cursor::EventCursor;
+use kaji::replay::provider::ReplayPosition;
+use kaji::replay::record::TurnRecorder;
+use kaji::replay::source::ReplaySource;
+use kaji::session::session_manager::SessionType;
+use kaji::session::{Session, SessionManager};
+use kaji::tool_inspection::{InspectionAction, InspectionContext, ToolInspectionManager};
+use rmcp::model::{CallToolRequestParams, Tool, ToolAnnotations};
+use rmcp::object;
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+
+fn denied(tool: &str, rule: &str, call: &Path, cwd: &Path) -> bool {
+    call_denied_by_any(
+        &[GrantRule::new(tool, Some(Spec::exact(rule)))],
+        tool,
+        Some(&object!({ "path": call.to_str().unwrap() })),
+        Some(cwd),
+    )
+}
+
+#[test]
+fn relative_and_absolute_denials_cover_existing_and_future_files() {
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("secret"), "original").unwrap();
+    for tool in ["write", "edit", "developer__write", "developer__edit"] {
+        for name in ["secret", "future/secret", "future/../secret"] {
+            let absolute = root.path().join(name);
+            assert!(denied(tool, name, &absolute, root.path()));
+            assert!(denied(
+                tool,
+                absolute.to_str().unwrap(),
+                Path::new(name),
+                root.path()
+            ));
+        }
+        assert!(!denied(tool, "secret", Path::new("other"), root.path()));
+    }
+}
+
+#[test]
+fn relative_rules_use_the_session_directory() {
+    let root = TempDir::new().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    assert!(denied("write", "secret", &first.join("secret"), &first));
+    assert!(!denied("write", "secret", &first.join("secret"), &second));
+}
+
+#[test]
+fn unavailable_context_and_unresolvable_components_fail_closed() {
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("file"), "not a directory").unwrap();
+    assert!(denied(
+        "write",
+        "secret",
+        Path::new("file/child"),
+        root.path()
+    ));
+    let rules = [GrantRule::new("write", Some(Spec::exact("secret")))];
+    for cwd in [None, Some(Path::new("relative"))] {
+        assert!(call_denied_by_any(
+            &rules,
+            "write",
+            Some(&object!({ "path": "other" })),
+            cwd
+        ));
+    }
+    assert!(!root.path().join("future").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_of_files_directories_and_dangling_links_are_denied_in_both_directions() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("real")).unwrap();
+    std::fs::write(root.path().join("real/secret"), "original").unwrap();
+    symlink("real/secret", root.path().join("file-link")).unwrap();
+    symlink("real", root.path().join("dir-link")).unwrap();
+    symlink("missing/secret", root.path().join("dangling")).unwrap();
+    for (target, alias) in [
+        ("real/secret", "file-link"),
+        ("real/secret", "dir-link/secret"),
+        ("real/new/secret", "dir-link/new/secret"),
+        ("missing/secret", "dangling"),
+    ] {
+        for tool in ["write", "edit", "developer__write", "developer__edit"] {
+            assert!(
+                denied(tool, target, Path::new(alias), root.path()),
+                "{target} via {alias}"
+            );
+            assert!(
+                denied(tool, alias, Path::new(target), root.path()),
+                "{alias} via {target}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_components_are_resolved_after_links_in_rules_and_calls() {
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir_all(root.path().join("outside/nested")).unwrap();
+    std::fs::create_dir(root.path().join("workspace")).unwrap();
+    std::os::unix::fs::symlink("../outside/nested", root.path().join("workspace/link")).unwrap();
+    let cwd = root.path().join("workspace");
+    let target = root.path().join("outside/secret");
+    assert!(denied(
+        "write",
+        target.to_str().unwrap(),
+        Path::new("link/../secret"),
+        &cwd
+    ));
+    assert!(denied("write", "link/../secret", &target, &cwd));
+    let rule = GrantRule::parse("write(link/../secret)");
+    assert_eq!(rule.to_string(), "write(link/../secret)");
+    assert!(call_denied_by_any(
+        &[rule],
+        "write",
+        Some(&object!({ "path": target })),
+        Some(&cwd)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_loops_fail_closed_only_when_the_tool_has_path_denials() {
+    let root = TempDir::new().unwrap();
+    std::os::unix::fs::symlink("loop", root.path().join("loop")).unwrap();
+    assert!(denied("write", "secret", Path::new("loop"), root.path()));
+    assert!(denied("write", "loop", Path::new("other"), root.path()));
+    assert!(!call_denied_by_any(
+        &[],
+        "write",
+        Some(&object!({ "path": "loop" })),
+        Some(root.path())
+    ));
+    assert!(!denied(
+        "thirdparty__write",
+        "secret",
+        Path::new("loop"),
+        root.path()
+    ));
+}
+
+#[test]
+fn lexical_allow_matching_and_space_boundary_prefixes_are_preserved() {
+    let root = TempDir::new().unwrap();
+    let rule = GrantRule::parse("write(./dir/../secret)");
+    assert!(call_allowed_by(
+        &rule,
+        "write",
+        Some(&object!({ "path": "secret" }))
+    ));
+    assert!(!call_allowed_by(
+        &rule,
+        "write",
+        Some(&object!({ "path": root.path().join("secret") }))
+    ));
+    let rule = GrantRule::new("write", Some(Spec::prefix("folder")));
+    assert!(call_denied_by_any(
+        std::slice::from_ref(&rule),
+        "write",
+        Some(&object!({ "path": "folder secret" })),
+        Some(root.path())
+    ));
+    assert!(!call_denied_by_any(
+        &[rule],
+        "write",
+        Some(&object!({ "path": "folder/secret" })),
+        Some(root.path())
+    ));
+}
+
+struct Fixture {
+    _root: TempDir,
+    sessions: Arc<SessionManager>,
+    session: Session,
+    permissions: Arc<PermissionManager>,
+    manager: ToolInspectionManager,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sessions = Arc::new(SessionManager::new(root.path().join("sessions")));
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let session = sessions
+            .create_session(
+                cwd,
+                "path permissions".into(),
+                SessionType::User,
+                KajiMode::Approve,
+            )
+            .await
+            .unwrap();
+        let permissions = Arc::new(PermissionManager::new(root.path().join("permissions")));
+        permissions.update_user_permission("write(secret)", PermissionLevel::NeverAllow);
+        permissions.add_grant("write", None);
+        let mut manager = ToolInspectionManager::new();
+        manager.add_inspector(Box::new(PermissionInspector::new(
+            permissions.clone(),
+            Arc::new(Mutex::new(None)),
+            sessions.clone(),
+        )));
+        manager.grant_for_session(&session.id, "write", None);
+        manager.apply_tool_annotations(&[Tool::new(
+            "write",
+            "fixture",
+            object!({ "type": "object" }),
+        )
+        .annotate(ToolAnnotations::default().read_only(true))]);
+        Self {
+            _root: root,
+            sessions,
+            session,
+            permissions,
+            manager,
+        }
+    }
+
+    fn request(&self, id: &str, path: impl AsRef<Path>) -> ToolRequest {
+        ToolRequest {
+            id: id.into(),
+            tool_call: Ok(CallToolRequestParams::new("write").with_arguments(
+                object!({ "path": path.as_ref().to_str().unwrap(), "content": "replacement" }),
+            )),
+            metadata: None,
+            tool_meta: None,
+        }
+    }
+
+    async fn inspect(
+        &self,
+        session: &str,
+        request: ToolRequest,
+        mode: KajiMode,
+    ) -> InspectionAction {
+        self.manager
+            .inspect_tools(session, &[request], &[], mode)
+            .await
+            .unwrap()
+            .remove(0)
+            .action
+    }
+
+    async fn prepare_journal(&self) {
+        for (kind, payload) in [
+            (
+                "log_meta",
+                r#"{"kaji_version":"test","schema_version":2,"idgen_seed":"seed"}"#,
+            ),
+            ("turn_start", "{}"),
+            ("turn_end", "{}"),
+        ] {
+            self.sessions
+                .append_event(&self.session.id, 1, kind, payload)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn replay(&self) -> ReplaySource {
+        let cursor = EventCursor::load(&self.sessions, &self.session.id)
+            .await
+            .unwrap();
+        let position = Arc::new(ReplayPosition::default());
+        position.begin_turn(1);
+        ReplaySource::new(Arc::new(cursor), position)
+    }
+}
+
+#[tokio::test]
+async fn denials_beat_session_grants_persisted_grants_and_readonly_annotations() {
+    let fixture = Fixture::new().await;
+    for mode in [KajiMode::Approve, KajiMode::SmartApprove] {
+        for path in [
+            PathBuf::from("./secret"),
+            fixture.session.working_dir.join("secret"),
+        ] {
+            let request = fixture.request("denied", path);
+            assert_eq!(
+                fixture.inspect(&fixture.session.id, request, mode).await,
+                InspectionAction::Deny
+            );
+        }
+        assert_eq!(
+            fixture
+                .inspect(
+                    &fixture.session.id,
+                    fixture.request("allowed", "other"),
+                    mode
+                )
+                .await,
+            InspectionAction::Allow
+        );
+        assert_eq!(
+            fixture
+                .inspect("missing-session", fixture.request("missing", "other"), mode)
+                .await,
+            InspectionAction::Deny
+        );
+    }
+    assert_eq!(
+        fixture
+            .inspect(
+                &fixture.session.id,
+                fixture.request("auto", "secret"),
+                KajiMode::Auto
+            )
+            .await,
+        InspectionAction::Allow
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recorded_verdicts_survive_changed_symlinks_and_permissions() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_journal().await;
+    let link = fixture.session.working_dir.join("alias");
+    std::os::unix::fs::symlink("secret", &link).unwrap();
+    let requests = vec![
+        fixture.request("blocked", "alias"),
+        fixture.request("allowed", "other"),
+    ];
+    let recorder = TurnRecorder::new(fixture.sessions.clone(), fixture.session.id.clone(), 1);
+    let recorded = fixture
+        .manager
+        .inspect_tools_for_turn(
+            &fixture.session.id,
+            &requests,
+            &[],
+            KajiMode::Approve,
+            InspectionContext {
+                recorder: Some(&recorder),
+                replay: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded[0].action, InspectionAction::Deny);
+    assert_eq!(recorded[1].action, InspectionAction::Allow);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("other", &link).unwrap();
+    fixture
+        .permissions
+        .update_user_permission("write", PermissionLevel::NeverAllow);
+    let replay = fixture.replay().await;
+    for _ in 0..2 {
+        let results = fixture
+            .manager
+            .inspect_tools_for_turn(
+                "unavailable-session",
+                &requests,
+                &[],
+                KajiMode::Approve,
+                InspectionContext {
+                    recorder: None,
+                    replay: Some(&replay),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&recorded).unwrap(),
+            serde_json::to_value(&results).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn historical_path_inspections_are_refused_without_live_fallback() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_journal().await;
+    let replay = fixture.replay().await;
+    let error = fixture
+        .manager
+        .inspect_tools_for_turn(
+            &fixture.session.id,
+            &[fixture.request("absent", "secret")],
+            &[],
+            KajiMode::Approve,
+            InspectionContext {
+                recorder: None,
+                replay: Some(&replay),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("missing tool inspection for request absent"));
+}
+
+#[tokio::test]
+async fn malformed_or_duplicate_inspections_are_rejected() {
+    for payloads in [
+        vec!["{"],
+        vec![r#"{"call_idx":0,"request_id":"a","results":null}"#],
+        vec![
+            r#"{"call_idx":0,"request_id":"a","results":[]}"#,
+            r#"{"call_idx":0,"request_id":"a","results":[]}"#,
+        ],
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.prepare_journal().await;
+        for payload in payloads {
+            fixture
+                .sessions
+                .append_event(&fixture.session.id, 1, "tool_inspection", payload)
+                .await
+                .unwrap();
+        }
+        assert!(EventCursor::load(&fixture.sessions, &fixture.session.id)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn repeated_request_ids_are_addressed_by_model_call() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_journal().await;
+    let recorder = Arc::new(TurnRecorder::new(
+        fixture.sessions.clone(),
+        fixture.session.id.clone(),
+        1,
+    ));
+    let requests = [fixture.request("repeated", "secret")];
+    for expected in [InspectionAction::Deny, InspectionAction::Allow] {
+        kaji::replay::record::next_llm_call(Some(&recorder));
+        let results = fixture
+            .manager
+            .inspect_tools_for_turn(
+                &fixture.session.id,
+                &requests,
+                &[],
+                KajiMode::Approve,
+                InspectionContext {
+                    recorder: Some(&recorder),
+                    replay: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(results[0].action, expected);
+        fixture
+            .permissions
+            .update_user_permission("write(secret)", PermissionLevel::AlwaysAllow);
+    }
+    let cursor = EventCursor::load(&fixture.sessions, &fixture.session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        cursor.tool_inspections[&(1, 0, "repeated".into())][0].action,
+        InspectionAction::Deny
+    );
+    assert_eq!(
+        cursor.tool_inspections[&(1, 1, "repeated".into())][0].action,
+        InspectionAction::Allow
+    );
+}
+
+#[tokio::test]
+async fn a_new_turn_snapshot_does_not_disable_historical_non_path_replay() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_journal().await;
+    for kind in ["turn_start", "turn_end"] {
+        fixture
+            .sessions
+            .append_event(&fixture.session.id, 2, kind, "{}")
+            .await
+            .unwrap();
+    }
+    TurnRecorder::new(fixture.sessions.clone(), fixture.session.id.clone(), 2)
+        .record_tool_inspection("new-turn-request", &[])
+        .await;
+    fixture.permissions.add_grant("shell", None);
+    let request = ToolRequest {
+        id: "historical-shell".into(),
+        tool_call: Ok(
+            CallToolRequestParams::new("shell").with_arguments(object!({ "command": "true" }))
+        ),
+        metadata: None,
+        tool_meta: None,
+    };
+    let replay = fixture.replay().await;
+    let results = fixture
+        .manager
+        .inspect_tools_for_turn(
+            &fixture.session.id,
+            &[request],
+            &[],
+            KajiMode::Approve,
+            InspectionContext {
+                recorder: None,
+                replay: Some(&replay),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(results[0].action, InspectionAction::Allow);
+}
+
+struct PathWriteProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    path: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl kaji::providers::base::Provider for PathWriteProvider {
+    fn get_name(&self) -> &str {
+        "path-permission-fixture"
+    }
+
+    async fn stream(
+        &self,
+        _model: &kaji_providers::model::ModelConfig,
+        _system: &str,
+        _messages: &[kaji::conversation::message::Message],
+        _tools: &[Tool],
+    ) -> Result<kaji::providers::base::MessageStream, kaji_providers::errors::ProviderError> {
+        use kaji::conversation::message::Message;
+        let message = if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Message::assistant().with_tool_request(
+                "blocked-write",
+                Ok(CallToolRequestParams::new("write").with_arguments(object!({
+                    "path": self.path.to_str().unwrap(), "content": "replacement"
+                }))),
+            )
+        } else {
+            Message::assistant().with_text("done")
+        };
+        Ok(kaji::providers::base::stream_from_single_message(
+            message,
+            kaji_providers::conversation::token_usage::ProviderUsage::new(
+                "fixture".into(),
+                Default::default(),
+            ),
+        ))
+    }
+}
+
+async fn assert_engine_denies(engine: Option<&str>) {
+    use futures::StreamExt;
+    use kaji::agents::{Agent, AgentConfig, ExtensionConfig, KajiPlatform, SessionConfig};
+    let memory = TempDir::new().unwrap();
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", engine),
+        ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
+    ]);
+    let fixture = Fixture::new().await;
+    let protected = fixture.session.working_dir.join("secret");
+    std::fs::write(&protected, "original").unwrap();
+    #[cfg(unix)]
+    let requested = {
+        let link = fixture.session.working_dir.join("alias");
+        std::os::unix::fs::symlink("secret", &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let requested = protected.clone();
+    let mut config = AgentConfig::new(
+        fixture.sessions.clone(),
+        fixture.permissions.clone(),
+        None,
+        KajiMode::Approve,
+        true,
+        KajiPlatform::KajiCli,
+    );
+    config.use_login_shell_path = Some(false);
+    let agent = Agent::with_config(config);
+    agent
+        .update_provider(
+            Arc::new(PathWriteProvider {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                path: requested,
+            }),
+            kaji_providers::model::ModelConfig::new("fixture"),
+            &fixture.session.id,
+        )
+        .await
+        .unwrap();
+    agent
+        .add_extension(
+            ExtensionConfig::Platform {
+                name: "developer".into(),
+                description: String::new(),
+                display_name: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            },
+            &fixture.session.id,
+        )
+        .await
+        .unwrap();
+    let stream = agent
+        .reply(
+            kaji::conversation::message::Message::user().with_text("permission fixture"),
+            SessionConfig {
+                id: fixture.session.id.clone(),
+                schedule_id: None,
+                max_turns: Some(3),
+                retry_config: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::pin!(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    })
+    .await
+    .expect("a denied write must finish without asking for approval");
+    assert_eq!(std::fs::read_to_string(&protected).unwrap(), "original");
+    let events = fixture
+        .sessions
+        .session_events(&fixture.session.id)
+        .await
+        .unwrap();
+    let inspections: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "tool_inspection")
+        .collect();
+    assert_eq!(inspections.len(), 1, "engine {engine:?}");
+    let payload: serde_json::Value = serde_json::from_str(&inspections[0].payload_json).unwrap();
+    assert_eq!(payload["request_id"], "blocked-write");
+    assert!(payload["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|result| result["inspector_name"] == "permission" && result["action"] == "Deny"));
+}
+
+#[tokio::test]
+async fn legacy_engine_denies_aliases_and_records_the_verdict() {
+    assert_engine_denies(None).await;
+}
+
+#[tokio::test]
+async fn state_machine_denies_aliases_and_records_the_verdict() {
+    assert_engine_denies(Some("1")).await;
+}
