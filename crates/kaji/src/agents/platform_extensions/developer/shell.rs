@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::{wrappers::SplitStream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::tool_execution::ToolCallNotificationEmitter;
+use crate::agents::tool_execution::{ToolCallNotificationEmitter, INTERRUPTED_RESPONSE};
 use crate::subprocess::configure_subprocess;
 
 use super::sandbox::{ShellSandbox, WorkspaceSandbox};
@@ -500,7 +500,14 @@ impl ShellTool {
         .filter_map(|t| t.as_ref().map(truncation_notice))
         .collect();
 
-        let is_error = if execution.timed_out {
+        let is_error = if execution.cancelled {
+            rendered = if interleaved.is_empty() {
+                INTERRUPTED_RESPONSE.to_string()
+            } else {
+                format!("{rendered}\n\n{INTERRUPTED_RESPONSE}")
+            };
+            true
+        } else if execution.timed_out {
             rendered.push_str(&format!(
                 "\n\nCommand timed out after {} seconds",
                 resolve_shell_timeout(params.timeout_secs)
@@ -527,7 +534,7 @@ impl ShellTool {
             if let Some(code) = execution.exit_code.filter(|c| *c != 0) {
                 rendered.push_str(&format!("\n\nCommand exited with code {code}"));
             }
-            if self.sandbox == ShellSandbox::Workspace {
+            if self.sandbox == ShellSandbox::Workspace && !execution.cancelled {
                 rendered.push_str(SANDBOX_FAILURE_NOTICE);
             }
             let mut error_blocks = vec![Self::visible_text(rendered)];
@@ -568,6 +575,7 @@ struct ExecutionOutput {
     lines: Vec<(bool, String)>,
     exit_code: Option<i32>,
     timed_out: bool,
+    cancelled: bool,
     output_truncated: bool,
     output_collection_error: Option<String>,
 }
@@ -669,6 +677,7 @@ async fn run_command(
     let abort_handle = output_task.abort_handle();
 
     let mut timed_out = false;
+    let mut cancelled = false;
     let exit_code = if let Some(timeout_secs) = timeout_secs.filter(|value| *value > 0) {
         tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => match result {
@@ -682,6 +691,7 @@ async fn run_command(
                 }
             },
             _ = cancellation_token.cancelled() => {
+                cancelled = true;
                 kill_child(&mut child).await;
                 None
             }
@@ -692,6 +702,7 @@ async fn run_command(
                 .map_err(|error| format!("Failed waiting on shell command: {}", error))?
                 .code(),
             _ = cancellation_token.cancelled() => {
+                cancelled = true;
                 kill_child(&mut child).await;
                 None
             }
@@ -742,6 +753,7 @@ async fn run_command(
         lines,
         exit_code,
         timed_out,
+        cancelled,
         output_truncated,
         output_collection_error,
     })

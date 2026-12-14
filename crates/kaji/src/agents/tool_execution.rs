@@ -164,6 +164,8 @@ where
     })
 }
 
+pub const INTERRUPTED_RESPONSE: &str = "Tool call was interrupted before completing";
+
 pub const DECLINED_RESPONSE: &str = "The user has declined to run this tool. \
     DO NOT attempt to call this tool again. \
     If there are no alternative methods to proceed, clearly explain the situation and STOP.";

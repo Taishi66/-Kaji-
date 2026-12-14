@@ -15,7 +15,8 @@ use crate::agents::state_machine::operation::{
 };
 use crate::agents::state_machine::ops_tool_approval::request_executable;
 use crate::agents::tool_execution::{
-    tool_stream, ToolCallResult, ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE, DECLINED_RESPONSE,
+    tool_stream, ToolCallResult, ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE,
+    DECLINED_RESPONSE, INTERRUPTED_RESPONSE,
 };
 use crate::agents::AgentEvent;
 use crate::config::KajiMode;
@@ -887,7 +888,7 @@ impl Operation for ToolExecutionOperation<'_> {
                 ToolDisposition::Execute => {
                     outputs.remove(request.id.as_str()).unwrap_or_else(|| {
                         Ok(CallToolResult::error(vec![ContentBlock::text(
-                            "Tool call was interrupted before completing",
+                            INTERRUPTED_RESPONSE,
                         )]))
                     })
                 }
