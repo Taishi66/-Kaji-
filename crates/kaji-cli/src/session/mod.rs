@@ -85,6 +85,8 @@ fn planner_provider_messages(plan_messages: &Conversation) -> Conversation {
 struct JsonOutput {
     messages: Vec<Message>,
     metadata: JsonMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1366,8 +1368,59 @@ impl CliSession {
         self.agent
             .emit_hook(kaji::hooks::HookEvent::SessionEnd, &self.session_id)
             .await;
-        result?;
+        if let Err(error) = &result {
+            self.emit_machine_readable_error(error).await?;
+        }
+        result
+    }
+
+    // Scripts consuming json/stream-json read stdout only, so a failed run must
+    // still end with a parseable error record there.
+    async fn emit_machine_readable_error(&self, error: &anyhow::Error) -> Result<()> {
+        match self.output_format.as_str() {
+            "json" => {
+                let json_output = JsonOutput {
+                    messages: self.messages.user_visible_messages(),
+                    metadata: self.json_metadata("error").await,
+                    error: Some(error.to_string()),
+                };
+                println!("{}", serde_json::to_string_pretty(&json_output)?);
+            }
+            "stream-json" => emit_stream_event(&StreamEvent::Error {
+                error: error.to_string(),
+            }),
+            _ => {}
+        }
         Ok(())
+    }
+
+    async fn json_metadata(&self, status: &str) -> JsonMetadata {
+        match self
+            .agent
+            .config
+            .session_manager
+            .get_session_usage_totals(&self.session_id)
+            .await
+        {
+            Ok(totals) => JsonMetadata {
+                total_tokens: totals.accumulated_usage.total_tokens,
+                input_tokens: totals.accumulated_usage.input_tokens,
+                output_tokens: totals.accumulated_usage.output_tokens,
+                cache_read_input_tokens: totals.accumulated_usage.cache_read_input_tokens,
+                cache_write_input_tokens: totals.accumulated_usage.cache_write_input_tokens,
+                cost_usd: totals.accumulated_cost,
+                status: status.to_string(),
+            },
+            Err(_) => JsonMetadata {
+                total_tokens: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: None,
+                cost_usd: None,
+                status: status.to_string(),
+            },
+        }
     }
 
     async fn process_agent_response(
@@ -1567,12 +1620,17 @@ impl CliSession {
                             self.messages = updated_conversation;
                         }
                         Some(Err(e)) => {
-                            handle_agent_error(&e, is_stream_json_mode);
+                            // Headless runs report the error record once, from `headless`.
+                            handle_agent_error(
+                                &e,
+                                is_stream_json_mode && interactive,
+                                is_json_mode || is_stream_json_mode,
+                            );
                             cancel_token_clone.cancel();
                             drop(stream);
                             if let Err(e) = self.handle_interrupted_messages(false).await {
                                 eprintln!("Error handling interruption: {}", e);
-                            } else if !is_stream_json_mode {
+                            } else if !is_json_mode && !is_stream_json_mode {
                                 output::render_error(
                                     "The error above was an exception we were not able to handle.\n\
                                     These errors are often related to connection or authentication\n\
@@ -1607,35 +1665,10 @@ impl CliSession {
         }
 
         if is_json_mode {
-            let metadata = match self
-                .agent
-                .config
-                .session_manager
-                .get_session_usage_totals(&self.session_id)
-                .await
-            {
-                Ok(totals) => JsonMetadata {
-                    total_tokens: totals.accumulated_usage.total_tokens,
-                    input_tokens: totals.accumulated_usage.input_tokens,
-                    output_tokens: totals.accumulated_usage.output_tokens,
-                    cache_read_input_tokens: totals.accumulated_usage.cache_read_input_tokens,
-                    cache_write_input_tokens: totals.accumulated_usage.cache_write_input_tokens,
-                    cost_usd: totals.accumulated_cost,
-                    status: "completed".to_string(),
-                },
-                Err(_) => JsonMetadata {
-                    total_tokens: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_input_tokens: None,
-                    cache_write_input_tokens: None,
-                    cost_usd: None,
-                    status: "completed".to_string(),
-                },
-            };
             let json_output = JsonOutput {
                 messages: self.messages.user_visible_messages(),
-                metadata,
+                metadata: self.json_metadata("completed").await,
+                error: None,
             };
             println!("{}", serde_json::to_string_pretty(&json_output)?);
         } else if is_stream_json_mode {
@@ -2587,10 +2620,10 @@ fn headless_response_result(messages: &Conversation) -> Result<()> {
     Ok(())
 }
 
-fn handle_agent_error(e: &anyhow::Error, is_stream_json_mode: bool) {
+fn handle_agent_error(e: &anyhow::Error, emit_stream_error: bool, machine_output: bool) {
     let error_msg = e.to_string();
 
-    if is_stream_json_mode {
+    if emit_stream_error {
         emit_stream_event(&StreamEvent::Error {
             error: error_msg.clone(),
         });
@@ -2605,7 +2638,7 @@ fn handle_agent_error(e: &anyhow::Error, is_stream_json_mode: bool) {
         })
         .unwrap_or(false)
     {
-        if !is_stream_json_mode {
+        if !machine_output {
             output::render_text(
                 "Compaction requested. Should have happened in the agent!",
                 Some(Color::Yellow),
@@ -2615,7 +2648,7 @@ fn handle_agent_error(e: &anyhow::Error, is_stream_json_mode: bool) {
         warn!("Compaction requested. Should have happened in the agent!");
     }
 
-    if !is_stream_json_mode {
+    if !emit_stream_error {
         eprintln!("Error: {}", error_msg);
     }
 }

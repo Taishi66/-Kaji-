@@ -683,6 +683,10 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
             &effective_provider_name,
             &effective_model_name,
             &Some(session_id),
+            matches!(
+                session_config.output_format.as_str(),
+                "json" | "stream-json"
+            ),
         );
     }
     session

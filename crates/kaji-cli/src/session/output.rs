@@ -1362,13 +1362,17 @@ fn shorten_path(path: &str, debug: bool) -> String {
     shortened.join("/")
 }
 
+/// `to_stderr` keeps the banner off stdout when stdout carries machine-readable output.
 pub fn display_session_info(
     resume: bool,
     provider: &str,
     model: &str,
     session_id: &Option<String>,
+    to_stderr: bool,
 ) {
-    set_terminal_title();
+    if !to_stderr {
+        set_terminal_title();
+    }
 
     let status = if resume {
         "resuming"
@@ -1386,38 +1390,43 @@ pub fn display_session_info(
         .unwrap_or_else(|| "unknown".to_string());
 
     // ASCII art daishō-kake (katana over wakizashi on a stand) with session info on the right
-    println!();
-    println!(
-        "  {}  {} {} {} {} {}",
+    let mut banner = String::from("\n");
+    banner.push_str(&format!(
+        "  {}  {} {} {} {} {}\n",
         style("|=|>━━━━━━━━━━━━").white(),
         style("●").green(),
         style(status).dim(),
         style("·").dim(),
         style(provider).dim(),
         style(&model_display).cyan(),
-    );
+    ));
 
     if let Some(id) = session_id {
-        println!(
-            "  {}  {} {} {}",
+        banner.push_str(&format!(
+            "  {}  {} {} {}\n",
             style(" |=|>━━━━━━━").white(),
             style(" ").dim(),
             style(id).dim(),
             style(format!("· {}", cwd_display)).dim(),
-        );
+        ));
     } else {
-        println!(
-            "  {}  {} {}",
+        banner.push_str(&format!(
+            "  {}  {} {}\n",
             style(" |=|>━━━━━━━").white(),
             style(" ").dim(),
             style(format!("  {}", cwd_display)).dim(),
-        );
+        ));
     }
-    println!(
+    banner.push_str(&format!(
         "  {}  {}",
         style("┗━━━━━━━━━━┛").white(),
         style("   kaji is ready").white()
-    );
+    ));
+    if to_stderr {
+        eprintln!("{banner}");
+    } else {
+        println!("{banner}");
+    }
 }
 
 fn set_terminal_title() {
