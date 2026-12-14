@@ -1,4 +1,5 @@
 use super::SystemAutomation;
+use crate::subprocess::SubprocessExt;
 use std::io::Result;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -231,7 +232,10 @@ impl SystemAutomation for LinuxAutomation {
                 // The script will be executed by the Python interpreter directly
             }
 
-            let output = Command::new("python3").arg(&temp_path).output()?;
+            let output = Command::new("python3")
+                .arg(&temp_path)
+                .without_connector_secrets()
+                .output()?;
 
             std::fs::remove_file(temp_path)?;
 

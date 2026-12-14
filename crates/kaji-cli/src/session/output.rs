@@ -8,7 +8,6 @@ use kaji::conversation::message::{
     ToolNameParts, ToolRequest, ToolResponse,
 };
 use kaji::providers::canonical::maybe_get_canonical_model;
-#[cfg(target_os = "windows")]
 use kaji::subprocess::SubprocessExt;
 use kaji::utils::safe_truncate;
 use kaji_providers::conversation::token_usage::Usage;
@@ -208,6 +207,7 @@ pub fn run_status_hook(status: &str) {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .set_no_window()
+                .without_connector_secrets()
                 .status();
 
             #[cfg(not(target_os = "windows"))]
@@ -217,6 +217,7 @@ pub fn run_status_hook(status: &str) {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
+                .without_connector_secrets()
                 .status();
 
             let _ = result;

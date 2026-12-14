@@ -1004,6 +1004,7 @@ async fn run_command_hook_inner(
         None
     };
     let mut process = hook_command(&command, plugin_root, path.as_deref());
+    crate::subprocess::SubprocessExt::without_connector_secrets(&mut process);
     process
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -235,6 +235,7 @@ async fn run_subprocess_for_findings(
     let kaji_bin = std::env::current_exe().context("locate current kaji binary")?;
 
     let mut cmd = Command::new(&kaji_bin);
+    kaji::subprocess::SubprocessExt::without_connector_secrets(&mut cmd);
     cmd.arg("run")
         .arg("--no-session")
         .arg("--quiet")

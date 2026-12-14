@@ -240,7 +240,7 @@ pub async fn execute_shell_command(
             cmd
         };
 
-        cmd.set_no_window();
+        cmd.set_no_window().without_connector_secrets();
 
         let output = cmd
             .stdout(Stdio::piped())

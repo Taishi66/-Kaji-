@@ -4,8 +4,33 @@ use tokio::process::Command;
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
 
+/// The connector tokens kaji may hold in its environment. Same list as
+/// `kaji::config::connectors::SECRET_ENV_KEYS` (this crate cannot depend on
+/// kaji; a kaji-cli test keeps the two equal).
+pub const CONNECTOR_SECRET_ENV_KEYS: [&str; 4] = [
+    "KAJI_GITLAB_TOKEN",
+    "KAJI_REDMINE_API_KEY",
+    "KAJI_SONARQUBE_TOKEN",
+    "KAJI_OKD_TOKEN",
+];
+
 pub trait SubprocessExt {
     fn set_no_window(&mut self) -> &mut Self;
+
+    /// Keeps the connector tokens out of a child process, unless this command
+    /// sets one explicitly.
+    fn without_connector_secrets(&mut self) -> &mut Self;
+}
+
+fn secrets_to_remove(command: &std::process::Command) -> Vec<&'static str> {
+    CONNECTOR_SECRET_ENV_KEYS
+        .into_iter()
+        .filter(|key| {
+            !command
+                .get_envs()
+                .any(|(name, _)| name == std::ffi::OsStr::new(*key))
+        })
+        .collect()
 }
 
 impl SubprocessExt for Command {
@@ -13,6 +38,13 @@ impl SubprocessExt for Command {
         #[cfg(windows)]
         {
             self.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        self
+    }
+
+    fn without_connector_secrets(&mut self) -> &mut Self {
+        for key in secrets_to_remove(self.as_std()) {
+            self.env_remove(key);
         }
         self
     }
@@ -24,6 +56,13 @@ impl SubprocessExt for std::process::Command {
         {
             use std::os::windows::process::CommandExt;
             self.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        self
+    }
+
+    fn without_connector_secrets(&mut self) -> &mut Self {
+        for key in secrets_to_remove(self) {
+            self.env_remove(key);
         }
         self
     }
@@ -60,6 +99,7 @@ fn resolve_login_shell_path() -> Option<String> {
     let mut cmd = CommandWrap::from(std::process::Command::new(&shell));
     cmd.command_mut()
         .args(["-l", "-i", "-c", "echo $PATH"])
+        .without_connector_secrets()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

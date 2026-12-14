@@ -853,6 +853,7 @@ impl ComputerControllerServer {
                     .env("KAJI_TERMINAL", "1")
                     .env("AGENT", "kaji")
                     .set_no_window()
+                    .without_connector_secrets()
                     .output()
                     .await
                     .map_err(|e| {
@@ -873,13 +874,17 @@ impl ComputerControllerServer {
                 if let Some(path) = merged_path() {
                     cmd.env("PATH", path);
                 }
-                cmd.set_no_window().output().await.map_err(|e| {
-                    ErrorData::new(
-                        ErrorCode::INTERNAL_ERROR,
-                        format!("Failed to run script: {}", e),
-                        None,
-                    )
-                })?
+                cmd.set_no_window()
+                    .without_connector_secrets()
+                    .output()
+                    .await
+                    .map_err(|e| {
+                        ErrorData::new(
+                            ErrorCode::INTERNAL_ERROR,
+                            format!("Failed to run script: {}", e),
+                            None,
+                        )
+                    })?
             }
         };
 

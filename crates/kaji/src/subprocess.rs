@@ -36,6 +36,23 @@ pub fn kill_process_group(pid: u32) {
 
 pub trait SubprocessExt {
     fn set_no_window(&mut self) -> &mut Self;
+
+    /// Keeps the connector tokens kaji may hold in its own environment out of
+    /// a child process. A value set explicitly on this command (an extension's
+    /// configured `envs`) is kept. [`configure_subprocess`] applies it; a
+    /// launch that does not go through it must call this itself.
+    fn without_connector_secrets(&mut self) -> &mut Self;
+}
+
+fn secrets_to_remove(command: &std::process::Command) -> Vec<&'static str> {
+    crate::config::connectors::SECRET_ENV_KEYS
+        .into_iter()
+        .filter(|key| {
+            !command
+                .get_envs()
+                .any(|(name, _)| name == std::ffi::OsStr::new(*key))
+        })
+        .collect()
 }
 
 /// Creates a Git command that rejects implicit bare repositories and cannot run a
@@ -48,6 +65,7 @@ pub fn git_command() -> std::process::Command {
         "-c",
         "core.fsmonitor=false",
     ]);
+    command.without_connector_secrets();
     command
 }
 
@@ -56,6 +74,13 @@ impl SubprocessExt for Command {
         #[cfg(windows)]
         {
             self.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        self
+    }
+
+    fn without_connector_secrets(&mut self) -> &mut Self {
+        for key in secrets_to_remove(self.as_std()) {
+            self.env_remove(key);
         }
         self
     }
@@ -70,6 +95,13 @@ impl SubprocessExt for std::process::Command {
         }
         self
     }
+
+    fn without_connector_secrets(&mut self) -> &mut Self {
+        for key in secrets_to_remove(self) {
+            self.env_remove(key);
+        }
+        self
+    }
 }
 
 #[allow(unused_variables)]
@@ -81,4 +113,5 @@ pub fn configure_subprocess(command: &mut Command) {
     #[cfg(target_os = "linux")]
     configure_parent_death_signal(command);
     command.set_no_window();
+    command.without_connector_secrets();
 }

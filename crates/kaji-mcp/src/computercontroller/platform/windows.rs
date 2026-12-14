@@ -15,6 +15,7 @@ impl SystemAutomation for WindowsAutomation {
             .env("KAJI_TERMINAL", "1")
             .env("AGENT", "kaji")
             .set_no_window()
+            .without_connector_secrets()
             .output()?;
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

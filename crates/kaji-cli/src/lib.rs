@@ -16,6 +16,8 @@ pub mod recipes;
 pub mod scenario_tests;
 pub mod session;
 pub mod signal;
+#[cfg(test)]
+mod child_environment_tests;
 #[cfg(feature = "tui")]
 pub mod tui;
 
