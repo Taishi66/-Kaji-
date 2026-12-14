@@ -151,6 +151,12 @@ mod native {
         fixture("engines");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn developer_tools_run_and_network_failures_name_the_sandbox() {
+        fixture("dev-tools");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_jobs_cannot_remove_each_others_metadata_guards() {
@@ -208,9 +214,14 @@ mod native {
                 let output: Vec<_> = stdout(&result).lines().collect();
                 assert_eq!(output[0], "workspace");
                 assert_eq!(output[3], "temp");
+                let path = if cfg!(target_os = "macos") {
+                    "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+                } else {
+                    "/usr/bin:/bin:/usr/sbin:/sbin"
+                };
                 assert_eq!(
                     output[4],
-                    "unset:unset:unset:unset:sandbox-fixture:/usr/bin:/bin:/usr/sbin:/sbin"
+                    format!("unset:unset:unset:unset:sandbox-fixture:{path}")
                 );
                 assert_eq!(output[5], "descendant");
                 assert!(
@@ -427,6 +438,36 @@ mod native {
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                 assert!(!cwd.join("late-marker").exists());
+            }
+            "dev-tools" => {
+                assert!(Command::new("/usr/bin/git")
+                    .args(["init", "-q"])
+                    .current_dir(&cwd)
+                    .status()
+                    .unwrap()
+                    .success());
+                let mut commands = vec![
+                    "/usr/bin/git status --short".to_string(),
+                    "/usr/bin/python3 -c 'print(1)'".into(),
+                    "uname -a".into(),
+                ];
+                for homebrew_tool in ["rg", "node", "npm"] {
+                    if Path::new("/opt/homebrew/bin").join(homebrew_tool).exists() {
+                        commands.push(format!("{homebrew_tool} --version"));
+                    }
+                }
+                for command in commands {
+                    assert_success(&run(&tool, &cwd, command).await);
+                }
+                let result = run(&tool, &cwd, "/usr/bin/curl -sS https://example.com").await;
+                assert_eq!(result.is_error, Some(true), "{result:?}");
+                let text: String = result
+                    .content
+                    .iter()
+                    .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+                    .collect();
+                assert!(text.contains("KAJI_SHELL_SANDBOX=workspace"), "{text}");
+                assert!(!text.contains("Auto configuration failed"), "{text}");
             }
             "configuration" => {
                 std::env::set_var("KAJI_SHELL", "/bin/bash");

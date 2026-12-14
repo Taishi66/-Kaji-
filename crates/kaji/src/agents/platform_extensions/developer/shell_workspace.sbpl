@@ -4,10 +4,12 @@
 (allow process-exec process-fork)
 (allow signal (target same-sandbox))
 (allow process-info* (target same-sandbox))
+; kern.version backs uname(3); node aborts at startup without it.
 (allow sysctl-read
     (sysctl-name-prefix "hw.")
     (sysctl-name "kern.argmax" "kern.hostname" "kern.ostype"
-                 "kern.osrelease" "kern.osversion" "kern.osproductversion"))
+                 "kern.osrelease" "kern.osversion" "kern.osproductversion"
+                 "kern.version"))
 (allow system-mac-syscall (mac-policy-name "vnguard"))
 (allow system-mac-syscall
     (require-all (mac-policy-name "Sandbox") (mac-syscall-number 67)))
@@ -25,6 +27,22 @@
     (subpath "/usr/libexec")
     (subpath "/usr/share")
     (subpath "/Library/Apple")
+    ; /usr/bin/git, python3, clang... are xcrun shims into the active developer
+    ; directory; xcrun reads the xcode-select link and the license record.
+    (literal "/private/var/db/xcode_select_link")
+    (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
+    (subpath "/Applications/Xcode.app/Contents")
+    (subpath "/Library/Developer/CommandLineTools")
+    ; Homebrew executables and the kegs and libraries they link against.
+    ; etc/ (beyond OpenSSL configuration) and var/ stay unreadable.
+    (subpath "/opt/homebrew/bin")
+    (subpath "/opt/homebrew/Cellar")
+    (subpath "/opt/homebrew/opt")
+    (subpath "/opt/homebrew/lib")
+    (regex #"^/opt/homebrew/etc/openssl@[0-9.]+/")
+    ; TLS clients abort on unreadable OpenSSL configuration before reaching the
+    ; network, hiding the real network denial.
+    (subpath "/private/etc/ssl")
     (literal "/private/etc/passwd")
     (literal "/private/etc/group")
     (literal "/private/etc/localtime")

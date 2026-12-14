@@ -12,6 +12,11 @@ mod linux;
 
 pub(crate) const SANDBOX_ENV: &str = "KAJI_SHELL_SANDBOX";
 
+#[cfg(target_os = "macos")]
+const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
+#[cfg(target_os = "linux")]
+const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ShellSandbox {
     #[default]
@@ -113,7 +118,7 @@ impl WorkspaceSandbox {
             command
                 .current_dir(&self.workspace)
                 .env_clear()
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("PATH", SANDBOX_PATH)
                 .env("HOME", scratch.join("home"))
                 .env("TMPDIR", scratch.join("tmp"))
                 .env("LC_ALL", "C")

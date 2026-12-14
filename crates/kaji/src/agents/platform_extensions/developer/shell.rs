@@ -346,6 +346,8 @@ impl LoginPath {
     }
 }
 
+const SANDBOX_FAILURE_NOTICE: &str = "\n\nThis command ran in the kaji workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace): network access, writes outside the workspace and reads outside the allowed system and tool directories are blocked. Errors such as \"Operation not permitted\" or an unresolvable host come from the sandbox.";
+
 pub struct ShellTool {
     output_dir: tempfile::TempDir,
     call_index: AtomicUsize,
@@ -524,6 +526,9 @@ impl ShellTool {
         if is_error {
             if let Some(code) = execution.exit_code.filter(|c| *c != 0) {
                 rendered.push_str(&format!("\n\nCommand exited with code {code}"));
+            }
+            if self.sandbox == ShellSandbox::Workspace {
+                rendered.push_str(SANDBOX_FAILURE_NOTICE);
             }
             let mut error_blocks = vec![Self::visible_text(rendered)];
             if !truncation_notices.is_empty() {
