@@ -215,11 +215,12 @@ impl Agent {
             .await?;
 
         if !self.is_replay() && *self.current_kaji_mode.lock().await == KajiMode::SmartApprove {
-            // Toolshim routes the same tools through `toolshim_tools` instead,
-            // so exactly one of these two lists is ever non-empty.
-            self.tool_inspection_manager.apply_tool_annotations(&tools);
+            // Annotations replace the read-only set, so both lists go in one
+            // call: toolshim routes the same tools through `toolshim_tools`, and
+            // the empty list would otherwise wipe the set the other one built.
+            let annotated: Vec<Tool> = tools.iter().chain(&toolshim_tools).cloned().collect();
             self.tool_inspection_manager
-                .apply_tool_annotations(&toolshim_tools);
+                .apply_tool_annotations(&annotated);
         }
 
         Ok((tools, toolshim_tools, system_prompt, model_config))
@@ -1566,6 +1567,83 @@ mod tests {
         assert_eq!(
             permission_manager.get_smart_approve_permission("frontend__write_tool"),
             Some(PermissionLevel::AskBefore)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn smart_approve_keeps_read_only_tools_without_toolshim() -> anyhow::Result<()> {
+        let data_dir = tempfile::tempdir()?;
+        let data_path = data_dir.path().to_path_buf();
+        let session_manager = Arc::new(SessionManager::new(data_path.clone()));
+        let agent = Agent::with_config(AgentConfig::new(
+            Arc::clone(&session_manager),
+            Arc::new(PermissionManager::new(data_path)),
+            None,
+            KajiMode::SmartApprove,
+            false,
+            KajiPlatform::KajiCli,
+        ));
+        let session = session_manager
+            .create_session(
+                std::env::current_dir()?,
+                "test-readonly-annotations".to_string(),
+                SessionType::Hidden,
+                KajiMode::SmartApprove,
+            )
+            .await?;
+        agent
+            .update_provider(
+                Arc::new(MockProvider),
+                ModelConfig::new("test-model"),
+                &session.id,
+            )
+            .await?;
+        agent
+            .add_extension(
+                crate::agents::extension::ExtensionConfig::Frontend {
+                    name: "frontend".to_string(),
+                    description: "desc".to_string(),
+                    tools: vec![Tool::new(
+                        "frontend__read_tool",
+                        "Read tool",
+                        object!({ "type": "object", "properties": { } }),
+                    )
+                    .annotate(ToolAnnotations::new().read_only(true))],
+                    instructions: None,
+                    bundled: None,
+                    available_tools: vec![],
+                },
+                &session.id,
+            )
+            .await?;
+
+        let (_, toolshim_tools, _, _) = agent
+            .prepare_tools_and_prompt(&session.id, session.working_dir.as_path())
+            .await?;
+        assert!(toolshim_tools.is_empty());
+
+        let call = Message::assistant().with_tool_request(
+            "read-1",
+            Ok(rmcp::model::CallToolRequestParams::new(
+                "frontend__read_tool",
+            )),
+        );
+        let requests: Vec<_> = call
+            .content
+            .iter()
+            .filter_map(|content| content.as_tool_request().cloned())
+            .collect();
+        let results = agent
+            .tool_inspection_manager
+            .inspect_tools(&session.id, &requests, &[], KajiMode::SmartApprove)
+            .await?;
+        assert!(
+            results
+                .iter()
+                .any(|result| result.action == crate::tool_inspection::InspectionAction::Allow),
+            "a read-only tool runs without approval in SmartApprove: {results:?}"
         );
 
         Ok(())
