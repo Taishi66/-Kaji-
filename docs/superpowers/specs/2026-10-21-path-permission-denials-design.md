@@ -50,9 +50,20 @@ validation evidence separate from this source revision's results.
 ## Limits
 
 This checks filesystem paths at inspection time. It cannot prevent a link being
-replaced between inspection and execution, detect hard-link aliases, constrain
-shell/MCP tools, or establish OS isolation. Closing those boundaries requires
-the separate sandbox milestone. Replay consumes recorded tool outcomes and
+replaced between inspection and execution, detect a hard link or another
+spelling of a file that does not exist yet (an existing file is also matched by
+device and inode), constrain shell/MCP tools, or establish OS isolation.
+Closing those boundaries requires the separate sandbox milestone.
+
+A rule never denies a directory tree: `write(secrets)` or `write(secrets *)`
+does not cover `secrets/key.pem`; each protected file needs its own rule.
+`shell(...)` rules match the command text, not what it does: `cat ./secret.txt`,
+`/bin/cat secret.txt`, `cat < secret.txt`, `cat $(echo secret.txt)` or
+`c\at secret.txt` all escape `shell(cat secret.txt)`, and a shell that is not
+denied as a whole can still write a file denied to write/edit
+(`echo > secret.txt`). Only `never_allow: shell` closes that path.
+
+Replay consumes recorded tool outcomes and
 approvals. Inspection verdicts become filesystem-dependent, so both engines now
 record `tool_inspection` events keyed by `(turn_seq, call_idx, request_id)`.
 The model-call index is necessary because the legacy loop can inspect the same
