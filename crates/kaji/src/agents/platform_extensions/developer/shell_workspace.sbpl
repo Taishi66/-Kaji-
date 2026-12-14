@@ -39,9 +39,11 @@
     (subpath "/opt/homebrew/Cellar")
     (subpath "/opt/homebrew/opt")
     (subpath "/opt/homebrew/lib")
-    (regex #"^/opt/homebrew/etc/openssl@[0-9.]+/")
-    ; TLS clients abort on unreadable OpenSSL configuration before reaching the
-    ; network, hiding the real network denial.
+    ; TLS clients abort on unreadable OpenSSL configuration or CA bundle before
+    ; reaching the network, hiding the real network denial. Only those files:
+    ; openssl@*/private holds keys, and cert.pem links into ca-certificates.
+    (regex #"^/opt/homebrew/etc/openssl@[0-9.]+/(openssl\.cnf|cert\.pem)$")
+    (literal "/opt/homebrew/etc/ca-certificates/cert.pem")
     (subpath "/private/etc/ssl")
     (literal "/private/etc/passwd")
     (literal "/private/etc/group")
@@ -62,3 +64,7 @@
     (subpath (param "PROJECT_KAJI"))
     (subpath (param "PROJECT_AGENTS"))
     (subpath (param "PROJECT_CODEX")))
+
+; launchctl prints every launchd job with its arguments and environment, where
+; agents may keep credentials. Unreadable so it cannot be copied and run either.
+(deny file-read* file-map-executable process-exec (literal "/bin/launchctl"))

@@ -481,6 +481,58 @@ mod native {
                     .collect();
                 assert!(text.contains("KAJI_SHELL_SANDBOX=workspace"), "{text}");
                 assert!(!text.contains("Auto configuration failed"), "{text}");
+                // launchctl prints launchd jobs with their arguments and environment.
+                for command in [
+                    "/bin/launchctl list",
+                    "/bin/launchctl print system",
+                    "cp /bin/launchctl copied-launchctl && ./copied-launchctl list",
+                ] {
+                    let result = run(&tool, &cwd, command).await;
+                    assert_eq!(result.is_error, Some(true), "{command}: {result:?}");
+                }
+                for openssl in ["/opt/homebrew/etc/openssl@3", "/opt/homebrew/etc/openssl@4"] {
+                    let openssl = Path::new(openssl);
+                    if !openssl.join("openssl.cnf").exists() {
+                        continue;
+                    }
+                    let readable = run(
+                        &tool,
+                        &cwd,
+                        format!(
+                            "head -c 1 {} >/dev/null && head -c 1 {} >/dev/null",
+                            quote(&openssl.join("openssl.cnf")),
+                            quote(&openssl.join("cert.pem"))
+                        ),
+                    )
+                    .await;
+                    assert_success(&readable);
+                    for unreadable in ["ls private", "ls misc", "head -c 1 ct_log_list.cnf"] {
+                        let (program, name) = unreadable.rsplit_once(' ').unwrap();
+                        let result = run(
+                            &tool,
+                            &cwd,
+                            format!("{program} {}", quote(&openssl.join(name))),
+                        )
+                        .await;
+                        assert_eq!(result.is_error, Some(true), "{unreadable}: {result:?}");
+                    }
+                }
+                if Path::new("/opt/homebrew/bin/openssl").exists() {
+                    let result = run(
+                        &tool,
+                        &cwd,
+                        "/opt/homebrew/bin/openssl s_client -connect example.com:443 </dev/null",
+                    )
+                    .await;
+                    assert_eq!(result.is_error, Some(true), "{result:?}");
+                    let text: String = result
+                        .content
+                        .iter()
+                        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+                        .collect();
+                    assert!(text.contains("KAJI_SHELL_SANDBOX=workspace"), "{text}");
+                    assert!(!text.contains("openssl.cnf"), "{text}");
+                }
             }
             "configuration" => {
                 std::env::set_var("KAJI_SHELL", "/bin/bash");
