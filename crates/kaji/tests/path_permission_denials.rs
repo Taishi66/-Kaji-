@@ -314,15 +314,53 @@ async fn denials_beat_session_grants_persisted_grants_and_readonly_annotations()
             InspectionAction::Deny
         );
     }
+}
+
+#[tokio::test]
+async fn auto_mode_honours_path_and_whole_tool_denials() {
+    let fixture = Fixture::new().await;
+    fixture
+        .permissions
+        .update_user_permission("shell", PermissionLevel::NeverAllow);
+    for path in [
+        PathBuf::from("secret"),
+        PathBuf::from("./sub/../secret"),
+        fixture.session.working_dir.join("secret"),
+    ] {
+        assert_eq!(
+            fixture
+                .inspect(
+                    &fixture.session.id,
+                    fixture.request("auto", path),
+                    KajiMode::Auto
+                )
+                .await,
+            InspectionAction::Deny
+        );
+    }
     assert_eq!(
         fixture
             .inspect(
                 &fixture.session.id,
-                fixture.request("auto", "secret"),
+                fixture.request("other", "other"),
                 KajiMode::Auto
             )
             .await,
         InspectionAction::Allow
+    );
+    let shell = ToolRequest {
+        id: "shell".into(),
+        tool_call: Ok(
+            CallToolRequestParams::new("shell").with_arguments(object!({ "command": "echo hi" }))
+        ),
+        metadata: None,
+        tool_meta: None,
+    };
+    assert_eq!(
+        fixture
+            .inspect(&fixture.session.id, shell, KajiMode::Auto)
+            .await,
+        InspectionAction::Deny
     );
 }
 
@@ -555,7 +593,7 @@ impl kaji::providers::base::Provider for PathWriteProvider {
     }
 }
 
-async fn assert_engine_denies(engine: Option<&str>) {
+async fn assert_engine_denies(engine: Option<&str>, mode: KajiMode) {
     use futures::StreamExt;
     use kaji::agents::{Agent, AgentConfig, ExtensionConfig, KajiPlatform, SessionConfig};
     let memory = TempDir::new().unwrap();
@@ -578,7 +616,7 @@ async fn assert_engine_denies(engine: Option<&str>) {
         fixture.sessions.clone(),
         fixture.permissions.clone(),
         None,
-        KajiMode::Approve,
+        mode,
         true,
         KajiPlatform::KajiCli,
     );
@@ -639,7 +677,7 @@ async fn assert_engine_denies(engine: Option<&str>) {
         .iter()
         .filter(|event| event.kind == "tool_inspection")
         .collect();
-    assert_eq!(inspections.len(), 1, "engine {engine:?}");
+    assert_eq!(inspections.len(), 1, "engine {engine:?} mode {mode:?}");
     let payload: serde_json::Value = serde_json::from_str(&inspections[0].payload_json).unwrap();
     assert_eq!(payload["request_id"], "blocked-write");
     assert!(payload["results"]
@@ -651,10 +689,20 @@ async fn assert_engine_denies(engine: Option<&str>) {
 
 #[tokio::test]
 async fn legacy_engine_denies_aliases_and_records_the_verdict() {
-    assert_engine_denies(None).await;
+    assert_engine_denies(None, KajiMode::Approve).await;
 }
 
 #[tokio::test]
 async fn state_machine_denies_aliases_and_records_the_verdict() {
-    assert_engine_denies(Some("1")).await;
+    assert_engine_denies(Some("1"), KajiMode::Approve).await;
+}
+
+#[tokio::test]
+async fn legacy_engine_denies_aliases_in_auto_mode() {
+    assert_engine_denies(None, KajiMode::Auto).await;
+}
+
+#[tokio::test]
+async fn state_machine_denies_aliases_in_auto_mode() {
+    assert_engine_denies(Some("1"), KajiMode::Auto).await;
 }

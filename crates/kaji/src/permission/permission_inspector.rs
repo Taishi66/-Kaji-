@@ -189,9 +189,7 @@ impl ToolInspector for PermissionInspector {
             })
             .collect();
         let checked_paths: HashSet<_> = path_requests.iter().map(|(id, _)| id.clone()).collect();
-        let path_denials = if matches!(kaji_mode, KajiMode::Approve | KajiMode::SmartApprove)
-            && !path_requests.is_empty()
-        {
+        let path_denials = if kaji_mode != KajiMode::Chat && !path_requests.is_empty() {
             let working_dir = self
                 .session_manager
                 .get_session(session_id, false)
@@ -225,18 +223,18 @@ impl ToolInspector for PermissionInspector {
                 let tool_name = &tool_call.name;
                 let arguments = tool_call.arguments.as_ref();
 
+                let denied = path_denials.contains(&request.id)
+                    || ((!checked_paths.contains(&request.id)
+                        || !permission_manager.has_path_denials(tool_name))
+                        && permission_manager.is_call_denied(tool_name, arguments, None));
                 let action = match kaji_mode {
                     KajiMode::Chat => continue,
+                    // An explicit never_allow rule outranks every mode, Auto included.
+                    _ if denied => InspectionAction::Deny,
                     KajiMode::Auto => InspectionAction::Allow,
                     KajiMode::Approve | KajiMode::SmartApprove => {
-                        // 1. Denials, then session grants, then persisted grants
-                        if path_denials.contains(&request.id)
-                            || ((!checked_paths.contains(&request.id)
-                                || !permission_manager.has_path_denials(tool_name))
-                                && permission_manager.is_call_denied(tool_name, arguments, None))
-                        {
-                            InspectionAction::Deny
-                        } else if self.session_allows(session_id, tool_name, arguments)
+                        // 1. Session grants, then persisted grants
+                        if self.session_allows(session_id, tool_name, arguments)
                             || permission_manager.is_call_allowed(tool_name, arguments)
                         {
                             InspectionAction::Allow
