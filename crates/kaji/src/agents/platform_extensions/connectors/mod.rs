@@ -720,6 +720,56 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn only_a_checked_call_from_a_session_someone_answers_may_write() {
+        use crate::session::session_manager::SessionType;
+        use kaji_providers::kaji_mode::KajiMode;
+
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            dir.path().to_path_buf(),
+        ));
+        let client = gitlab_against(&server)
+            .await
+            .with_session_guard(Arc::clone(&sessions));
+        let session = |kind: SessionType| {
+            let sessions = Arc::clone(&sessions);
+            let dir = dir.path().to_path_buf();
+            async move {
+                sessions
+                    .create_session(dir, "s".to_owned(), kind, KajiMode::Auto)
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let checked =
+            |id: String| ToolCallContext::new(id, None, None).with_permission_checked(true);
+
+        let user = session(SessionType::User).await;
+        assert!(client
+            .write_allowed_in(&checked(user.clone()))
+            .await
+            .is_ok());
+        assert!(client
+            .write_allowed_in(&ToolCallContext::new(user, None, None))
+            .await
+            .is_err());
+        for kind in [
+            SessionType::SubAgent,
+            SessionType::Scheduled,
+            SessionType::Hidden,
+        ] {
+            let id = session(kind).await;
+            assert!(client.write_allowed_in(&checked(id)).await.is_err());
+        }
+        assert!(client
+            .write_allowed_in(&checked("no-such-session".to_owned()))
+            .await
+            .is_err());
+    }
+
     #[test]
     fn a_confirmation_shows_ids_and_the_start_of_every_line() {
         let arguments = rmcp::object!({

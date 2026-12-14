@@ -2713,6 +2713,110 @@ mod tests {
             .collect()
     }
 
+    /// A replayed turn serves the journal's result: a connector write is never
+    /// sent again, and a call missing from the journal is refused, not run.
+    #[cfg(feature = "connectors")]
+    #[tokio::test]
+    async fn a_replayed_connector_write_sends_nothing() {
+        use crate::agents::platform_extensions::connectors::{
+            ConnectorsClient, ConnectorsSettings, SecretSource,
+        };
+
+        struct FakeSecret;
+        impl SecretSource for FakeSecret {
+            fn secret(&self, _key: &str) -> Option<String> {
+                Some("fake-connector-token".to_owned())
+            }
+        }
+
+        let server = wiremock::MockServer::start().await;
+        let settings: ConnectorsSettings =
+            serde_yaml::from_str(&format!("gitlab: {{url: '{}'}}", server.uri())).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let extension_manager =
+            ExtensionManager::new_without_provider(temp_dir.path().join("extensions"));
+        extension_manager
+            .add_client(
+                "connectors".into(),
+                ExtensionConfig::Platform {
+                    name: "connectors".into(),
+                    description: "Connectors".into(),
+                    display_name: None,
+                    bundled: None,
+                    available_tools: vec![],
+                },
+                Arc::new(ConnectorsClient::new(settings, None, Arc::new(FakeSecret)).unwrap()),
+                None,
+                None,
+            )
+            .await;
+
+        let recorded = ToolResponse {
+            id: "w1".to_string(),
+            tool_result: Ok(CallToolResult::success(vec![ContentBlock::text(
+                "resolve discussion abc1 on g/p!4: verified on the remote.",
+            )])),
+            metadata: None,
+        };
+        let cursor = Arc::new(crate::replay::cursor::EventCursor {
+            log_meta: crate::replay::cursor::LogMeta {
+                kaji_version: "test".to_string(),
+                schema_version: 17,
+                idgen_seed: "seed".to_string(),
+            },
+            llm_responses: HashMap::new(),
+            tool_inspections: HashMap::new(),
+            tool_results: HashMap::from([(
+                "w1".to_string(),
+                serde_json::to_string(&recorded).unwrap(),
+            )]),
+            memory_blocks: HashMap::new(),
+            turn_contexts: HashMap::new(),
+            tool_manifests: HashMap::new(),
+            toolshim_messages: HashMap::new(),
+            clock_reads: HashMap::new(),
+            condense_turns: std::collections::HashSet::new(),
+            condense_summaries: HashMap::new(),
+            tool_pair_summaries: HashMap::new(),
+            approvals: HashMap::new(),
+            gate_decisions: HashMap::new(),
+            workflow_artifacts: HashMap::new(),
+            workflow_agents: HashMap::new(),
+            workflow_recipes: HashMap::new(),
+            workflow: None,
+            workflow_final: None,
+            cancelled: false,
+            hook_outputs: HashMap::new(),
+        });
+        let write = || {
+            CallToolRequestParams::new("gitlab_write").with_arguments(object!({
+                "op": "resolve", "project": "g/p", "iid": 4, "discussion_id": "abc1"
+            }))
+        };
+        let replayed = |id: &str| {
+            ToolCallContext::new("s".to_string(), None, Some(id.to_string()))
+                .with_permission_checked(true)
+                .with_replay_cursor(Some(Arc::clone(&cursor)))
+        };
+
+        let served = extension_manager
+            .dispatch_tool_call(&replayed("w1"), write(), CancellationToken::default())
+            .await
+            .unwrap()
+            .result
+            .await
+            .unwrap();
+        assert_eq!(
+            served.content[0].as_text().unwrap().text,
+            "resolve discussion abc1 on g/p!4: verified on the remote."
+        );
+        assert!(extension_manager
+            .dispatch_tool_call(&replayed("w2"), write(), CancellationToken::default())
+            .await
+            .is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_dispatch_that_never_reaches_a_tool_still_records_what_the_model_sees() {
         let temp_dir = tempfile::tempdir().unwrap();

@@ -10,6 +10,8 @@ mod agent_reply;
 mod calculator_extension;
 mod compaction_lifecycle;
 mod condense_lifecycle;
+#[cfg(feature = "connectors")]
+mod connector_write_lifecycle;
 mod dummy_api;
 mod hooks_lifecycle;
 mod memory_lifecycle;
