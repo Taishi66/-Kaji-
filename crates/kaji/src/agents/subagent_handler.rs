@@ -46,6 +46,8 @@ pub struct SubagentRunParams {
 
 pub async fn run_subagent_task(params: SubagentRunParams) -> Result<String, anyhow::Error> {
     let return_last_only = params.return_last_only;
+    let max_turns = params.task_config.max_turns;
+    let cancellation_token = params.cancellation_token.clone();
     let (messages, final_output) = get_agent_messages(params).await.map_err(|e| {
         ErrorData::new(
             ErrorCode::INTERNAL_ERROR,
@@ -58,7 +60,73 @@ pub async fn run_subagent_task(params: SubagentRunParams) -> Result<String, anyh
         return Ok(output);
     }
 
-    Ok(extract_response_text(&messages, return_last_only))
+    let stop = if ends_at_max_turns(&messages) {
+        Some(SubagentStop::MaxTurns(max_turns))
+    } else if cancellation_token.is_some_and(|token| token.is_cancelled()) {
+        Some(SubagentStop::Cancelled)
+    } else {
+        None
+    };
+    Ok(match stop {
+        Some(stop) => stopped_output(&messages, return_last_only, stop),
+        None => extract_response_text(&messages, return_last_only),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubagentStop {
+    MaxTurns(Option<usize>),
+    Cancelled,
+}
+
+fn ends_at_max_turns(messages: &Conversation) -> bool {
+    messages.messages().last().is_some_and(|message| {
+        message.role == rmcp::model::Role::Assistant
+            && message.as_concat_text() == crate::agents::state_machine::MAX_TURNS_MESSAGE
+    })
+}
+
+/// What a delegate that did not finish hands back: its last text, which the
+/// parent would otherwise lose, followed by why it stopped. The max-turns
+/// question is addressed to a user the delegate does not have.
+fn stopped_output(messages: &Conversation, return_last_only: bool, stop: SubagentStop) -> String {
+    let produced: Vec<Message> = messages
+        .messages()
+        .iter()
+        .filter(|message| {
+            message.as_concat_text() != crate::agents::state_machine::MAX_TURNS_MESSAGE
+        })
+        .cloned()
+        .collect();
+    let partial = if return_last_only {
+        produced
+            .iter()
+            .rev()
+            .filter(|message| message.role == rmcp::model::Role::Assistant)
+            .map(Message::as_concat_text)
+            .find(|text| !text.trim().is_empty())
+    } else {
+        Some(extract_response_text(
+            &Conversation::new_unvalidated(produced),
+            false,
+        ))
+        .filter(|text| !text.trim().is_empty())
+    };
+    let reason = match stop {
+        SubagentStop::MaxTurns(Some(limit)) => {
+            format!("it reached its max_turns limit ({limit}) before finishing")
+        }
+        SubagentStop::MaxTurns(None) => {
+            "it reached its max_turns limit before finishing".to_string()
+        }
+        SubagentStop::Cancelled => "it was cancelled before finishing".to_string(),
+    };
+    match partial {
+        Some(partial) => {
+            format!("{partial}\n\n[Subagent stopped: {reason}. The text above is its last output.]")
+        }
+        None => format!("[Subagent stopped: {reason}. It produced no text output.]"),
+    }
 }
 
 fn extract_response_text(messages: &Conversation, return_last_only: bool) -> String {
@@ -313,8 +381,13 @@ pub fn create_tool_notification(
 
 #[cfg(test)]
 mod tests {
-    use super::{create_tool_notification, SUBAGENT_TOOL_REQUEST_TYPE};
-    use crate::conversation::message::MessageContent;
+    use super::{
+        create_tool_notification, ends_at_max_turns, stopped_output, SubagentStop,
+        SUBAGENT_TOOL_REQUEST_TYPE,
+    };
+    use crate::agents::state_machine::MAX_TURNS_MESSAGE;
+    use crate::conversation::message::{Message, MessageContent};
+    use crate::conversation::Conversation;
     use rmcp::model::{CallToolRequestParams, ServerNotification};
     use serde_json::json;
 
@@ -350,6 +423,62 @@ mod tests {
         assert_eq!(
             tool_call.get("name").and_then(|v| v.as_str()),
             Some("developer__shell")
+        );
+    }
+
+    fn delegate_run(texts: &[&str]) -> Conversation {
+        let mut messages = vec![Message::user().with_text("find the line")];
+        messages.extend(
+            texts
+                .iter()
+                .map(|text| Message::assistant().with_text(*text)),
+        );
+        messages.push(Message::assistant().with_tool_request(
+            "call",
+            Ok(CallToolRequestParams::new("developer__shell".to_string())),
+        ));
+        Conversation::new_unvalidated(messages)
+    }
+
+    #[test]
+    fn a_delegate_stopped_at_max_turns_hands_back_its_last_text_and_why() {
+        let mut messages = delegate_run(&["PARTIAL_1"]);
+        messages.push(Message::assistant().with_text(MAX_TURNS_MESSAGE));
+        assert!(ends_at_max_turns(&messages));
+
+        let output = stopped_output(&messages, true, SubagentStop::MaxTurns(Some(2)));
+
+        assert_eq!(
+            output,
+            "PARTIAL_1\n\n[Subagent stopped: it reached its max_turns limit (2) before finishing. \
+             The text above is its last output.]"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_delegate_hands_back_its_last_text_and_why() {
+        let output = stopped_output(
+            &delegate_run(&["PARTIAL_0", "PARTIAL_1"]),
+            true,
+            SubagentStop::Cancelled,
+        );
+
+        assert!(output.starts_with("PARTIAL_1\n\n"), "{output}");
+        assert!(
+            output.contains("it was cancelled before finishing"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_delegate_without_text_says_so() {
+        let mut messages = delegate_run(&[]);
+        messages.push(Message::assistant().with_text(MAX_TURNS_MESSAGE));
+
+        assert_eq!(
+            stopped_output(&messages, true, SubagentStop::MaxTurns(Some(1))),
+            "[Subagent stopped: it reached its max_turns limit (1) before finishing. \
+             It produced no text output.]"
         );
     }
 

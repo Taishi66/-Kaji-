@@ -148,11 +148,21 @@ settings:
         .call("delegate", json!({ "source": "bounded" }));
     api.on("Keep taking actions")
         .unadvertised_call("keep_working", json!({}));
-    api.on(MAX_TURNS_MESSAGE).reply("child stopped on time");
+    api.on("[Subagent stopped").reply("child stopped on time");
 
     let result = pipeline.run(["Delegate the bounded child"]).await?;
     assert_eq!(api.call_count(), 3);
-    result.assert_message(-2, ToolResponse, MAX_TURNS_MESSAGE);
+    result.assert_message(
+        -2,
+        ToolResponse,
+        "[Subagent stopped: it reached its max_turns limit (1) before finishing. \
+         It produced no text output.]",
+    );
+    assert!(!result
+        .conversation()
+        .messages()
+        .iter()
+        .any(|message| message.as_concat_text().contains(MAX_TURNS_MESSAGE)));
     result.assert_message(-1, Agent, "child stopped on time");
 
     Ok(())
