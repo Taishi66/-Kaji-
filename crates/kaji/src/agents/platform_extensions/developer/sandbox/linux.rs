@@ -157,6 +157,33 @@ impl LinuxSandbox {
     }
 }
 
+/// Takes the workspace lock, refusing a workspace another job is using.
+///
+/// A thread of this process that forks a subprocess while the lock is held
+/// hands the child a copy of the lock's descriptor, and the copy keeps the
+/// lock until the child execs. Right after its owner releases it, the lock can
+/// therefore look busy for the few milliseconds a fork-then-exec lasts. A job
+/// that really uses the workspace holds it for its whole command and is still
+/// refused once the short retry window has passed.
+fn acquire_released_lock(lock: &File) -> Result<()> {
+    const ATTEMPTS: u32 = 50;
+    for _ in 1..ATTEMPTS {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context(LOCK_REFUSED);
+            }
+        }
+    }
+    lock.try_lock().context(LOCK_REFUSED)
+}
+
+const LOCK_REFUSED: &str =
+    "workspace shell sandbox is busy or its lock is unavailable; no host fallback is allowed";
+
 fn startup_failure(cause: &str, apparmor_restricts_user_namespaces: bool) -> String {
     let mut message = format!(
         "The workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace) could not start on this host, so the command was NOT run. kaji never runs it outside the sandbox instead. Cause: {cause}"
@@ -224,7 +251,7 @@ impl WorkspaceGuards {
         {
             bail!("shell sandbox lock file must be private and owned by the current user");
         }
-        lock.try_lock().context("workspace shell sandbox is busy or its lock is unavailable; no host fallback is allowed")?;
+        acquire_released_lock(&lock)?;
         let mut guards = Self {
             _lock: lock,
             protected: Vec::new(),
@@ -388,7 +415,41 @@ mod tests {
         assert!(root.path().join(".kaji/keep").exists());
         assert!(!root.path().join(".agents").exists());
         assert!(!root.path().join(".codex").exists());
-        assert!(WorkspaceGuards::prepare(root.path()).is_ok());
+        if let Err(error) = WorkspaceGuards::prepare(root.path()) {
+            panic!("a released workspace must be lockable again: {error:#}");
+        }
+    }
+
+    /// A thread forking while the lock is held hands the child a copy of the
+    /// lock's descriptor, which keeps the lock until the child execs. The
+    /// child here holds that copy for a few milliseconds without exec'ing, as
+    /// a slow fork-then-exec of an unrelated subprocess does.
+    #[test]
+    fn a_lock_still_held_by_a_forked_child_for_a_moment_is_not_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let guards = WorkspaceGuards::prepare(root.path()).unwrap();
+        let lock = guards._lock.as_raw_fd();
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            // Keep only the lock: the locks of concurrent tests stay theirs.
+            unsafe {
+                for descriptor in 3..4096 {
+                    if descriptor != lock {
+                        libc::close(descriptor);
+                    }
+                }
+                libc::usleep(30_000);
+                libc::_exit(0);
+            }
+        }
+        drop(guards);
+        let reacquired = WorkspaceGuards::prepare(root.path());
+        let mut status = 0;
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        if let Err(error) = reacquired {
+            panic!("a workspace released by its owner must be lockable again: {error:#}");
+        }
     }
 
     #[test]
