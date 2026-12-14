@@ -70,8 +70,8 @@ fn shorten(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     let head: String = text.chars().take(max_chars - 1).collect();
-    let cut = match head.rfind(' ') {
-        Some(space) if head[..space].chars().count() > max_chars / 2 => &head[..space],
+    let cut = match head.rsplit_once(' ') {
+        Some((before, _)) if before.chars().count() > max_chars / 2 => before,
         _ => head.as_str(),
     };
     format!(
