@@ -187,6 +187,12 @@ pub(crate) fn is_path_tool(tool_name: &str) -> bool {
     PATH_TOOLS.contains(&tool_name)
 }
 
+/// Whether a `tool_name(spec)` rule can be checked against the tool's calls.
+pub fn evaluates_argument(tool_name: &str) -> bool {
+    let tool_name = canonical_tool_name(tool_name);
+    is_shell_tool(&tool_name) || is_path_tool(&tool_name)
+}
+
 /// The argument a grant spec constrains, for tools that take one.
 pub fn primary_argument(tool_name: &str, arguments: &JsonObject) -> Option<String> {
     let key = if is_shell_tool(tool_name) {
@@ -393,8 +399,9 @@ pub fn call_denied_by_any(
         SpecSet::None => return false,
         SpecSet::Specs(specs) => specs,
     };
+    // A denial whose argument cannot be checked fails closed on the whole tool.
     let Some(call) = call_argument(tool_name, arguments) else {
-        return false;
+        return true;
     };
 
     if is_path_tool(tool_name) {

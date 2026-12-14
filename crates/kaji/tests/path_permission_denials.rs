@@ -147,11 +147,11 @@ fn symlink_loops_fail_closed_only_when_the_tool_has_path_denials() {
         Some(&object!({ "path": "loop" })),
         Some(root.path())
     ));
-    assert!(!denied(
+    assert!(!call_denied_by_any(
+        &[GrantRule::new("write", Some(Spec::exact("secret")))],
         "thirdparty__write",
-        "secret",
-        Path::new("loop"),
-        root.path()
+        Some(&object!({ "path": "loop" })),
+        Some(root.path())
     ));
 }
 
@@ -182,6 +182,48 @@ fn lexical_allow_matching_and_space_boundary_prefixes_are_preserved() {
         Some(&object!({ "path": "folder/secret" })),
         Some(root.path())
     ));
+}
+
+#[test]
+fn argument_rules_the_tool_cannot_evaluate_deny_the_whole_tool() {
+    let root = TempDir::new().unwrap();
+    for (tool, rule, arguments) in [
+        ("read", "secret.txt", object!({ "path": "secret.txt" })),
+        ("read", "secret.txt", object!({ "path": "other.txt" })),
+        ("tree", "secrets", object!({ "path": "secrets" })),
+        ("developer__tree", "secrets", object!({ "path": "." })),
+        ("github__get_issue", "42", object!({ "number": 42 })),
+    ] {
+        let rules = [GrantRule::new(tool, Some(Spec::exact(rule)))];
+        assert!(
+            call_denied_by_any(&rules, tool, Some(&arguments), Some(root.path())),
+            "{tool}({rule})"
+        );
+        assert!(call_denied_by_any(&rules, tool, None, Some(root.path())));
+        assert!(!call_allowed_by(&rules[0], tool, Some(&arguments)));
+    }
+    let shell_rule = [GrantRule::new("shell", Some(Spec::exact("rm -rf /")))];
+    assert!(!call_denied_by_any(
+        &shell_rule,
+        "shell",
+        Some(&object!({ "command": "ls" })),
+        Some(root.path())
+    ));
+}
+
+#[test]
+fn whole_tool_fallback_denials_are_reported_once_loaded() {
+    let root = TempDir::new().unwrap();
+    std::fs::write(
+        root.path().join("permission.yaml"),
+        "user:\n  always_allow:\n  - read(notes.txt)\n  ask_before: []\n  never_allow:\n  - read(secret.txt)\n  - developer__tree(secrets)\n  - shell(rm -rf /)\n  - write(secret)\n  - fetch\n",
+    )
+    .unwrap();
+    let manager = PermissionManager::new(root.path().to_path_buf());
+    assert_eq!(
+        manager.whole_tool_fallback_denials(),
+        ["read(secret.txt)", "developer__tree(secrets)"]
+    );
 }
 
 struct Fixture {
@@ -879,4 +921,39 @@ async fn legacy_engine_denies_aliases_in_auto_mode() {
 #[tokio::test]
 async fn state_machine_denies_aliases_in_auto_mode() {
     assert_engine_denies(Some("1"), KajiMode::Auto).await;
+}
+
+async fn assert_engine_denies_unevaluable_argument_rules(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", engine),
+        ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
+    ]);
+    for mode in [KajiMode::Auto, KajiMode::Approve] {
+        let fixture = Fixture::new().await;
+        fixture
+            .permissions
+            .update_user_permission("tree(secrets)", PermissionLevel::NeverAllow);
+        run_agent(&fixture, mode, "tree", object!({ "path": "." })).await;
+        let events = fixture
+            .sessions
+            .session_events(&fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded_permission_actions(&events),
+            ["\"Deny\""],
+            "{engine:?} {mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_engine_denies_unevaluable_argument_rules() {
+    assert_engine_denies_unevaluable_argument_rules(None).await;
+}
+
+#[tokio::test]
+async fn state_machine_denies_unevaluable_argument_rules() {
+    assert_engine_denies_unevaluable_argument_rules(Some("1")).await;
 }

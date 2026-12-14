@@ -1,7 +1,7 @@
 use crate::agents::extension_manager::canonical_tool_name;
 use crate::config::paths::Paths;
 use crate::permission::grants::{
-    call_allowed_by_any, call_denied_by_any, is_path_tool, GrantRule, Spec,
+    call_allowed_by_any, call_denied_by_any, evaluates_argument, is_path_tool, GrantRule, Spec,
 };
 use rmcp::model::{JsonObject, Tool};
 use serde::{Deserialize, Serialize};
@@ -91,10 +91,18 @@ impl PermissionManager {
             fs::create_dir_all(&config_dir).expect("Failed to create config directory");
             HashMap::new()
         };
-        PermissionManager {
+        let manager = PermissionManager {
             config_path: permission_path,
             permission_map: RwLock::new(permission_map),
+        };
+        let fallback = manager.whole_tool_fallback_denials();
+        if !fallback.is_empty() {
+            tracing::warn!(
+                "never_allow rules {} name an argument their tool does not expose; each denies the whole tool",
+                fallback.join(", ")
+            );
         }
+        manager
     }
 
     pub fn instance() -> Arc<PermissionManager> {
@@ -245,6 +253,16 @@ impl PermissionManager {
     ) -> bool {
         let rules = self.rules_of(|config| &config.never_allow);
         call_denied_by_any(&rules, tool_name, arguments, working_dir)
+    }
+
+    /// The `never_allow` entries naming an argument their tool does not expose: each
+    /// denies the tool as a whole.
+    pub fn whole_tool_fallback_denials(&self) -> Vec<String> {
+        self.rules_of(|config| &config.never_allow)
+            .into_iter()
+            .filter(|rule| rule.spec.is_some() && !evaluates_argument(&rule.tool_name))
+            .map(|rule| rule.to_string())
+            .collect()
     }
 
     pub(crate) fn has_path_denials(&self, tool_name: &str) -> bool {
