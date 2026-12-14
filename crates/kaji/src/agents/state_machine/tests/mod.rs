@@ -52,6 +52,26 @@ async fn max_turns_counts_inference_calls_and_injects_budget() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_reply_that_closes_the_turn_on_its_last_allowed_inference_is_kept() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_max_turns(2);
+    api.on("add one").call(ADD, value(1));
+    api.on("result: 1").reply("The total is 1");
+
+    let result = pipeline.run(["add one"]).await?;
+
+    assert_eq!(api.call_count(), 2);
+    result.assert_message(-1, Agent, "The total is 1");
+    assert!(result
+        .conversation()
+        .messages()
+        .iter()
+        .all(|message| message.as_concat_text() != state_machine::MAX_TURNS_MESSAGE));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn turn_context_is_persisted_once_per_turn_and_reused_across_inferences() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     api.on("add one").call(ADD, value(1));
