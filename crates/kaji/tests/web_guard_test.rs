@@ -4,6 +4,8 @@
 //! connexion (schéma, port, adresse résolue), et les cas « autorisés » visent un
 //! serveur HTTP local monté par le test.
 
+kaji_test_support::isolated_home!();
+
 use kaji::agents::platform_extensions::web::error::WebError;
 use kaji::agents::platform_extensions::web::fetch::{fetch_guarded, FetchPolicy};
 use std::net::IpAddr;

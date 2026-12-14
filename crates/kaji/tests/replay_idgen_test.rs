@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::replay::idgen::{default_idgen, IdGen, SessionIdGen};
 
 #[test]

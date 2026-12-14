@@ -9,6 +9,8 @@
 //! journal troué
 //! (`docs/superpowers/plans/2026-08-27-event-log-v2-replay-exact.md`, Task 12).
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use kaji::config::KajiMode;
 use kaji::replay::cursor::{EventCursor, ReplayUnavailable};

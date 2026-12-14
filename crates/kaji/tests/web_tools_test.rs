@@ -1,6 +1,8 @@
 //! Les deux outils de l'extension `web` : recherche derrière `SearchBackend`
 //! (trois implémentations, serveur local en guise d'API) et extraction lisible.
 
+kaji_test_support::isolated_home!();
+
 use kaji::agents::platform_extensions::web::error::WebError;
 use kaji::agents::platform_extensions::web::extract::html_to_markdown;
 use kaji::agents::platform_extensions::web::fetch::{run_fetch, FetchMode, FetchPolicy};

@@ -2,6 +2,8 @@
 //! standard, donc son `tool_result` est journalisé puis servi depuis le journal.
 //! Le serveur cible compte ses requêtes — le rejeu n'en ajoute aucune.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

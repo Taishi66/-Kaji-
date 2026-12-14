@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};

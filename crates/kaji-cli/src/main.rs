@@ -1,5 +1,8 @@
 #![recursion_limit = "256"]
 
+#[cfg(test)]
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use kaji_cli::cli::cli;
 

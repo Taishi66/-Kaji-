@@ -6139,6 +6139,7 @@ dependencies = [
  "kaji-core",
  "kaji-mcp",
  "kaji-providers",
+ "kaji-test-support",
  "libc",
  "open",
  "quick-xml 0.41.0",
@@ -6375,10 +6376,12 @@ name = "kaji-test-support"
 version = "1.45.0"
 dependencies = [
  "axum",
+ "ctor 0.2.9",
  "env-lock",
  "opentelemetry 0.32.0",
  "rmcp 3.0.0",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

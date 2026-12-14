@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::tool_monitor::RepetitionInspector;
 use rmcp::model::CallToolRequestParams;
 use rmcp::object;

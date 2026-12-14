@@ -1,6 +1,8 @@
 //! The inference that requested a tool was paid for even when the user cancels
 //! the tool: both agent loops must count its usage (AGENTS.md parity).
 
+kaji_test_support::isolated_home!();
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use kaji::agents::{Agent, AgentConfig, AgentEvent, KajiPlatform, SessionConfig};

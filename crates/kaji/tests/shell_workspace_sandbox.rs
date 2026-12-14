@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native {
     use std::path::{Path, PathBuf};

@@ -9,6 +9,8 @@
 //! prompt au point où elles convergent (`Agent::reply`), donc une parité
 //! rompue se verrait ici.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

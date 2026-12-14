@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+kaji_test_support::isolated_home!();
+
 use kaji::subprocess::configure_subprocess;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;

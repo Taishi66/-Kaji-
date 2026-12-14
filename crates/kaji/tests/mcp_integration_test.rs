@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use serde::Deserialize;
 
 use std::collections::HashMap;

@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use dotenvy::dotenv;
 use futures::StreamExt;

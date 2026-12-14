@@ -17,6 +17,8 @@
 //! part, aucune décision vivante n'est acceptée. Un témoin branché **sur** le
 //! runner du rejeu le prouve — un témoin gardé à côté ne prouverait rien.
 
+kaji_test_support::isolated_home!();
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

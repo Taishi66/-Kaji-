@@ -2,6 +2,8 @@
 //! enregistrée par le vrai pipeline (Tasks 5-7), `ReplayProvider` resert les
 //! chunks de chaque appel LLM après vérification du `request_hash`.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

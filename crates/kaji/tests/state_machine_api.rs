@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

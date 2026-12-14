@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 #[cfg(unix)]
 mod unix {
     use kaji::agents::platform_extensions::developer::shell::{ShellParams, ShellTool};

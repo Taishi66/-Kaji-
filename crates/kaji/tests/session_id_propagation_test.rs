@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::conversation::message::Message;
 use kaji::providers::api_client::{ApiClient, AuthMethod};
 use kaji::providers::base::Provider;

@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::memory_curator::{apply_ops, curator_model, parse_curator_ops, CuratorOp, CURATOR_CAP};
 use kaji_core::facts::{CreatedBy, Fact, FactStore, FactType};
 use kaji_providers::model::ModelConfig;

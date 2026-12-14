@@ -5,6 +5,8 @@
 //! ses gates servies depuis le journal (aucune approbation redemandée), et le
 //! runner de production rattache bien la session enfant à la session parente.
 
+kaji_test_support::isolated_home!();
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

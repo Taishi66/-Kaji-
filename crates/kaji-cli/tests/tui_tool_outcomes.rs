@@ -1,5 +1,7 @@
 #![cfg(feature = "tui")]
 
+kaji_test_support::isolated_home!();
+
 use kaji::agents::{AgentEvent, DECLINED_RESPONSE, INTERRUPTED_RESPONSE};
 use kaji::conversation::message::Message;
 use kaji::conversation::Conversation;

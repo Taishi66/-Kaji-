@@ -134,6 +134,7 @@ ratatui = ["dep:ratatui"]
 
 [dev-dependencies]
 env-lock.workspace = true
+kaji-test-support = { path = "../kaji-test-support", default-features = false }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true }

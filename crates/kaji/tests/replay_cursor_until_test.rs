@@ -5,6 +5,8 @@
 //! (« replay jusqu'au tour N-1 possible avec --until »), que le CLI de rejeu
 //! (Task 11) affiche.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use kaji::config::KajiMode;
 use kaji::replay::cursor::{EventCursor, ReplayUnavailable};

@@ -1,6 +1,9 @@
 //! CLI wrapper for the analyze platform extension.
 //! Usage: cargo run -p kaji --bin analyze_cli -- <path> [--focus <symbol>] [--depth <n>] [--follow <n>] [--force]
 
+#[cfg(test)]
+kaji_test_support::isolated_home!();
+
 use clap::Parser;
 use kaji::agents::platform_extensions::analyze::{format, graph, AnalyzeClient};
 use rayon::prelude::*;

@@ -13,6 +13,8 @@
 //! Run vision tests (requires a vision-capable model like gemma-4):
 //!   TEST_VISION_MODEL="unsloth/gemma-4-E4B-it-GGUF:Q4_K_M" cargo test -p kaji --test local_inference_integration test_local_inference_vision -- --ignored
 
+kaji_test_support::isolated_home!();
+
 use base64::prelude::*;
 use futures::StreamExt;
 use kaji::conversation::message::Message;

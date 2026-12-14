@@ -84,6 +84,16 @@ pub(crate) fn isolate_test_memory_dir() {
     });
 }
 
+/// Every unit test shares one memory store, and their sessions reuse the same
+/// ids, so the journal of whichever test runs late enough arms a background
+/// curation and its provider receives one request more than the test expects.
+/// No unit test exercises curation, so none is ever armed.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn no_background_curation_in_unit_tests() {
+    LAST_CURATION_SECS.store(u64::MAX, Ordering::Release);
+}
+
 /// Directory holding the project-scoped facts for `working_dir`. Inside a git
 /// worktree the facts live in the repo (`.kaji/memory`) so they travel with it;
 /// outside one they fall back to a per-path dir under the memory dir.

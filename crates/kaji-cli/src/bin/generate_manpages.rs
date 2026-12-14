@@ -16,6 +16,9 @@
 //!
 //! Output: target/man/kaji.1, target/man/kaji-session.1, etc.
 
+#[cfg(test)]
+kaji_test_support::isolated_home!();
+
 use clap::CommandFactory;
 use clap_mangen::Man;
 use kaji_cli::Cli;

@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::subprocess::git_command;
 use std::fs;
 use std::path::Path;

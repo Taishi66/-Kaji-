@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::conversation::message::ToolRequest;
 use kaji::permission::permission_judge::PermissionCheckResult;
 use kaji::tool_inspection::{

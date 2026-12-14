@@ -12,6 +12,8 @@
 //! son hash de requête (échec bruyant, mais spurieux). C'est la cause de flake
 //! mesurée sur les suites `replay_*`.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

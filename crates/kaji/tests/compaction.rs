@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;

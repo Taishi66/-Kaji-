@@ -1,3 +1,6 @@
+#[cfg(test)]
+kaji_test_support::isolated_home!();
+
 /// Build canonical models from models.dev API
 ///
 /// This script fetches models from models.dev and converts them to canonical format.

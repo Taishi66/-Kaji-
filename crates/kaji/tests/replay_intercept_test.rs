@@ -5,6 +5,8 @@
 //! s'il est appelé pendant un rejeu. Le compteur est l'assertion, la panique la
 //! sécurité — un intercepteur manquant se voit des deux côtés.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

@@ -1,5 +1,7 @@
 #![cfg(feature = "tui")]
 
+kaji_test_support::isolated_home!();
+
 use kaji_cli::tui::app::ToolApprovalRequest;
 use rmcp::object;
 

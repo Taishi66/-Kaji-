@@ -13,6 +13,8 @@
 //! bout, à travers la boucle réelle, ce que `replay_provider_test` ne vérifie
 //! qu'au niveau du provider.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

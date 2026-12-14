@@ -1,3 +1,6 @@
+#[cfg(test)]
+kaji_test_support::isolated_home!();
+
 use kaji::acp::custom_notifications::custom_notification_schemas;
 use kaji::acp::server::{agent_request_schemas, KajiAcpAgent};
 use schemars::SchemaGenerator;

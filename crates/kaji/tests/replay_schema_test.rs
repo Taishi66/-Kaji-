@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::config::KajiMode;
 use kaji::session::session_manager::SessionType;
 use kaji::session::{Session, SessionManager};

@@ -10,6 +10,8 @@
 //! Run with a specific model:
 //!   TEST_MODEL="bartowski/Qwen_Qwen3-32B-GGUF:Q4_K_M" cargo test -p kaji --test local_inference_perf -- --ignored --nocapture
 
+kaji_test_support::isolated_home!();
+
 use kaji::conversation::message::Message;
 use kaji::providers::create;
 use kaji_providers::model::ModelConfig;

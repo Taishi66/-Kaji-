@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use futures::StreamExt;
 use kaji::conversation::message::{Message, MessageContent};

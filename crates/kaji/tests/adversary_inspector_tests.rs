@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::config::KajiMode;
 use kaji::conversation::message::{Message, MessageContent, ToolRequest};
 use kaji::security::adversary_inspector::AdversaryInspector;

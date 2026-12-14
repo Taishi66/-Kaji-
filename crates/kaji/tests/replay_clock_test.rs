@@ -1,3 +1,5 @@
+kaji_test_support::isolated_home!();
+
 use kaji::replay::clock::{FixedClock, PromptClock, RealClock};
 
 #[test]

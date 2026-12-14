@@ -1,3 +1,4 @@
+pub mod home;
 pub mod mcp;
 pub mod otel;
 pub mod session;

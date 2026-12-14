@@ -15,6 +15,8 @@
 //! - le rejeu strict resert les chunks enregistrés à partir de la requête qui
 //!   porte l'image.
 
+kaji_test_support::isolated_home!();
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;

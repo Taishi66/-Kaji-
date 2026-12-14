@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+kaji_test_support::isolated_home!();
+
 #[allow(dead_code)]
 #[path = "acp_common_tests/mod.rs"]
 mod common_tests;

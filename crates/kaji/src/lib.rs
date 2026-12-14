@@ -54,6 +54,10 @@ pub mod slash_commands;
 pub mod source_roots;
 pub mod sources;
 pub mod subprocess;
+#[cfg(test)]
+mod test_home;
+#[cfg(test)]
+kaji_test_support::isolated_home!();
 pub mod token_counter;
 mod tool_call_labels;
 pub mod tool_inspection;

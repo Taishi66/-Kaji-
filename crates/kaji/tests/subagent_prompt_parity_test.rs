@@ -3,6 +3,8 @@
 //! instructions are rendered by the default template, which the override
 //! replaces (AGENTS.md parity requirement).
 
+kaji_test_support::isolated_home!();
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use kaji::agents::extension::ExtensionConfig;

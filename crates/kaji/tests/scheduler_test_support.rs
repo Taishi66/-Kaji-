@@ -1,6 +1,8 @@
 //! Test-only utilities for the scheduler
 #![cfg(test)]
 
+kaji_test_support::isolated_home!();
+
 use once_cell::sync::Lazy;
 use std::sync::Arc;
 use tokio::sync::Mutex;
