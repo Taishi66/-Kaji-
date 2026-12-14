@@ -94,6 +94,14 @@ static TEST_REPORT: std::sync::LazyLock<Arc<TestReport>> =
     std::sync::LazyLock::new(TestReport::new);
 static ENV_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
+/// Keeps the cross-session memory store of the user out of these tests: its
+/// recall would otherwise be spliced into every prompt sent to the provider.
+fn isolated_memory_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().expect("isolated memory dir"))
+        .path()
+}
+
 struct ProviderFixture {
     name: String,
     image_model: Option<String>,
@@ -212,8 +220,10 @@ impl ProviderTestConfig {
 
 impl ProviderFixture {
     async fn setup(config: &ProviderTestConfig, mode: KajiMode) -> Result<Self> {
-        let mut env_vars: Vec<(&'static str, Option<&str>)> =
-            vec![("KAJI_MODE", Some(<&str>::from(mode)))];
+        let mut env_vars: Vec<(&'static str, Option<&str>)> = vec![
+            ("KAJI_MODE", Some(<&str>::from(mode))),
+            ("KAJI_MEMORY_DIR", isolated_memory_dir().to_str()),
+        ];
         for &var in config.clear_env {
             env_vars.push((var, None));
         }
@@ -662,50 +672,38 @@ async fn test_provider(config: ProviderTestConfig) -> Result<()> {
         return Ok(());
     }
 
+    // Each step runs boxed: a debug build gives every awaited future its own
+    // stack slot, and inlining all of them made this frame alone ~880 KB, which
+    // overflowed the 2 MiB test-thread stack under the agent's own frames.
+    macro_rules! step {
+        ($mode:expr, $check:ident) => {
+            Box::pin(async { run_test($mode).await?.$check().await }).await?
+        };
+    }
+
     let result: Result<()> = async {
-        run_test(KajiMode::Auto).await?.test_model_listing().await?;
-        run_test(KajiMode::Auto)
-            .await?
-            .test_basic_response()
-            .await?;
+        step!(KajiMode::Auto, test_model_listing);
+        step!(KajiMode::Auto, test_basic_response);
         if config.test_mcp_tools {
-            run_test(KajiMode::Auto).await?.test_tool_usage().await?;
-            run_test(KajiMode::Auto)
-                .await?
-                .test_image_content_support()
-                .await?;
+            step!(KajiMode::Auto, test_tool_usage);
+            step!(KajiMode::Auto, test_image_content_support);
         }
         if config.model_switch_name.is_some() {
-            run_test(KajiMode::Auto).await?.test_model_switch().await?;
+            step!(KajiMode::Auto, test_model_switch);
         }
         if config.test_context_length_exceeded {
-            run_test(KajiMode::Auto)
-                .await?
-                .test_context_length_exceeded_error()
-                .await?;
+            step!(KajiMode::Auto, test_context_length_exceeded_error);
         }
         if config.test_permissions {
-            run_test(KajiMode::Approve)
-                .await?
-                .test_permission_allow()
-                .await?;
-            run_test(KajiMode::Approve)
-                .await?
-                .test_permission_deny()
-                .await?;
+            step!(KajiMode::Approve, test_permission_allow);
+            step!(KajiMode::Approve, test_permission_deny);
             if config.test_smart_approve {
-                run_test(KajiMode::SmartApprove)
-                    .await?
-                    .test_smart_approve_llm_detect()
-                    .await?;
-                run_test(KajiMode::SmartApprove)
-                    .await?
-                    .test_smart_approve_readonly()
-                    .await?;
+                step!(KajiMode::SmartApprove, test_smart_approve_llm_detect);
+                step!(KajiMode::SmartApprove, test_smart_approve_readonly);
             }
         }
         if config.test_mode_update {
-            run_test(KajiMode::Auto).await?.test_mode_update().await?;
+            step!(KajiMode::Auto, test_mode_update);
         }
         Ok(())
     }
