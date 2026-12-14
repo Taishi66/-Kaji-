@@ -1477,9 +1477,13 @@ impl CliSession {
                             if first_token_at.is_none() && message_has_text(&message) {
                                 first_token_at = Some(Instant::now());
                             }
-                            if let Some((id, security_prompt)) = find_tool_confirmation(&message) {
+                            if let Some((id, tool_name, security_prompt)) = find_tool_confirmation(&message) {
+                                let confirmed_write =
+                                    kaji::config::connectors::is_confirmed_write(&tool_name);
                                 let permission = if interactive {
                                     prompt_tool_confirmation(&security_prompt)?
+                                } else if confirmed_write {
+                                    headless_confirmation(&tool_name)
                                 } else {
                                     // Non-interactive/headless mode: refuse to run in
                                     // Approve/SmartApprove modes since auto-allowing would
@@ -2264,15 +2268,32 @@ fn prompt_tool_confirmation(security_prompt: &Option<String>) -> Result<Permissi
 }
 
 /// Extract tool confirmation request from a message
-fn find_tool_confirmation(message: &Message) -> Option<(String, Option<String>)> {
+fn find_tool_confirmation(message: &Message) -> Option<(String, String, Option<String>)> {
     message.content.iter().find_map(|content| {
         if let MessageContent::ActionRequired(action) = content {
-            if let ActionRequiredData::ToolConfirmation { id, prompt, .. } = &action.data {
-                return Some((id.clone(), prompt.clone()));
+            if let ActionRequiredData::ToolConfirmation {
+                id,
+                tool_name,
+                prompt,
+                ..
+            } = &action.data
+            {
+                return Some((id.clone(), tool_name.clone(), prompt.clone()));
             }
         }
         None
     })
+}
+
+/// What a headless session answers for a tool it cannot ask anyone about: a
+/// connector write is refused, whatever the mode; anything else keeps the
+/// historical auto-allow of Auto mode.
+fn headless_confirmation(tool_name: &str) -> Permission {
+    if kaji::config::connectors::is_confirmed_write(tool_name) {
+        Permission::DenyOnce
+    } else {
+        Permission::AllowOnce
+    }
 }
 
 /// Extract elicitation request from a message
@@ -2754,6 +2775,34 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use test_case::test_case;
+
+    #[test]
+    fn headless_refuses_a_connector_write_it_cannot_ask_about() {
+        for tool_name in [
+            "gitlab_write",
+            "redmine_write",
+            "connectors__gitlab_write",
+            "functions.redmine_write",
+        ] {
+            assert_eq!(headless_confirmation(tool_name), Permission::DenyOnce);
+        }
+        assert_eq!(headless_confirmation("shell"), Permission::AllowOnce);
+        assert_eq!(headless_confirmation("gitlab"), Permission::AllowOnce);
+    }
+
+    #[test]
+    fn the_confirmation_carries_the_tool_name() {
+        let message = Message::assistant().with_action_required(
+            "req-1".to_owned(),
+            "gitlab_write".to_owned(),
+            rmcp::model::JsonObject::new(),
+            Some("GitLab git.test — resolve".to_owned()),
+        );
+        let (id, tool_name, prompt) = find_tool_confirmation(&message).expect("a confirmation");
+        assert_eq!(id, "req-1");
+        assert_eq!(tool_name, "gitlab_write");
+        assert_eq!(prompt.as_deref(), Some("GitLab git.test — resolve"));
+    }
 
     #[test]
     fn headless_rejects_a_final_provider_error() {
