@@ -389,6 +389,17 @@ async fn wait_for_stage(handle: &crate::workflow::WorkflowHandle, stage: &str, w
         });
 }
 
+async fn wait_for_agents(runner: &FixtureRunner, count: usize) {
+    let poll = async {
+        while runner.started().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .unwrap_or_else(|_| panic!("{count} agent(s) jamais partis — vu {:?}", runner.started()));
+}
+
 #[tokio::test]
 async fn a_dag_runs_topologically_and_feeds_artifacts_to_its_descendants() {
     let fixture = Fixture::new().await;
@@ -429,7 +440,7 @@ async fn a_gate_holds_the_stage_until_it_is_approved() {
 
     // Le stage gaté attend : rien ne part au-delà du build tant que personne
     // n'a décidé.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     assert_eq!(runner.started(), vec!["build.compile".to_string()]);
     assert_eq!(
         handle.snapshot().stage("deploie").unwrap().state,
@@ -458,7 +469,7 @@ async fn a_denied_gate_cancels_the_stage_and_everything_downstream() {
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     assert_eq!(handle.deny("deploie"), GateVerdict::Applied);
     let state = run.await.unwrap().unwrap();
 
@@ -602,7 +613,7 @@ async fn the_v2_kinds_are_journalled_in_execution_order() {
     let executor = fixture.executor(spec(GATED), Arc::clone(&runner)).await;
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     handle.approve("deploie");
     run.await.unwrap().unwrap();
 
@@ -677,7 +688,7 @@ async fn a_replayed_gate_comes_from_the_log_instead_of_a_live_decision() {
     let executor = recorded.executor(spec(GATED), Arc::clone(&runner)).await;
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     handle.approve("deploie");
     run.await.unwrap().unwrap();
 
@@ -731,7 +742,7 @@ async fn a_cancellation_taken_at_a_waiting_gate_replays_as_a_cancellation() {
     let executor = recorded.executor(spec(GATED), Arc::clone(&runner)).await;
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     handle.cancel().await;
     let recorded_state = tokio::time::timeout(Duration::from_secs(5), run)
         .await
@@ -1073,7 +1084,7 @@ async fn a_decision_on_a_dead_or_unknown_stage_is_refused() {
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     assert_eq!(handle.approve("inconnu"), GateVerdict::UnknownStage);
     assert_eq!(handle.deny("deploie"), GateVerdict::Applied);
     run.await.unwrap().unwrap();
@@ -1141,7 +1152,7 @@ async fn cancelling_a_waiting_gate_ends_the_workflow_with_a_closed_journal() {
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     assert_eq!(
         handle.snapshot().stage("deploie").unwrap().state,
         StageState::Waiting
@@ -1264,7 +1275,28 @@ stages:
 
         // `casse` a déjà rendu son erreur, `suspendu` attend : l'annulation
         // n'arrive qu'ensuite, donc l'échec n'est pas imputable à la coupure.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let agent_state = |name: &str| {
+            handle
+                .snapshot()
+                .stage("melange")
+                .and_then(|stage| {
+                    stage
+                        .agents
+                        .iter()
+                        .find(|agent| agent.name == name)
+                        .cloned()
+                })
+                .map(|agent| agent.state)
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(agent_state("casse"), Some(AgentState::Failed(_)))
+                || agent_state("suspendu") != Some(AgentState::Running)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("`casse` échoue et `suspendu` tourne avant l'annulation");
         handle.cancel().await;
 
         let state = tokio::time::timeout(Duration::from_secs(5), run)
@@ -2058,7 +2090,7 @@ async fn a_pause_asked_after_the_fan_out_left_is_refused_by_name() {
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_agents(&runner, 1).await;
     assert_eq!(
         runner.started(),
         vec!["collecte.scan".to_string()],
@@ -2167,7 +2199,7 @@ async fn a_pause_asked_during_a_gate_takes_effect_after_the_decision() {
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Waiting).await;
     assert_eq!(
         handle.snapshot().stage("deploie").unwrap().state,
         StageState::Waiting,
@@ -2176,7 +2208,7 @@ async fn a_pause_asked_during_a_gate_takes_effect_after_the_decision() {
     assert!(handle.pause("deploie").applied());
     assert_eq!(handle.approve("deploie"), GateVerdict::Applied);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "deploie", StageState::Paused).await;
     assert_eq!(
         handle.snapshot().stage("deploie").unwrap().state,
         StageState::Paused,
