@@ -18,6 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
 
+/// Keeps these tests off the real user data dirs. Process-wide caches pin the
+/// first root they see, so every test in the binary shares one.
+fn isolated_root() -> &'static std::path::Path {
+    static ROOT: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| TempDir::new().expect("isolated data root"))
+        .path()
+}
+
 struct MockCompactionProvider {
     /// Tracks whether compaction has occurred (for context limit recovery case)
     has_compacted: Arc<AtomicBool>,
@@ -310,9 +318,21 @@ fn assert_conversation_compacted(conversation: &Conversation) {
         }
     }
 
+    // Compaction leaves a "* Compacted" marker in the transcript for the user
+    // (and resume) right after the continuation; it stays out of the agent context.
+    let marker_index = summary_index + 2;
+    let marker = messages
+        .get(marker_index)
+        .expect("Compaction should leave a transcript marker after the continuation");
+    assert_eq!(marker.as_concat_text(), "* Compacted");
+    assert!(
+        marker.is_user_visible() && !marker.is_agent_visible(),
+        "The compaction marker should be user-only"
+    );
+
     // The projected replay of the preserved user message is agent-only. Any
     // ordinary messages appended after it should remain visible to both sides.
-    let continuation_end = summary_index + 2;
+    let continuation_end = marker_index + 1;
     for (idx, msg) in messages.iter().enumerate() {
         if idx >= continuation_end {
             assert!(
@@ -341,9 +361,15 @@ fn assert_conversation_compacted(conversation: &Conversation) {
     }
 }
 
-#[tokio::test]
-async fn test_manual_compaction_updates_token_counts_and_conversation() -> Result<()> {
+async fn manual_compaction_updates_token_counts_and_conversation(
+    state_machine: Option<&str>,
+) -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", state_machine),
+        ("KAJI_PATH_ROOT", isolated_root().to_str()),
+        ("KAJI_MEMORY_DIR", None),
+    ]);
     let agent = Agent::new();
 
     // Setup session with initial messages
@@ -429,9 +455,13 @@ async fn test_manual_compaction_updates_token_counts_and_conversation() -> Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn test_auto_compaction_during_reply() -> Result<()> {
+async fn auto_compaction_during_reply(state_machine: Option<&str>) -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", state_machine),
+        ("KAJI_PATH_ROOT", isolated_root().to_str()),
+        ("KAJI_MEMORY_DIR", None),
+    ]);
     let agent = Agent::new();
 
     // Setup session with many messages to have substantial context
@@ -589,9 +619,13 @@ async fn test_auto_compaction_during_reply() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_context_limit_recovery_compaction() -> Result<()> {
+async fn context_limit_recovery_compaction(state_machine: Option<&str>) -> Result<()> {
     let temp_dir = TempDir::new()?;
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", state_machine),
+        ("KAJI_PATH_ROOT", isolated_root().to_str()),
+        ("KAJI_MEMORY_DIR", None),
+    ]);
     let agent = Agent::new();
 
     // Setup session with messages that will push context over the limit
@@ -761,4 +795,19 @@ async fn test_context_limit_recovery_compaction() -> Result<()> {
     assert_conversation_compacted(&updated_conversation);
 
     Ok(())
+}
+
+#[tokio::test]
+async fn test_manual_compaction_updates_token_counts_and_conversation() -> Result<()> {
+    manual_compaction_updates_token_counts_and_conversation(None).await
+}
+
+#[tokio::test]
+async fn test_auto_compaction_during_reply() -> Result<()> {
+    auto_compaction_during_reply(None).await
+}
+
+#[tokio::test]
+async fn test_context_limit_recovery_compaction() -> Result<()> {
+    context_limit_recovery_compaction(None).await
 }
