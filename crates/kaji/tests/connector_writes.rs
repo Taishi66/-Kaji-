@@ -670,6 +670,35 @@ async fn a_lost_time_entry_without_a_match_is_unknown() {
     assert!(text.contains("- time entry: not applied"), "{text}");
 }
 
+/// GitLab runs a line starting with `/` as a quick action (merge, approve,
+/// close…), an action the confirmation would not have shown: refused locally.
+#[tokio::test]
+async fn a_quick_action_line_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    gitlab_user(&server).await;
+    let client = client("gitlab", &server);
+    for arguments in [
+        json!({"op": "comment", "project": "g/p", "iid": 4, "body": "LGTM\n/merge"}),
+        json!({"op": "reply", "project": "g/p", "iid": 4, "discussion_id": "d1", "body": "  /approve"}),
+        json!({"op": "edit_note", "project": "g/p", "iid": 4, "note_id": 9, "body": "ok\r\n/close"}),
+        json!({"op": "mr_create", "project": "g/p", "source_branch": "a", "target_branch": "b",
+               "title": "t", "body": "Closes #1\n/assign @someone"}),
+    ] {
+        let (failed, text) = call(&client, "gitlab_write", arguments.clone()).await;
+        assert!(failed, "{arguments}: {text}");
+        assert!(text.starts_with("NOT APPLIED:"), "{text}");
+        assert!(text.contains("quick action"), "{text}");
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "nothing may reach GitLab"
+    );
+}
+
 /// The morning's identical entry must not pass for the one this call lost.
 #[tokio::test]
 async fn an_identical_earlier_entry_does_not_verify_a_lost_one() {

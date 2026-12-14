@@ -73,7 +73,7 @@ pub fn description() -> String {
      source_branch*, target_branch*, title*, body = description; assigned to you, squash) · \
      comment(project*, iid*, body*) · reply(project*, iid*, discussion_id*, body*) · \
      edit_note(project*, iid*, note_id*, body*) · resolve(project*, iid*, discussion_id*, \
-     resolved = true)."
+     resolved = true). A body line starting with / (a GitLab quick action) is refused."
         .to_owned()
 }
 
@@ -174,7 +174,27 @@ fn body_of<'a>(params: &'a Params, op: &str) -> Result<&'a str> {
     if body.trim().is_empty() {
         bail!("{TOOL} {op}: `body` is empty");
     }
+    refuse_quick_actions(body)?;
     Ok(body)
+}
+
+/// GitLab runs a note or MR-description line that starts with `/` as a quick
+/// action (`/merge`, `/approve`, `/close`, `/assign`…): an action far beyond
+/// the text the person confirmed. Such a line is refused before any request.
+fn refuse_quick_actions(text: &str) -> Result<()> {
+    match text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.trim_start().starts_with('/'))
+    {
+        Some((index, line)) => Err(verify::not_applied(format!(
+            "line {} of `body` starts with \"/\" ({}), which GitLab would run as a quick action; \
+             rephrase it (a path can go in backticks)",
+            index + 1,
+            super::output::one_line(line.trim_start(), 40)
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn discussion_id(params: &Params, op: &str) -> Result<String> {
@@ -275,6 +295,9 @@ async fn mr_create(target: &Target<'_>, params: &Params) -> Result<String> {
         bail!("{TOOL} mr_create: `title` is empty");
     }
     let description = params.body.as_deref();
+    if let Some(description) = description {
+        refuse_quick_actions(description)?;
+    }
 
     let me = target.me().await?;
     let my_id = scalar(&me, "/id");

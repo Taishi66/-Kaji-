@@ -481,6 +481,23 @@ pub fn confirmation_summary(name: &str, arguments: Option<&JsonObject>) -> Strin
     summary_for(name, host.as_deref(), arguments)
 }
 
+/// The start of every line of a free text, so a person confirming a write
+/// sees what each line says, bounded in size.
+fn line_starts(text: &str) -> String {
+    const LINES: usize = 8;
+    const CHARS: usize = 60;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut shown: Vec<String> = lines
+        .iter()
+        .take(LINES)
+        .map(|line| output::one_line(line, CHARS))
+        .collect();
+    if lines.len() > LINES {
+        shown.push(format!("… {} more lines", lines.len() - LINES));
+    }
+    shown.join(" ⏎ ")
+}
+
 fn summary_for(name: &str, host: Option<&str>, arguments: Option<&JsonObject>) -> String {
     let arg = |key: &str| -> Option<String> {
         let value = arguments?.get(key)?;
@@ -494,12 +511,16 @@ fn summary_for(name: &str, host: Option<&str>, arguments: Option<&JsonObject>) -
     let shown = |key: &str| arg(key).unwrap_or_else(|| "?".to_owned());
     let length = |key: &str| -> Option<String> {
         let value = arguments?.get(key)?;
-        let chars = match value {
-            serde_json::Value::String(text) => text.chars().count(),
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
             serde_json::Value::Null => return None,
-            other => other.to_string().chars().count(),
+            other => other.to_string(),
         };
-        Some(format!("{key} ({chars} chars)"))
+        Some(format!(
+            "{key} ({} chars): \"{}\"",
+            text.chars().count(),
+            line_starts(&text)
+        ))
     };
     let custom_fields = || -> Option<String> {
         let fields = arguments?.get("custom_fields")?.as_object()?;
@@ -700,20 +721,38 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmation_shows_ids_but_only_the_length_of_free_text() {
+    fn a_confirmation_shows_ids_and_the_start_of_every_line() {
         let arguments = rmcp::object!({
             "op": "update",
             "id": 14136,
             "status": "Code review",
             "done_ratio": 90,
-            "notes": "secret plan in a long note",
+            "notes": "MR !412 ready",
             "custom_fields": {"33": "x"}
         });
         assert_eq!(
             summary_for("redmine_write", Some("redmine.test"), Some(&arguments)),
             "Redmine redmine.test — update issue #14136: status → \"Code review\", done 90 %, \
-             notes (26 chars), custom fields 33"
+             notes (13 chars): \"MR !412 ready\", custom fields 33"
         );
+
+        let long_line = "x".repeat(70);
+        let mut body = format!("LGTM\n{long_line}");
+        for line in 0..9 {
+            body.push_str(&format!("\nline {line}"));
+        }
+        let arguments = rmcp::object!({
+            "op": "comment", "project": "g/p", "iid": 4, "body": body
+        });
+        let summary = summary_for("gitlab_write", Some("git.test"), Some(&arguments));
+        assert!(
+            summary.starts_with(&format!(
+                "GitLab git.test — comment on g/p!4, body (138 chars): \"LGTM ⏎ {}… ⏎ line 0",
+                "x".repeat(60)
+            )),
+            "{summary}"
+        );
+        assert!(summary.ends_with("line 5 ⏎ … 3 more lines\""), "{summary}");
 
         let arguments = rmcp::object!({
             "op": "resolve", "project": "g/p", "iid": 412, "discussion_id": "3f2a"
