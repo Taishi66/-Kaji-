@@ -76,6 +76,7 @@ native-tls = [
 system-keyring = ["dep:keyring"]
 portable-default = ["rustls-tls", "aws-providers", "telemetry", "otel"]
 nostr = ["dep:nostr", "dep:nostr-sdk"]
+connectors = []
 
 [lints]
 workspace = true

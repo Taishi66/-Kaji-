@@ -96,6 +96,7 @@ default = [
     "rustls-tls",
     "system-keyring",
     "update",
+    "connectors",
 ]
 code-mode = ["kaji/code-mode"]
 local-inference = ["kaji/local-inference"]
@@ -105,6 +106,7 @@ vulkan = ["kaji/vulkan", "local-inference"]
 mlx = ["kaji/mlx", "local-inference"]
 telemetry = ["kaji/telemetry"]
 nostr = ["kaji/nostr"]
+connectors = ["kaji/connectors"]
 otel = ["kaji/otel"]
 system-keyring = ["kaji/system-keyring"]
 tui = ["dep:ratatui"]

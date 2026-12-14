@@ -3,6 +3,8 @@ pub mod apps;
 pub mod chatrecall;
 #[cfg(feature = "code-mode")]
 pub mod code_execution;
+#[cfg(feature = "connectors")]
+pub mod connectors;
 pub mod developer;
 pub mod ext_manager;
 pub mod orchestrator;
@@ -216,6 +218,20 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
                 unprefixed_tools: true,
                 hidden: false,
                 client_factory: |ctx| Some(Box::new(web::WebClient::new(ctx).unwrap())),
+            },
+        );
+
+        #[cfg(feature = "connectors")]
+        map.insert(
+            connectors::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: connectors::EXTENSION_NAME,
+                display_name: "Connectors",
+                description: "Read GitLab, Redmine, SonarQube and OKD through the instances set in the connectors config section",
+                default_enabled: true,
+                unprefixed_tools: true,
+                hidden: false,
+                client_factory: connectors::client_factory,
             },
         );
 
