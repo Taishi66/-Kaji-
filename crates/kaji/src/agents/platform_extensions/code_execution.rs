@@ -137,6 +137,7 @@ impl CodeExecutionClient {
             .as_ref()
             .and_then(|w| w.upgrade())
             .ok_or("Extension manager not available")?;
+        let permissions = crate::config::PermissionManager::instance();
 
         let registry = PctxRegistry::default();
         for cfg in code_mode.callbacks() {
@@ -152,6 +153,7 @@ impl CodeExecutionClient {
                 ctx.clone(),
                 full_name,
                 manager.clone(),
+                permissions.clone(),
                 cancellation_token.clone(),
                 rt.clone(),
             );
@@ -364,10 +366,13 @@ fn callback_configs(tools: Vec<McpTool>) -> Vec<CallbackConfig> {
     cfgs
 }
 
+/// A script's calls skip the permission inspector, so each one is checked
+/// against the `never_allow` rules here, with the arguments the script passes.
 fn create_tool_callback(
     ctx: ToolCallContext,
     full_name: String,
     manager: Arc<crate::agents::ExtensionManager>,
+    permissions: Arc<crate::config::PermissionManager>,
     cancellation_token: CancellationToken,
     rt: tokio::runtime::Handle,
 ) -> CallbackFn {
@@ -375,6 +380,7 @@ fn create_tool_callback(
         let ctx = ctx.clone();
         let full_name = full_name.clone();
         let manager = manager.clone();
+        let permissions = permissions.clone();
         let cancellation_token = cancellation_token.clone();
         let rt = rt.clone();
         Box::pin(async move {
@@ -385,6 +391,16 @@ fn create_tool_callback(
                 }
                 params
             };
+            if permissions.is_call_denied(
+                &tool_call.name,
+                tool_call.arguments.as_ref(),
+                ctx.working_dir.as_deref(),
+            ) {
+                return Err(format!(
+                    "{} is denied by a never_allow rule; the call was not run",
+                    tool_call.name
+                ));
+            }
 
             let handle = rt.spawn(async move {
                 match manager
@@ -706,6 +722,39 @@ mod tests {
         ]);
         let names: Vec<&str> = configs.iter().map(|config| config.name.as_str()).collect();
         assert_eq!(names, ["gitlab", "shell"]);
+    }
+
+    #[tokio::test]
+    async fn a_script_cannot_call_a_tool_denied_by_never_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let permissions = Arc::new(crate::config::PermissionManager::new(
+            dir.path().to_path_buf(),
+        ));
+        permissions.update_user_permission(
+            "developer__shell",
+            crate::config::permission::PermissionLevel::NeverAllow,
+        );
+        let manager = Arc::new(crate::agents::ExtensionManager::new_without_provider(
+            dir.path().join("extensions"),
+        ));
+        let callback = |name: &str| {
+            create_tool_callback(
+                ToolCallContext::new("s".to_owned(), Some(dir.path().to_path_buf()), None),
+                name.to_owned(),
+                manager.clone(),
+                permissions.clone(),
+                CancellationToken::new(),
+                tokio::runtime::Handle::current(),
+            )
+        };
+
+        let denied = callback("developer__shell")(Some(json!({"command": "ls"})))
+            .await
+            .unwrap_err();
+        assert!(denied.contains("never_allow"), "{denied}");
+
+        let other = callback("developer__tree")(None).await.unwrap_err();
+        assert!(!other.contains("never_allow"), "{other}");
     }
 
     #[tokio::test]
