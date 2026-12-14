@@ -6,7 +6,9 @@ use crate::tui::report;
 use crate::tui::theme::SpanRole;
 use crate::tui::ui::sanitize_for_display;
 use crate::tui::{diff, forge, gitstatus, missioncontrol, theme};
-use kaji::agents::{AgentEvent, SUBAGENT_TOOL_REQUEST_TYPE};
+use kaji::agents::{
+    AgentEvent, DECLINED_RESPONSE, INTERRUPTED_RESPONSE, SUBAGENT_TOOL_REQUEST_TYPE,
+};
 use kaji::config::KajiMode;
 use kaji::conversation::message::{
     ActionRequiredData, Message, MessageContentBlock, SystemNotificationType,
@@ -21,7 +23,7 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use rmcp::model::{JsonObject, Role, ServerNotification};
+use rmcp::model::{CallToolResult, JsonObject, Role, ServerNotification};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
@@ -4457,13 +4459,15 @@ impl App {
                                 .as_ref()
                                 .map(|t| (t.name.clone(), t.started.elapsed()))
                                 .unwrap_or_else(|| ("tool".to_string(), Duration::ZERO));
-                            let symbol = if resp.tool_result.is_ok() {
-                                "✓"
-                            } else {
-                                "✗"
+                            let elapsed = elapsed.as_secs_f64();
+                            self.chat[idx].text = match ToolOutcome::of(&resp.tool_result) {
+                                ToolOutcome::Completed => format!("✓ {name} ({elapsed:.1}s)"),
+                                ToolOutcome::Failed => format!("✗ {name} ({elapsed:.1}s)"),
+                                ToolOutcome::Denied => format!("✗ {name} (denied)"),
+                                ToolOutcome::Interrupted => {
+                                    format!("✗ {name} (interrupted after {elapsed:.1}s)")
+                                }
                             };
-                            self.chat[idx].text =
-                                format!("{symbol} {name} ({:.1}s)", elapsed.as_secs_f64());
                             self.chat[idx].tool = None;
                         }
                         None => self.push_system("✓ tool finished"),
@@ -4579,6 +4583,34 @@ fn forge_sheet_title(description: &str) -> String {
 /// fin.
 const FORGE_THREAD_LINES: usize = 60;
 
+enum ToolOutcome {
+    Completed,
+    Failed,
+    Denied,
+    Interrupted,
+}
+
+impl ToolOutcome {
+    // Both engines report denials and interruptions as successful calls whose
+    // result is an error carrying a fixed marker text.
+    fn of<E>(result: &Result<CallToolResult, E>) -> Self {
+        let Ok(result) = result else {
+            return Self::Failed;
+        };
+        if result.is_error != Some(true) {
+            return Self::Completed;
+        }
+        let texts = || result.content.iter().filter_map(|c| c.as_text());
+        if texts().any(|text| text.text == DECLINED_RESPONSE) {
+            Self::Denied
+        } else if texts().any(|text| text.text.ends_with(INTERRUPTED_RESPONSE)) {
+            Self::Interrupted
+        } else {
+            Self::Completed
+        }
+    }
+}
+
 /// Ce que la session d'une lame raconte d'elle : ses appels d'outils, refermés
 /// par leur verdict, et le texte qu'elle a écrit entre deux.
 ///
@@ -4626,12 +4658,12 @@ pub fn forge_thread(id: &str, conversation: &Conversation, tokens: i64) -> Forge
                     let Some((row, name)) = pending.remove(&response.id) else {
                         continue;
                     };
-                    let mark = if response.tool_result.is_ok() {
-                        "✓"
-                    } else {
-                        "✗"
+                    lines[row] = match ToolOutcome::of(&response.tool_result) {
+                        ToolOutcome::Completed => format!("✓ {name}"),
+                        ToolOutcome::Failed => format!("✗ {name}"),
+                        ToolOutcome::Denied => format!("✗ {name} (denied)"),
+                        ToolOutcome::Interrupted => format!("✗ {name} (interrupted)"),
                     };
-                    lines[row] = format!("{mark} {name}");
                 }
                 _ => {}
             }
