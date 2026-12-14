@@ -21,8 +21,7 @@ HARBOR_DIR = Path(__file__).resolve().parent
 RUNS_DIR = HARBOR_DIR / "runs"
 CONFIG_TEMPLATE_PATH = HARBOR_DIR / "config_template.yaml"
 
-DEFAULT_DATASET = "terminal-bench/terminal-bench-2"
-DEFAULT_MODEL = "anthropic/claude-sonnet-4-6"
+DEFAULT_DATASET = "terminal-bench/terminal-bench@4.1.0"
 DEFAULT_EXTENSIONS = ["developer", "todo"]
 DEFAULT_CONCURRENCY = 4
 DEFAULT_MAX_TURNS = 100
@@ -117,7 +116,7 @@ def dataset_config(dataset_ref: str, tasks: list[str]) -> dict[str, Any]:
     dataset_name = name if sep else dataset_ref
     dataset: dict[str, Any] = {"name": dataset_name}
     if sep:
-        dataset["ref" if "/" in name else "version"] = ref
+        dataset["ref" if "/" in dataset_name else "version"] = ref
     if tasks:
         dataset["task_names"] = tasks
     return dataset
@@ -125,7 +124,7 @@ def dataset_config(dataset_ref: str, tasks: list[str]) -> dict[str, Any]:
 
 def build_harbor_config(args: argparse.Namespace) -> dict[str, Any]:
     if "/" not in args.model:
-        raise ValueError("--model must be in provider/model form, e.g. anthropic/claude-sonnet-4-6")
+        raise ValueError("--model must be in provider/model form, e.g. anthropic/<model-id>")
     if args.trials < 1:
         raise ValueError("--trials must be at least 1")
     if args.concurrency < 1:
@@ -164,23 +163,21 @@ def build_harbor_config(args: argparse.Namespace) -> dict[str, Any]:
         else default_job_name(args.model, args.dataset)
     )
 
+    # Provider secrets go to the kaji exec env only (KajiBinaryAgent._run_env),
+    # not to every exec in the container, including the verifier's.
     index_env = package_index_env()
-    container_env_passthrough = [
-        f"{key}=${{{key}}}"
-        for key in PROVIDER_SECRETS.get(provider, [])
-        if os.environ.get(key)
-    ] + [f"{key}={value}" for key, value in index_env.items()]
 
     config: dict[str, Any] = {
+        "schema_version": 2,
         "job_name": job_name,
         "jobs_dir": str(RUNS_DIR),
-        "n_attempts": args.trials,
+        "n_samples": args.trials,
         "n_concurrent_trials": args.concurrency,
         "environment": {
             "type": "docker",
             "force_build": False,
             "delete": True,
-            "env": container_env_passthrough,
+            "env": index_env,
         },
         "agents": [
             {

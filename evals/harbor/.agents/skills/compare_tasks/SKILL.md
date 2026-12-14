@@ -19,7 +19,7 @@ Use when given two harbor run names and a task name, and the goal is to understa
 
 ### 1. Find each run's trial directory for the task
 
-Harbor 0.8 names trial dirs `<task>__<random-suffix>` (e.g.
+Harbor (0.8 through 0.28) names trial dirs `<task>__<random-suffix>` (e.g.
 `extract-elf__bU3GHs4`), **not** `<task>.1`. The suffix is unique per trial,
 so don't guess it — discover it from disk:
 

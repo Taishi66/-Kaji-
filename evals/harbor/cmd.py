@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["harbor==0.8.0", "PyYAML>=6.0"]
+# dependencies = ["harbor==0.28.0", "PyYAML>=6.0"]
 # ///
 """Harbor benchmark runner and reporter for Kaji.
 
@@ -25,7 +25,6 @@ from runner import (
     DEFAULT_DATASET,
     DEFAULT_EXTENSIONS,
     DEFAULT_MAX_TURNS,
-    DEFAULT_MODEL,
     cmd_run,
     parse_csv,
 )
@@ -40,7 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="run a benchmark job")
     p_run.add_argument("kaji_binary", type=Path, help="path to the kaji binary to test")
     p_run.add_argument("--dataset", default=DEFAULT_DATASET)
-    p_run.add_argument("--model", default=DEFAULT_MODEL)
+    p_run.add_argument(
+        "--model", required=True, help="provider/model, e.g. ollama_cloud/<model-id>"
+    )
     p_run.add_argument(
         "--tasks",
         type=parse_csv,

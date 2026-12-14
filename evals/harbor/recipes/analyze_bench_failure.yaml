@@ -55,7 +55,7 @@ prompt: |
 
   ## step 2: find the trial directories
 
-  harbor 0.8 names trial dirs `<task>__<random-suffix>`. discover them
+  harbor (0.8 through 0.28) names trial dirs `<task>__<random-suffix>`. discover them
   from disk — don't guess the suffix:
 
   ```

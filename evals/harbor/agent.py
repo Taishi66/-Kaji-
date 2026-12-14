@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
-import os
+import re
 import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Annotated
 
 import yaml
+from pydantic import Field
 
-from harbor.agents.installed.base import NonZeroAgentExitCodeError, with_prompt_template
-from harbor.agents.installed.kaji import Kaji
+from harbor.agents.installed.base import (
+    BaseInstalledAgent,
+    NonZeroAgentExitCodeError,
+    with_prompt_template,
+)
+from harbor.agents.options import Cli, InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
@@ -23,40 +29,54 @@ PROVIDER_SECRETS = {
     "google": ["GOOGLE_API_KEY"],
     "gemini": ["GEMINI_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
+    "ollama_cloud": ["OLLAMA_CLOUD_API_KEY"],
 }
 
+CONTAINER_KAJI_BINARY_PATH = "/installed-agent/kaji"
 CONTAINER_KAJI_PATH_ROOT = "/installed-agent/kaji-profile"
 CONTAINER_CONFIG_PATH = f"{CONTAINER_KAJI_PATH_ROOT}/config/config.yaml"
 CONTAINER_RECIPE_PATH = "/installed-agent/harbor-recipe.yaml"
 CONTAINER_CA_BUNDLE_PATH = "/installed-agent/ca-certificates.crt"
+KAJI_LOG_NAME = "kaji.txt"
 
 FATAL_KAJI_NOTIFICATIONS = ("creditsExhausted",)
 
 
-class KajiBinaryAgent(Kaji):
+class KajiBinaryOptions(InstalledAgentOptions):
+    kaji_binary: str = Field(description="Host path to a Linux kaji binary.")
+    config_yaml: str = Field(description="Rendered kaji config.yaml content.")
+    extension_entries: list[dict[str, str]] = Field(
+        description="Extensions listed in the generated recipe."
+    )
+    install_kaji_runtime_deps: bool = Field(
+        default=False,
+        description="Install libgomp in the task container (glibc default-feature builds).",
+    )
+    max_turns: Annotated[int | None, Cli("--max-turns")] = Field(
+        default=None, description="Maximum agent turns."
+    )
+
+
+class KajiBinaryAgent(BaseInstalledAgent):
     """Run a caller-provided Kaji binary in the benchmark environment.
 
-    Differs from harbor's vanilla ``Kaji``:
-      * Uses a pre-built binary uploaded into the container (no curl install).
-      * Generates ``config.yaml`` from ``config_template.yaml`` with a
+    Harbor ships no kaji adapter, so this one is self-contained:
+      * Uploads a pre-built Linux binary into the container (no network install).
+      * Writes ``config.yaml`` rendered from ``config_template.yaml`` with a
         caller-specified set of enabled extensions.
       * Reads provider secrets from the harbor host env, not from a profile file.
     """
 
-    def __init__(
-        self,
-        *args,
-        kaji_binary: str,
-        config_yaml: str,
-        extension_entries: list[dict[str, str]],
-        install_kaji_runtime_deps: bool = False,
-        **kwargs,
-    ):
+    options_model = KajiBinaryOptions
+
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.kaji_binary = Path(kaji_binary).expanduser().resolve()
-        self.config_yaml = config_yaml
-        self.extension_entries = extension_entries
-        self.install_kaji_runtime_deps = install_kaji_runtime_deps
+        options = self.options
+        assert isinstance(options, KajiBinaryOptions)
+        self.kaji_binary = Path(options.kaji_binary).expanduser().resolve()
+        self.config_yaml = options.config_yaml
+        self.extension_entries = options.extension_entries
+        self.install_kaji_runtime_deps = options.install_kaji_runtime_deps
         self.ca_bundle_env_path: str | None = None
 
     @staticmethod
@@ -64,7 +84,15 @@ class KajiBinaryAgent(Kaji):
         return "kaji-binary"
 
     def get_version_command(self) -> str | None:
-        return "/installed-agent/kaji --version"
+        return f"{CONTAINER_KAJI_BINARY_PATH} --version"
+
+    def parse_version(self, stdout: str) -> str:
+        match = re.search(r"(\d+\.\d+\.\d+)", stdout)
+        return match.group(1) if match else stdout.strip()
+
+    @property
+    def _container_log_path(self) -> str:
+        return str(self.environment_logs_dir / KAJI_LOG_NAME)
 
     def _run_env(self) -> dict[str, str]:
         if not self.model_name or "/" not in self.model_name:
@@ -81,7 +109,7 @@ class KajiBinaryAgent(Kaji):
             "KAJI_DISABLE_KEYRING": "true",
         }
         for key in PROVIDER_SECRETS.get(provider, []):
-            value = os.environ.get(key)
+            value = self._get_env(key)
             if value:
                 env[key] = value
         if self.ca_bundle_env_path:
@@ -90,7 +118,7 @@ class KajiBinaryAgent(Kaji):
 
     def _host_ca_bundle(self) -> Path:
         for env_var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
-            value = os.environ.get(env_var)
+            value = self._get_env(env_var)
             if value and Path(value).expanduser().is_file():
                 return Path(value).expanduser().resolve()
         for path in (
@@ -111,7 +139,7 @@ class KajiBinaryAgent(Kaji):
             ),
             timeout_sec=10,
         )
-        if result.stdout.strip() != "missing":
+        if (result.stdout or "").strip() != "missing":
             return
         await environment.upload_file(self._host_ca_bundle(), CONTAINER_CA_BUNDLE_PATH)
         await self.exec_as_root(
@@ -121,21 +149,9 @@ class KajiBinaryAgent(Kaji):
         )
         self.ca_bundle_env_path = CONTAINER_CA_BUNDLE_PATH
 
-    async def _install_kaji_runtime_deps(self, environment: BaseEnvironment) -> None:
-        await self.exec_as_root(
-            environment,
-            command=(
-                "command -v apt-get >/dev/null 2>&1 || "
-                "(echo 'install_kaji_runtime_deps requires apt-get in the task container' >&2; exit 1); "
-                "apt-get update && "
-                "DEBIAN_FRONTEND=noninteractive apt-get install -y libgomp1"
-            ),
-            timeout_sec=300,
-        )
-
     async def _agent_uid_gid(self, environment: BaseEnvironment) -> tuple[str, str]:
         result = await self.exec_as_agent(environment, command="id -u && id -g", timeout_sec=10)
-        ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        ids = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
         if len(ids) < 2:
             raise RuntimeError(f"Could not determine agent uid/gid: {result.stdout!r}")
         return ids[0], ids[1]
@@ -154,16 +170,16 @@ class KajiBinaryAgent(Kaji):
         if not self.kaji_binary.is_file():
             raise FileNotFoundError(f"Kaji binary does not exist: {self.kaji_binary}")
 
-        await environment.upload_file(self.kaji_binary, "/installed-agent/kaji")
-        await self.exec_as_root(environment, command="chmod 755 /installed-agent/kaji")
+        await environment.upload_file(self.kaji_binary, CONTAINER_KAJI_BINARY_PATH)
+        await self.exec_as_root(environment, command=f"chmod 755 {CONTAINER_KAJI_BINARY_PATH}")
         if self.install_kaji_runtime_deps:
-            await self._install_kaji_runtime_deps(environment)
+            await self.ensure_system_dependencies(environment, ("libgomp",))
+
+    async def configure(self, environment: BaseEnvironment) -> None:
         await self._ensure_ca_bundle(environment)
 
         config_dir = f"{CONTAINER_KAJI_PATH_ROOT}/config"
-        await self.exec_as_root(
-            environment, command=f"mkdir -p {shlex.quote(config_dir)}"
-        )
+        await self.exec_as_root(environment, command=f"mkdir -p {shlex.quote(config_dir)}")
         with TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "config.yaml"
             config_path.write_text(self.config_yaml)
@@ -174,7 +190,7 @@ class KajiBinaryAgent(Kaji):
             environment,
             command=(
                 "mkdir -p ~/.local/bin && "
-                "ln -sf /installed-agent/kaji ~/.local/bin/kaji && "
+                f"ln -sf {CONTAINER_KAJI_BINARY_PATH} ~/.local/bin/kaji && "
                 "~/.local/bin/kaji --version"
             ),
             env={
@@ -228,14 +244,14 @@ class KajiBinaryAgent(Kaji):
                 f"kaji run --recipe {shlex.quote(CONTAINER_RECIPE_PATH)} "
                 "--output-format stream-json "
                 + ((cli_flags + " ") if cli_flags else "")
-                + "2>&1 | stdbuf -oL tee /logs/agent/kaji.txt"
+                + f"2>&1 | stdbuf -oL tee {shlex.quote(self._container_log_path)}"
             ),
             env=env,
         )
         self._raise_on_fatal_kaji_notification()
 
     def _raise_on_fatal_kaji_notification(self) -> None:
-        log_path = self.logs_dir / "kaji.txt"
+        log_path = self.logs_dir / KAJI_LOG_NAME
         if not log_path.is_file():
             return
         log_text = log_path.read_text(errors="replace")
@@ -251,9 +267,12 @@ class KajiBinaryAgent(Kaji):
         complete_event = None
         for line in log_text.strip().split("\n"):
             line = line.strip()
-            if not line or '"complete"' not in line:
+            if not line.startswith("{") or '"complete"' not in line:
                 continue
-            event = json.loads(line)
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             if event.get("type") == "complete":
                 complete_event = event
         return complete_event
@@ -292,11 +311,10 @@ class KajiBinaryAgent(Kaji):
         )
 
     def populate_context_post_run(self, context: AgentContext) -> None:
-        super().populate_context_post_run(context)
-        txt_path = self.logs_dir / "kaji.txt"
+        txt_path = self.logs_dir / KAJI_LOG_NAME
         if not txt_path.exists():
             return
-        log_text = txt_path.read_text()
+        log_text = txt_path.read_text(errors="replace")
         complete_event = self._extract_complete_event(log_text)
         if complete_event is None:
             return

@@ -1,4 +1,4 @@
-"""Load harbor 0.8.0 job/trial results and render list/show/task/compare reports."""
+"""Load harbor 0.28 job/trial results and render list/show/task/compare reports."""
 
 from __future__ import annotations
 
