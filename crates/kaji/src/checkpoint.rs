@@ -208,11 +208,14 @@ fn acquire_store_lock(git_dir: &Path) -> Result<File> {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("flock sur {}", path.display()))
+                return Err(error).with_context(|| format!("flock sur {}", path.display()));
             }
         }
     }
 }
+
+const CHECKPOINT_IDENTITY_NAME: &str = "kaji checkpoint";
+const CHECKPOINT_IDENTITY_EMAIL: &str = "checkpoint@kaji.invalid";
 
 fn run_git<I, S>(git_dir: &Path, work_tree: &Path, args: I) -> Result<String>
 where
@@ -223,10 +226,17 @@ where
         .into_iter()
         .map(|a| a.as_ref().to_os_string())
         .collect();
+    // Snapshots are commits in kaji's private store: they carry kaji's own
+    // identity so they work for users without a git identity, and never
+    // borrow theirs.
     let output = git_command()
         .arg(format!("--git-dir={}", git_dir.display()))
         .arg(format!("--work-tree={}", work_tree.display()))
         .args(&args)
+        .env("GIT_AUTHOR_NAME", CHECKPOINT_IDENTITY_NAME)
+        .env("GIT_AUTHOR_EMAIL", CHECKPOINT_IDENTITY_EMAIL)
+        .env("GIT_COMMITTER_NAME", CHECKPOINT_IDENTITY_NAME)
+        .env("GIT_COMMITTER_EMAIL", CHECKPOINT_IDENTITY_EMAIL)
         .output()
         .context("spawning git")?;
     if !output.status.success() {
@@ -612,6 +622,32 @@ mod tests {
         assert!(
             !proj.join("b.txt").exists(),
             "fichier créé depuis le snapshot supprimé"
+        );
+    }
+
+    #[test]
+    fn snapshots_are_signed_by_kaji_not_the_user() {
+        let data_root = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("a.txt"), "v1").unwrap();
+        let store = store_for(data_root.path(), root.path());
+
+        store.snapshot("t1").unwrap();
+
+        let identities = run_git(
+            &store.git_dir,
+            &store.work_tree,
+            [
+                "log",
+                "-1",
+                "--format=%an <%ae>|%cn <%ce>",
+                "refs/kaji/latest",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            identities.trim(),
+            "kaji checkpoint <checkpoint@kaji.invalid>|kaji checkpoint <checkpoint@kaji.invalid>"
         );
     }
 

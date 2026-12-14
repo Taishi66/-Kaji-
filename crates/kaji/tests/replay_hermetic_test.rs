@@ -132,10 +132,6 @@ async fn assert_hermetic(state_machine: Option<&str>) -> Result<()> {
     let data_root = tempfile::tempdir()?;
     let _guard = env_lock::lock_env([
         ("KAJI_STATE_MACHINE", state_machine),
-        ("GIT_AUTHOR_NAME", Some("Replay fixture")),
-        ("GIT_AUTHOR_EMAIL", Some("replay-fixture@invalid.test")),
-        ("GIT_COMMITTER_NAME", Some("Replay fixture")),
-        ("GIT_COMMITTER_EMAIL", Some("replay-fixture@invalid.test")),
         (
             "KAJI_MEMORY_DIR",
             Some(memory_dir.path().to_str().expect("utf8 temp path")),

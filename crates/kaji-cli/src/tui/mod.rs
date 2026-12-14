@@ -2556,16 +2556,10 @@ mod tests {
         let data_root = tempfile::tempdir().unwrap();
         let project_root = tempfile::tempdir().unwrap();
         let session_root = tempfile::tempdir().unwrap();
-        let _guard = env_lock::lock_env([
-            (
-                "KAJI_PATH_ROOT",
-                Some(data_root.path().to_str().expect("utf8 temp path")),
-            ),
-            ("GIT_AUTHOR_NAME", Some("Kaji restore fixture")),
-            ("GIT_AUTHOR_EMAIL", Some("kaji-restore@invalid.test")),
-            ("GIT_COMMITTER_NAME", Some("Kaji restore fixture")),
-            ("GIT_COMMITTER_EMAIL", Some("kaji-restore@invalid.test")),
-        ]);
+        let _guard = env_lock::lock_env([(
+            "KAJI_PATH_ROOT",
+            Some(data_root.path().to_str().expect("utf8 temp path")),
+        )]);
         let project = project_root.path();
         let store = CheckpointStore::for_project(project).expect("store for the session project");
         let session_manager = SessionManager::new(session_root.path().to_path_buf());
