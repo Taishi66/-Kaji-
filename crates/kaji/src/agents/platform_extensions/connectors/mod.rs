@@ -693,12 +693,12 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["gitlab", "gitlab_write", "sonar"]);
         for tool in client.tools() {
-            assert_eq!(
-                tool.annotations
-                    .as_ref()
-                    .and_then(|annotations| annotations.read_only_hint),
-                Some(true)
-            );
+            let hints = tool
+                .annotations
+                .as_ref()
+                .map(|annotations| (annotations.read_only_hint, annotations.destructive_hint));
+            let is_write = tool.name.ends_with("_write");
+            assert_eq!(hints, Some((Some(!is_write), Some(false))), "{}", tool.name);
         }
         let instructions = client.get_instructions().unwrap();
         assert!(instructions.contains("- gitlab: git.test"));
