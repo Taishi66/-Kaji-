@@ -2,11 +2,15 @@ use crate::conversation::token_usage::{CostSource, ProviderUsage};
 use crate::images::ImageFormat;
 use anyhow::Error;
 use async_stream::try_stream;
-use futures::TryStreamExt;
+use bytes::Bytes;
+use futures::{Stream, TryStreamExt};
 use reqwest::Response;
 #[cfg(test)]
 use reqwest::StatusCode;
 use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
 use tokio::pin;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -232,11 +236,84 @@ pub use super::http_status::{
 // Legacy alias kept for callers that haven't migrated their import path yet.
 pub use super::http_status::handle_response as handle_response_openai_compat;
 
-pub fn stream_openai_compat(
+/// Default wait for the first bytes of a streaming response, headers included.
+/// Bounds a provider that accepts the connection and then stays silent, so the
+/// retry machinery replays the request instead of waiting out the whole client
+/// timeout. Once data flows, the response is no longer bound by it.
+pub const DEFAULT_FIRST_BYTE_TIMEOUT_SECS: u64 = 60;
+
+pub fn first_byte_timeout() -> Duration {
+    std::env::var("KAJI_FIRST_BYTE_TIMEOUT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DEFAULT_FIRST_BYTE_TIMEOUT_SECS))
+}
+
+/// A streaming response whose first body chunk has already been read.
+pub struct PrefetchedResponse {
+    first_chunk: Option<Bytes>,
     response: Response,
+}
+
+/// Sends a streaming request and waits for its first body chunk within
+/// `timeout`. A silent provider surfaces as a retryable network error.
+pub async fn send_streaming(
+    timeout: Duration,
+    request: impl Future<Output = Result<Response, ProviderError>>,
+) -> Result<PrefetchedResponse, ProviderError> {
+    let first_chunk = async {
+        let mut response = request.await?;
+        let first_chunk = response.chunk().await.map_err(|e| {
+            ProviderError::NetworkError(format!(
+                "Connection closed before the provider sent any data: {e}"
+            ))
+        })?;
+        Ok(PrefetchedResponse {
+            first_chunk,
+            response,
+        })
+    };
+    tokio::time::timeout(timeout, first_chunk)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ProviderError::NetworkError(format!(
+                "The provider sent no response within {}s. Set KAJI_FIRST_BYTE_TIMEOUT \
+                 (seconds) to wait longer.",
+                timeout.as_secs()
+            )))
+        })
+}
+
+type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+
+pub struct StreamBody(ByteStream);
+
+impl From<Response> for StreamBody {
+    fn from(response: Response) -> Self {
+        StreamBody(Box::pin(
+            response.bytes_stream().map_err(std::io::Error::other),
+        ))
+    }
+}
+
+impl From<PrefetchedResponse> for StreamBody {
+    fn from(prefetched: PrefetchedResponse) -> Self {
+        let rest = prefetched
+            .response
+            .bytes_stream()
+            .map_err(std::io::Error::other);
+        StreamBody(Box::pin(
+            futures::stream::iter(prefetched.first_chunk.map(Ok)).chain(rest),
+        ))
+    }
+}
+
+pub fn stream_openai_compat(
+    response: impl Into<StreamBody>,
     mut log: Option<Box<dyn RequestLogHandle>>,
 ) -> Result<MessageStream, ProviderError> {
-    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    let stream = response.into().0;
 
     Ok(Box::pin(try_stream! {
         let stream_reader = StreamReader::new(stream);
@@ -257,10 +334,10 @@ pub fn stream_openai_compat(
 }
 
 pub fn stream_responses_compat(
-    response: Response,
+    response: impl Into<StreamBody>,
     mut log: Option<Box<dyn RequestLogHandle>>,
 ) -> Result<MessageStream, ProviderError> {
-    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    let stream = response.into().0;
 
     Ok(Box::pin(try_stream! {
         let stream_reader = StreamReader::new(stream);
@@ -286,6 +363,41 @@ mod tests {
     use crate::model::ModelConfig;
     use serde_json::json;
     use test_case::test_case;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_never_answers_fails_after_the_first_byte_timeout() {
+        let silent = std::future::pending::<Result<Response, ProviderError>>();
+
+        match send_streaming(Duration::from_secs(5), silent).await {
+            Err(ProviderError::NetworkError(message)) => {
+                assert!(message.contains("no response within 5s"), "{message}");
+                assert!(message.contains("KAJI_FIRST_BYTE_TIMEOUT"), "{message}");
+            }
+            Err(other) => panic!("expected a retryable network error, got {other:?}"),
+            Ok(_) => panic!("a silent provider must time out"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_prefetched_chunk_leads_the_streamed_body() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("data: first\n"))
+            .mount(&server)
+            .await;
+        let request = async {
+            reqwest::get(server.uri())
+                .await
+                .map_err(|e| ProviderError::NetworkError(e.to_string()))
+        };
+
+        let prefetched = send_streaming(Duration::from_secs(5), request)
+            .await
+            .unwrap();
+        let body: Vec<Bytes> = StreamBody::from(prefetched).0.try_collect().await.unwrap();
+
+        assert_eq!(body.concat(), b"data: first\n");
+    }
 
     #[test_case(
         StatusCode::PAYMENT_REQUIRED,

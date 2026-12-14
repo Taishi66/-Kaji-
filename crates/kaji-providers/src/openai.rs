@@ -17,7 +17,8 @@ use crate::formats::openai_responses::{
 };
 use crate::images::ImageFormat;
 use crate::openai_compatible::{
-    handle_response_openai_compat, handle_status, stream_openai_compat, stream_responses_compat,
+    first_byte_timeout, handle_response_openai_compat, handle_status, send_streaming,
+    stream_openai_compat, stream_responses_compat,
 };
 use crate::request_log::{start_log, LoggerHandleExt};
 use crate::thinking::ThinkingEffort;
@@ -301,29 +302,34 @@ impl OpenAiProvider {
         payload: serde_json::Value,
     ) -> Result<MessageStream, ProviderError> {
         let mut log = start_log(model_config, &payload)?;
-        let response = self
-            .with_retry(|| async {
-                handle_status(
-                    self.api_client
-                        .request(&Self::map_base_path(
-                            &self.base_path,
-                            "responses",
-                            OPEN_AI_DEFAULT_RESPONSES_PATH,
-                        ))
-                        .model_headers(model_config)?
-                        .streaming(self.supports_streaming)
-                        .response_post(&payload)
-                        .await?,
-                )
-                .await
-            })
+        let send = || async {
+            handle_status(
+                self.api_client
+                    .request(&Self::map_base_path(
+                        &self.base_path,
+                        "responses",
+                        OPEN_AI_DEFAULT_RESPONSES_PATH,
+                    ))
+                    .model_headers(model_config)?
+                    .streaming(self.supports_streaming)
+                    .response_post(&payload)
+                    .await?,
+            )
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        };
         if self.supports_streaming {
+            let timeout = first_byte_timeout();
+            let response = self
+                .with_retry(|| send_streaming(timeout, send()))
+                .await
+                .inspect_err(|e| {
+                    let _ = log.error(e);
+                })?;
             stream_responses_compat(response, log)
         } else {
+            let response = self.with_retry(send).await.inspect_err(|e| {
+                let _ = log.error(e);
+            })?;
             let json: serde_json::Value = response.json().await.map_err(|e| {
                 ProviderError::RequestFailed(format!("Failed to parse JSON: {}", e))
             })?;
@@ -792,25 +798,30 @@ impl Provider for OpenAiProvider {
             let payload = self.sanitize_request_for_compat(payload, model_config);
             let mut log = start_log(model_config, &payload)?;
 
-            let response = self
-                .with_retry(|| async {
-                    let resp = self
-                        .api_client
-                        .request(&self.base_path)
-                        .model_headers(model_config)?
-                        .streaming(self.supports_streaming)
-                        .response_post(&payload)
-                        .await?;
-                    handle_status(resp).await
-                })
-                .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
-                })?;
+            let send = || async {
+                let resp = self
+                    .api_client
+                    .request(&self.base_path)
+                    .model_headers(model_config)?
+                    .streaming(self.supports_streaming)
+                    .response_post(&payload)
+                    .await?;
+                handle_status(resp).await
+            };
 
             if self.supports_streaming {
+                let timeout = first_byte_timeout();
+                let response = self
+                    .with_retry(|| send_streaming(timeout, send()))
+                    .await
+                    .inspect_err(|e| {
+                        let _ = log.error(e);
+                    })?;
                 stream_openai_compat(response, log)
             } else {
+                let response = self.with_retry(send).await.inspect_err(|e| {
+                    let _ = log.error(e);
+                })?;
                 let json: serde_json::Value = response.json().await.map_err(|e| {
                     ProviderError::RequestFailed(format!("Failed to parse JSON: {}", e))
                 })?;
