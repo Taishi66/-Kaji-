@@ -27,8 +27,11 @@ use rmcp::model::Role;
 use rmcp::model::Tool;
 
 const CODEX_PROVIDER_NAME: &str = "codex";
-pub const CODEX_DEFAULT_MODEL: &str = "gpt-5.2-codex";
+/// Runs whatever model the user's Codex CLI is configured with: a pinned model
+/// can be refused by the account (ChatGPT sign-in rejects `gpt-5.2-codex`).
+pub const CODEX_DEFAULT_MODEL: &str = "default";
 pub const CODEX_KNOWN_MODELS: &[&str] = &[
+    CODEX_DEFAULT_MODEL,
     "gpt-5.2-codex",
     "gpt-5.2",
     "gpt-5.1-codex-max",
@@ -117,6 +120,13 @@ impl CodexProvider {
         Ok(())
     }
 
+    /// The model passed with `-m`. Unknown names and the default leave the
+    /// choice to the CLI, so `KAJI_PROVIDER=codex` works without a model.
+    fn model_flag(model_name: &str) -> Option<&str> {
+        (model_name != CODEX_DEFAULT_MODEL && CODEX_KNOWN_MODELS.contains(&model_name))
+            .then_some(model_name)
+    }
+
     /// Execute codex CLI command
     async fn execute_command(
         &self,
@@ -158,10 +168,8 @@ impl CodexProvider {
         // Use 'exec' subcommand for non-interactive mode
         cmd.arg("exec");
 
-        // Only pass model parameter if it's in the known models list
-        // This allows users to set KAJI_PROVIDER=codex without needing to specify a model
-        if CODEX_KNOWN_MODELS.contains(&model.model_name.as_str()) {
-            cmd.arg("-m").arg(&model.model_name);
+        if let Some(model_name) = Self::model_flag(&model.model_name) {
+            cmd.arg("-m").arg(model_name);
         }
 
         if let Some(reasoning_effort) =
@@ -1294,8 +1302,15 @@ mod tests {
     }
 
     #[test]
-    fn test_default_model() {
-        assert_eq!(CODEX_DEFAULT_MODEL, "gpt-5.2-codex");
+    fn the_default_model_leaves_the_choice_to_the_codex_cli() {
+        assert_eq!(CODEX_DEFAULT_MODEL, "default");
+        assert_eq!(CodexProvider::model_flag(CODEX_DEFAULT_MODEL), None);
+    }
+
+    #[test_case("gpt-5.2-codex", Some("gpt-5.2-codex") ; "known_model_is_passed")]
+    #[test_case("some-unlisted-model", None ; "unknown_model_is_left_to_the_cli")]
+    fn test_model_flag(model: &str, expected: Option<&str>) {
+        assert_eq!(CodexProvider::model_flag(model), expected);
     }
 
     #[test_case(KajiMode::Auto, &["--yolo"] ; "auto_yolo")]
