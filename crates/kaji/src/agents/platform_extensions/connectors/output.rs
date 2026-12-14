@@ -31,7 +31,7 @@ pub fn cap_head(text: String) -> String {
         total - MAX_OUTPUT_CHARS
     );
     let kept: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
-    kept + &marker
+    kept + marker.as_str()
 }
 
 /// Keeps the tail of `text` (logs: the end is what explains a crash).

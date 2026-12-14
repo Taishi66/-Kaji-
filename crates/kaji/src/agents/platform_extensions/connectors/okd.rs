@@ -321,7 +321,7 @@ async fn logs(
         .await?;
     let log = output::strip_ansi(&reply.text());
     let header = format!("Last {tail} lines of {pod} in {namespace}:\n");
-    Ok(header + &output::cap_tail(log.trim_end()))
+    Ok(header + output::cap_tail(log.trim_end()).as_str())
 }
 
 fn event_time(event: &Value) -> &str {
