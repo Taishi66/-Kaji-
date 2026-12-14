@@ -86,29 +86,7 @@ impl CodeExecutionClient {
             .await
             .ok()?;
 
-        let mut cfgs = vec![];
-        for tool in tools {
-            if get_tool_resource_uri(&tool).is_some() {
-                continue;
-            }
-
-            let (name, namespace) = if let Some((prefix, tool_name)) = tool.name.split_once("__") {
-                (tool_name.to_string(), Some(prefix.to_string()))
-            } else if let Some(owner) = get_tool_owner(&tool) {
-                (tool.name.to_string(), Some(owner))
-            } else {
-                (tool.name.to_string(), None)
-            };
-
-            cfgs.push(CallbackConfig {
-                name,
-                namespace,
-                description: tool.description.as_ref().map(|d| d.to_string()),
-                input_schema: Some(json!(tool.input_schema)),
-                output_schema: tool.output_schema.as_ref().map(|s| json!(s)),
-            })
-        }
-        Some(cfgs)
+        Some(callback_configs(tools))
     }
 
     /// Get the cached CodeMode, rebuilding if callback configs have changed
@@ -353,6 +331,37 @@ where
     })
     .await
     .map_err(|e| format!("Execution task failed: {e}"))?
+}
+
+/// The tools a script may call. A callback dispatches without the permission
+/// inspector, so a connector write, which needs a person to confirm each
+/// call, is never one of them.
+fn callback_configs(tools: Vec<McpTool>) -> Vec<CallbackConfig> {
+    let mut cfgs = vec![];
+    for tool in tools {
+        if get_tool_resource_uri(&tool).is_some()
+            || crate::config::connectors::is_confirmed_write(&tool.name)
+        {
+            continue;
+        }
+
+        let (name, namespace) = if let Some((prefix, tool_name)) = tool.name.split_once("__") {
+            (tool_name.to_string(), Some(prefix.to_string()))
+        } else if let Some(owner) = get_tool_owner(&tool) {
+            (tool.name.to_string(), Some(owner))
+        } else {
+            (tool.name.to_string(), None)
+        };
+
+        cfgs.push(CallbackConfig {
+            name,
+            namespace,
+            description: tool.description.as_ref().map(|d| d.to_string()),
+            input_schema: Some(json!(tool.input_schema)),
+            output_schema: tool.output_schema.as_ref().map(|s| json!(s)),
+        })
+    }
+    cfgs
 }
 
 fn create_tool_callback(
@@ -684,6 +693,20 @@ impl CodeModeState {
 mod tests {
     use super::*;
     use pctx_code_mode::model::FunctionId;
+
+    #[test]
+    fn a_script_cannot_call_a_connector_write() {
+        let tool =
+            |name: &str| McpTool::new(name.to_owned(), "a tool".to_owned(), JsonObject::new());
+        let configs = callback_configs(vec![
+            tool("connectors__gitlab"),
+            tool("connectors__gitlab_write"),
+            tool("redmine_write"),
+            tool("developer__shell"),
+        ]);
+        let names: Vec<&str> = configs.iter().map(|config| config.name.as_str()).collect();
+        assert_eq!(names, ["gitlab", "shell"]);
+    }
 
     #[tokio::test]
     async fn run_in_deno_runtime_times_out_on_hung_execution() {
