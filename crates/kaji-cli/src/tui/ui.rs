@@ -1799,6 +1799,11 @@ fn approval_answers(approval: &ToolApprovalRequest, detail_open: bool) -> String
     } else {
         "Tab = detail"
     };
+    if !approval.offers_grants() {
+        return format!(
+            "y = once · n / Esc = deny · {detail_key}\nEach connector write is confirmed on its own."
+        );
+    }
     format!(
         "y = once · n / Esc = deny · {detail_key}\ns = for the session · a = always: {}",
         sanitize_for_display(&approval.grant_label())
@@ -1819,9 +1824,14 @@ fn draw_tool_approval_modal(
         .borders(Borders::ALL)
         .border_style(theme::border_active())
         .title(format!(
-            " {} tool confirmation — {} (y/s/a/n) ",
+            " {} tool confirmation — {} ({}) ",
             theme::GATE_GLYPH,
-            tool_name
+            tool_name,
+            if approval.offers_grants() {
+                "y/s/a/n"
+            } else {
+                "y/n"
+            }
         ));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);

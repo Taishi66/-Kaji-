@@ -1481,7 +1481,7 @@ impl CliSession {
                                 let confirmed_write =
                                     kaji::config::connectors::is_confirmed_write(&tool_name);
                                 let permission = if interactive {
-                                    prompt_tool_confirmation(&security_prompt)?
+                                    prompt_tool_confirmation(&security_prompt, !confirmed_write)?
                                 } else if confirmed_write {
                                     headless_confirmation(&tool_name)
                                 } else {
@@ -2213,7 +2213,10 @@ fn emit_stream_event(event: &StreamEvent) {
 }
 
 /// Prompt user for tool call confirmation, returns the Permission selected
-fn prompt_tool_confirmation(security_prompt: &Option<String>) -> Result<Permission> {
+fn prompt_tool_confirmation(
+    security_prompt: &Option<String>,
+    offers_grants: bool,
+) -> Result<Permission> {
     output::hide_thinking();
 
     let prompt = if let Some(security_message) = security_prompt {
@@ -2223,7 +2226,7 @@ fn prompt_tool_confirmation(security_prompt: &Option<String>) -> Result<Permissi
         "Kaji would like to call the above tool, do you allow?".to_string()
     };
 
-    let permission_result = if security_prompt.is_none() {
+    let permission_result = if security_prompt.is_none() && offers_grants {
         cliclack::select(prompt)
             .item(Permission::AllowOnce, "Allow", "Allow the tool call once")
             .item(

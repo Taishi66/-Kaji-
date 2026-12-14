@@ -262,6 +262,12 @@ impl ToolApprovalRequest {
         }
     }
 
+    /// A connector write is confirmed call by call: the core ignores the grant
+    /// `s`/`a` would write, so the modal does not offer them.
+    pub fn offers_grants(&self) -> bool {
+        !kaji::config::connectors::is_confirmed_write(&self.tool_name)
+    }
+
     /// The Tab panel's body: the full command for a shell call, a line diff for
     /// an edit or an overwrite, the raw arguments for anything else.
     /// `working_dir` is the session's, the same base the tool itself writes
@@ -3767,14 +3773,18 @@ impl App {
                 {
                     return Action::None;
                 }
+                let offers_grants = self
+                    .tool_approval
+                    .as_ref()
+                    .is_some_and(ToolApprovalRequest::offers_grants);
                 return match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         Action::ToolAnswer(Permission::AllowOnce)
                     }
-                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                    KeyCode::Char('s') | KeyCode::Char('S') if offers_grants => {
                         Action::ToolAnswer(Permission::AllowSession)
                     }
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                    KeyCode::Char('a') | KeyCode::Char('A') if offers_grants => {
                         Action::ToolAnswer(Permission::AlwaysAllow)
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -8415,6 +8425,24 @@ mod tests {
         let mut app = App::new(None);
         open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
         assert_eq!(app.on_event(&key(code)), Action::ToolAnswer(expected));
+    }
+
+    /// The core turns `s`/`a` on a connector write into a one-off allow; the
+    /// modal must not promise a grant it will not get.
+    #[test]
+    fn a_connector_write_offers_no_grant_keys() {
+        for tool_name in ["gitlab_write", "connectors__redmine_write"] {
+            let mut app = App::new(None);
+            open_approval(&mut app, tool_name, object!({ "op": "resolve" }));
+            assert_eq!(app.on_event(&key(KeyCode::Char('s'))), Action::None);
+            assert_eq!(app.on_event(&key(KeyCode::Char('a'))), Action::None);
+            assert!(app.tool_approval.is_some(), "the modal must stay open");
+            assert!(!app.tool_approval.as_ref().expect("open").offers_grants());
+            assert_eq!(
+                app.on_event(&key(KeyCode::Char('y'))),
+                Action::ToolAnswer(Permission::AllowOnce)
+            );
+        }
     }
 
     /// `Ctrl+S` flushes the steer queue and `Ctrl+W` deletes a word — reading

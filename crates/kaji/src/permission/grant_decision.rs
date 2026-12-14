@@ -14,6 +14,16 @@ pub async fn apply_grant_decision(
     permission: &Permission,
     session_id: &str,
 ) {
+    // A connector write is confirmed call by call: "for the session" and
+    // "always" run this one call and grant nothing.
+    if crate::config::connectors::is_confirmed_write(tool_name)
+        && matches!(
+            permission,
+            Permission::AllowSession | Permission::AlwaysAllow
+        )
+    {
+        return;
+    }
     match permission {
         Permission::AllowSession => {
             let spec = derive_grant_spec(tool_name, arguments);
@@ -214,6 +224,44 @@ mod tests {
             fixture.inspect(SESSION, "cargo test --all").await,
             InspectionAction::Deny
         );
+    }
+
+    #[tokio::test]
+    async fn a_connector_write_never_becomes_a_grant() {
+        for tool_name in ["gitlab_write", "connectors__redmine_write"] {
+            let fixture = fixture();
+            for permission in [Permission::AllowSession, Permission::AlwaysAllow] {
+                apply_grant_decision(
+                    &fixture.manager,
+                    tool_name,
+                    Some(&object!({ "op": "resolve" })),
+                    &permission,
+                    SESSION,
+                )
+                .await;
+            }
+            assert!(fixture.permission_manager.get_user_grants().is_empty());
+            assert_eq!(
+                fixture.permission_manager.get_user_permission(tool_name),
+                None
+            );
+            assert!(!fixture
+                .permission_manager
+                .is_call_allowed(tool_name, Some(&object!({ "op": "resolve" }))));
+
+            apply_grant_decision(
+                &fixture.manager,
+                tool_name,
+                None,
+                &Permission::AlwaysDeny,
+                SESSION,
+            )
+            .await;
+            assert_eq!(
+                fixture.permission_manager.get_user_permission(tool_name),
+                Some(PermissionLevel::NeverAllow)
+            );
+        }
     }
 
     #[tokio::test]
