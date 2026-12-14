@@ -554,13 +554,14 @@ async fn a_new_turn_snapshot_does_not_disable_historical_non_path_replay() {
     assert_eq!(results[0].action, InspectionAction::Allow);
 }
 
-struct PathWriteProvider {
+struct ToolCallProvider {
     calls: std::sync::atomic::AtomicUsize,
-    path: PathBuf,
+    name: String,
+    arguments: rmcp::model::JsonObject,
 }
 
 #[async_trait::async_trait]
-impl kaji::providers::base::Provider for PathWriteProvider {
+impl kaji::providers::base::Provider for ToolCallProvider {
     fn get_name(&self) -> &str {
         "path-permission-fixture"
     }
@@ -576,9 +577,8 @@ impl kaji::providers::base::Provider for PathWriteProvider {
         let message = if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             Message::assistant().with_tool_request(
                 "blocked-write",
-                Ok(CallToolRequestParams::new("write").with_arguments(object!({
-                    "path": self.path.to_str().unwrap(), "content": "replacement"
-                }))),
+                Ok(CallToolRequestParams::new(self.name.clone())
+                    .with_arguments(self.arguments.clone())),
             )
         } else {
             Message::assistant().with_text("done")
@@ -593,25 +593,14 @@ impl kaji::providers::base::Provider for PathWriteProvider {
     }
 }
 
-async fn assert_engine_denies(engine: Option<&str>, mode: KajiMode) {
+async fn run_agent(
+    fixture: &Fixture,
+    mode: KajiMode,
+    name: &str,
+    arguments: rmcp::model::JsonObject,
+) {
     use futures::StreamExt;
     use kaji::agents::{Agent, AgentConfig, ExtensionConfig, KajiPlatform, SessionConfig};
-    let memory = TempDir::new().unwrap();
-    let _guard = env_lock::lock_env([
-        ("KAJI_STATE_MACHINE", engine),
-        ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
-    ]);
-    let fixture = Fixture::new().await;
-    let protected = fixture.session.working_dir.join("secret");
-    std::fs::write(&protected, "original").unwrap();
-    #[cfg(unix)]
-    let requested = {
-        let link = fixture.session.working_dir.join("alias");
-        std::os::unix::fs::symlink("secret", &link).unwrap();
-        link
-    };
-    #[cfg(not(unix))]
-    let requested = protected.clone();
     let mut config = AgentConfig::new(
         fixture.sessions.clone(),
         fixture.permissions.clone(),
@@ -624,9 +613,10 @@ async fn assert_engine_denies(engine: Option<&str>, mode: KajiMode) {
     let agent = Agent::with_config(config);
     agent
         .update_provider(
-            Arc::new(PathWriteProvider {
+            Arc::new(ToolCallProvider {
                 calls: std::sync::atomic::AtomicUsize::new(0),
-                path: requested,
+                name: name.to_string(),
+                arguments,
             }),
             kaji_providers::model::ModelConfig::new("fixture"),
             &fixture.session.id,
@@ -666,7 +656,52 @@ async fn assert_engine_denies(engine: Option<&str>, mode: KajiMode) {
         }
     })
     .await
-    .expect("a denied write must finish without asking for approval");
+    .expect("a denied call must finish without asking for approval");
+}
+
+fn recorded_permission_actions(
+    events: &[kaji::session::session_manager::SessionEvent],
+) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| event.kind == "tool_inspection")
+        .flat_map(|event| {
+            let payload: serde_json::Value = serde_json::from_str(&event.payload_json).unwrap();
+            payload["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|result| result["inspector_name"] == "permission")
+                .map(|result| result["action"].to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+async fn assert_engine_denies(engine: Option<&str>, mode: KajiMode) {
+    let memory = TempDir::new().unwrap();
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", engine),
+        ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
+    ]);
+    let fixture = Fixture::new().await;
+    let protected = fixture.session.working_dir.join("secret");
+    std::fs::write(&protected, "original").unwrap();
+    #[cfg(unix)]
+    let requested = {
+        let link = fixture.session.working_dir.join("alias");
+        std::os::unix::fs::symlink("secret", &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let requested = protected.clone();
+    run_agent(
+        &fixture,
+        mode,
+        "write",
+        object!({ "path": requested.to_str().unwrap(), "content": "replacement" }),
+    )
+    .await;
     assert_eq!(std::fs::read_to_string(&protected).unwrap(), "original");
     let events = fixture
         .sessions
@@ -685,6 +720,145 @@ async fn assert_engine_denies(engine: Option<&str>, mode: KajiMode) {
         .unwrap()
         .iter()
         .any(|result| result["inspector_name"] == "permission" && result["action"] == "Deny"));
+}
+
+const SHELL_ALIASES: [&str; 6] = [
+    "shell",
+    "developer__shell",
+    "Developer__shell",
+    "functions.shell",
+    "functions:shell",
+    " shell",
+];
+const WRITE_ALIASES: [&str; 4] = [
+    "write",
+    "developer__write",
+    "functions.write",
+    "functions:write",
+];
+
+/// The legacy loop dispatches every alias the extension manager resolves; the state
+/// machine inspects every request but only runs listed names, answering any other
+/// spelling as an unknown tool.
+fn engine_dispatches(engine: Option<&str>, alias: &str, listed: &str) -> bool {
+    engine.is_none() || alias == listed
+}
+
+/// Every spelling a loop dispatches must hit the same denial, or a model escapes a
+/// never_allow rule by renaming the call.
+async fn assert_engine_denies_every_dispatched_alias(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", engine),
+        ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
+    ]);
+    let shell_call = |fixture: &Fixture| {
+        let marker = fixture.session.working_dir.join("marker");
+        let command = object!({ "command": format!("printf ran > '{}'", marker.display()) });
+        (marker, command)
+    };
+    for alias in SHELL_ALIASES {
+        let dispatched = engine_dispatches(engine, alias, "shell");
+        let fixture = Fixture::new().await;
+        let (marker, command) = shell_call(&fixture);
+        run_agent(&fixture, KajiMode::Auto, alias, command).await;
+        assert_eq!(marker.exists(), dispatched, "{engine:?} control {alias:?}");
+        for (rule, mode) in [
+            ("shell", KajiMode::Auto),
+            ("developer__shell", KajiMode::Auto),
+            ("functions.shell", KajiMode::Auto),
+            ("shell", KajiMode::Approve),
+        ] {
+            let fixture = Fixture::new().await;
+            fixture
+                .permissions
+                .update_user_permission(rule, PermissionLevel::NeverAllow);
+            let (marker, command) = shell_call(&fixture);
+            run_agent(&fixture, mode, alias, command).await;
+            assert!(
+                !marker.exists(),
+                "{engine:?} {mode:?}: rule {rule:?} must deny {alias:?}"
+            );
+            let events = fixture
+                .sessions
+                .session_events(&fixture.session.id)
+                .await
+                .unwrap();
+            assert_eq!(recorded_permission_actions(&events), ["\"Deny\""]);
+        }
+    }
+    for alias in WRITE_ALIASES {
+        let dispatched = engine_dispatches(engine, alias, "write");
+        let fixture = Fixture::new().await;
+        let target = fixture.session.working_dir.join("other");
+        run_agent(
+            &fixture,
+            KajiMode::Auto,
+            alias,
+            object!({ "path": target.to_str().unwrap(), "content": "written" }),
+        )
+        .await;
+        assert_eq!(target.exists(), dispatched, "{engine:?} control {alias:?}");
+        for mode in [KajiMode::Auto, KajiMode::Approve] {
+            let fixture = Fixture::new().await;
+            let protected = fixture.session.working_dir.join("secret");
+            std::fs::write(&protected, "original").unwrap();
+            run_agent(
+                &fixture,
+                mode,
+                alias,
+                object!({ "path": "secret", "content": "replacement" }),
+            )
+            .await;
+            assert_eq!(
+                std::fs::read_to_string(&protected).unwrap(),
+                "original",
+                "{engine:?} {mode:?}: write(secret) must deny {alias:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_shared_inspector_denies_aliases_in_every_mode() {
+    let fixture = Fixture::new().await;
+    fixture
+        .permissions
+        .update_user_permission("functions.shell", PermissionLevel::NeverAllow);
+    let request = |name: &str, arguments: rmcp::model::JsonObject| ToolRequest {
+        id: name.into(),
+        tool_call: Ok(CallToolRequestParams::new(name.to_string()).with_arguments(arguments)),
+        metadata: None,
+        tool_meta: None,
+    };
+    for mode in [KajiMode::Auto, KajiMode::Approve, KajiMode::SmartApprove] {
+        for alias in SHELL_ALIASES {
+            let call = request(alias, object!({ "command": "echo hi" }));
+            assert_eq!(
+                fixture.inspect(&fixture.session.id, call, mode).await,
+                InspectionAction::Deny,
+                "{mode:?} {alias:?}"
+            );
+        }
+        for alias in WRITE_ALIASES {
+            let call = request(alias, object!({ "path": "secret", "content": "x" }));
+            assert_eq!(
+                fixture.inspect(&fixture.session.id, call, mode).await,
+                InspectionAction::Deny,
+                "{mode:?} {alias:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_engine_denies_every_dispatched_alias() {
+    assert_engine_denies_every_dispatched_alias(None).await;
+}
+
+#[tokio::test]
+async fn state_machine_denies_every_dispatched_alias() {
+    assert_engine_denies_every_dispatched_alias(Some("1")).await;
 }
 
 #[tokio::test]

@@ -142,8 +142,9 @@ impl ToolInspectionManager {
                     results.extend(recorded);
                 } else if replay.has_tool_inspections()
                     || request.tool_call.as_ref().is_ok_and(|call| {
-                        crate::permission::grants::is_path_tool(&call.name)
-                            && matches!(kaji_mode, KajiMode::Approve | KajiMode::SmartApprove)
+                        crate::permission::grants::is_path_tool(
+                            &crate::agents::extension_manager::canonical_tool_name(&call.name),
+                        ) && matches!(kaji_mode, KajiMode::Approve | KajiMode::SmartApprove)
                     })
                 {
                     anyhow::bail!("replay: missing tool inspection for request {}", request.id);

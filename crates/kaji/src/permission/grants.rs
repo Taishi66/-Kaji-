@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use rmcp::model::JsonObject;
 
+use crate::agents::extension_manager::canonical_tool_name;
+
 const SHELL_TOOLS: [&str; 2] = ["shell", "developer__shell"];
 const PATH_TOOLS: [&str; 4] = ["write", "developer__write", "edit", "developer__edit"];
 
@@ -372,14 +374,21 @@ pub fn call_allowed_by_any(
 }
 
 /// A call is denied as soon as any stage of it matches any rule: a denial must not be
-/// escaped by chaining the denied command with an unrelated one.
+/// escaped by chaining the denied command with an unrelated one, nor by spelling the
+/// tool's name in another form the dispatcher accepts.
 pub fn call_denied_by_any(
     rules: &[GrantRule],
     tool_name: &str,
     arguments: Option<&JsonObject>,
     working_dir: Option<&Path>,
 ) -> bool {
-    let specs = match collect_specs(rules, tool_name) {
+    let tool_name = canonical_tool_name(tool_name);
+    let tool_name = tool_name.as_str();
+    let rules: Vec<_> = rules
+        .iter()
+        .map(|rule| GrantRule::new(&canonical_tool_name(&rule.tool_name), rule.spec.clone()))
+        .collect();
+    let specs = match collect_specs(&rules, tool_name) {
         SpecSet::ToolWide => return true,
         SpecSet::None => return false,
         SpecSet::Specs(specs) => specs,

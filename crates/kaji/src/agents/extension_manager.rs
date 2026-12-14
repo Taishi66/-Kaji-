@@ -317,6 +317,32 @@ fn recover_mangled_tool_name<'a>(
     matched.map(|s| s.to_string())
 }
 
+/// The tool a name designates once every spelling [`ExtensionManager::dispatch_tool_call`]
+/// accepts is folded away: surrounding whitespace, a `functions.`/`functions:` wrapper, a
+/// `.` used as the extension separator, the extension key's case, and the
+/// extension prefix of an unprefixed first-class extension. Distinct names may
+/// share a canonical form; permission denials rely on it never splitting one tool
+/// into two.
+pub fn canonical_tool_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let stripped = trimmed
+        .strip_prefix("functions.")
+        .or_else(|| trimmed.strip_prefix("functions:"))
+        .unwrap_or(trimmed);
+    let Some((prefix, tool)) = stripped
+        .split_once("__")
+        .or_else(|| stripped.split_once('.'))
+    else {
+        return stripped.to_string();
+    };
+    let owner = name_to_key(prefix);
+    if is_first_class_extension(&owner) {
+        tool.to_string()
+    } else {
+        format!("{owner}__{tool}")
+    }
+}
+
 fn get_tool_meta_value(tool: &Tool) -> Option<Value> {
     tool.meta.as_ref().map(|meta| Value::Object(meta.0.clone()))
 }
@@ -3338,6 +3364,58 @@ mod tests {
             .expect("mangled extension separator should resolve");
         assert_eq!(resolved.extension_name, "dotted");
         assert_eq!(resolved.actual_tool_name, "db.query");
+    }
+
+    #[tokio::test]
+    async fn canonical_tool_name_folds_every_alias_resolve_tool_accepts() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let extension_manager =
+            ExtensionManager::new_without_provider(temp_dir.path().to_path_buf());
+        extension_manager
+            .add_mock_extension("test_client".to_string(), Arc::new(MockClient {}))
+            .await;
+        extension_manager
+            .add_mock_extension("dotted".to_string(), Arc::new(MockDottedClient {}))
+            .await;
+        for (listed, aliases) in [
+            (
+                "test_client__tool",
+                [
+                    "test_client.tool",
+                    "functions.test_client__tool",
+                    "functions:test_client__tool",
+                    "functions.test_client.tool",
+                    "Test_Client__tool",
+                    " test_client__tool ",
+                ],
+            ),
+            (
+                "dotted__db.query",
+                [
+                    "dotted.db.query",
+                    "functions.dotted__db.query",
+                    "functions:dotted__db.query",
+                    "functions.dotted.db.query",
+                    "DOTTED__db.query",
+                    " dotted__db.query",
+                ],
+            ),
+        ] {
+            for alias in aliases {
+                extension_manager
+                    .resolve_tool("test-session-id", alias)
+                    .await
+                    .unwrap_or_else(|error| panic!("{alias:?} must resolve: {error}"));
+                assert_eq!(
+                    canonical_tool_name(alias),
+                    canonical_tool_name(listed),
+                    "{alias:?}"
+                );
+            }
+        }
+        for alias in ["developer__shell", "Developer__shell", "functions:shell"] {
+            assert_eq!(canonical_tool_name(alias), "shell");
+        }
     }
 
     #[test]

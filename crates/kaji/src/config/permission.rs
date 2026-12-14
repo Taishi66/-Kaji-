@@ -1,3 +1,4 @@
+use crate::agents::extension_manager::canonical_tool_name;
 use crate::config::paths::Paths;
 use crate::permission::grants::{
     call_allowed_by_any, call_denied_by_any, is_path_tool, GrantRule, Spec,
@@ -247,11 +248,14 @@ impl PermissionManager {
     }
 
     pub(crate) fn has_path_denials(&self, tool_name: &str) -> bool {
-        is_path_tool(tool_name)
+        let tool_name = canonical_tool_name(tool_name);
+        is_path_tool(&tool_name)
             && self
                 .rules_of(|config| &config.never_allow)
                 .iter()
-                .any(|rule| rule.tool_name == tool_name && rule.spec.is_some())
+                .any(|rule| {
+                    canonical_tool_name(&rule.tool_name) == tool_name && rule.spec.is_some()
+                })
     }
 
     fn rules_of(&self, list: impl Fn(&PermissionConfig) -> &Vec<String>) -> Vec<GrantRule> {
