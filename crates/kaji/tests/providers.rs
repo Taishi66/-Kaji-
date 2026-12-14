@@ -644,6 +644,7 @@ async fn test_provider(config: ProviderTestConfig) -> Result<()> {
     let name = config.name;
 
     if config.skip {
+        println!("Skipping {} tests - its CLI binary is not on PATH", name);
         TEST_REPORT.record_skip(name);
         return Ok(());
     }
