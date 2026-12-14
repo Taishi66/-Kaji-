@@ -67,6 +67,22 @@ const AGENTS_MD: &str = "AGENTS.md";
 const RECORDED_HINT: &str = "golden hint as recorded";
 const EDITED_HINT: &str = "golden hint edited after the recording";
 
+/// Une skill du projet, au catalogue du prompt système. Sa description dépasse
+/// la longueur que le catalogue garde : seul le début entre dans la requête.
+/// Réécrite après l'enregistrement pour prouver que le rejeu ne relit pas le
+/// disque.
+const SKILL_DIR: &str = ".agents/skills/0-golden-skill";
+const RECORDED_SKILL: &str = "golden skill as recorded";
+const EDITED_SKILL: &str = "golden skill edited after the recording";
+const SKILL_TAIL: &str = "golden skill tail beyond the catalog limit";
+
+fn skill_file(description: &str) -> String {
+    format!(
+        "---\nname: 0-golden-skill\ndescription: {description} {} {SKILL_TAIL}\n---\nFollow the golden steps.\n",
+        "padding ".repeat(30)
+    )
+}
+
 /// Un sous-répertoire du working dir, visité par l'argument `path` du second
 /// appel d'outil : ses hints entrent dans le prompt système des appels
 /// suivants, par un autre chemin que le bloc de hints du working dir.
@@ -466,6 +482,11 @@ async fn record_fixture_switching(
     std::fs::write(working_dir.join(AGENTS_MD), RECORDED_HINT)?;
     std::fs::create_dir_all(working_dir.join(SUB_DIR))?;
     std::fs::write(working_dir.join(SUB_DIR).join(AGENTS_MD), RECORDED_SUB_HINT)?;
+    std::fs::create_dir_all(working_dir.join(SKILL_DIR))?;
+    std::fs::write(
+        working_dir.join(SKILL_DIR).join("SKILL.md"),
+        skill_file(RECORDED_SKILL),
+    )?;
 
     let session_manager = Arc::new(SessionManager::new(data_dir.path().join("data")));
     let agent = new_agent(&session_manager, &data_dir);
@@ -495,6 +516,18 @@ async fn record_fixture_switching(
                 "second instrumented probe",
                 30_u64,
             ),
+            &session.id,
+        )
+        .await?;
+    agent
+        .add_extension(
+            ExtensionConfig::Platform {
+                name: "skills".to_string(),
+                description: "Skills".to_string(),
+                display_name: Some("Skills".to_string()),
+                bundled: Some(true),
+                available_tools: vec![],
+            },
             &session.id,
         )
         .await?;
@@ -1189,6 +1222,54 @@ async fn the_frontend_instructions_come_from_the_log_on_the_legacy_loop() -> Res
 #[tokio::test]
 async fn the_frontend_instructions_come_from_the_log_on_the_state_machine_loop() -> Result<()> {
     assert_the_frontend_instructions_come_from_the_log(Some("1")).await
+}
+
+/// Le catalogue de skills vient du disque (projet et `HOME`) et entre dans le
+/// prompt système, borné. Le rejeu doit servir celui de l'enregistrement : une
+/// skill réécrite après coup ne déplace rien.
+async fn assert_edited_skills_do_not_move_the_replay(state_machine: Option<&str>) -> Result<()> {
+    let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
+    let memory_dir = tempfile::tempdir()?;
+    let _guard = env(state_machine, &memory_dir);
+
+    let probe = ProbeFixture::new().await;
+    let fixture = record_fixture(&probe).await?;
+    let before = replay_once(&fixture, &label).await?;
+    assert!(
+        !before.prompts.is_empty()
+            && before
+                .prompts
+                .iter()
+                .all(|prompt| prompt.contains(RECORDED_SKILL) && !prompt.contains(SKILL_TAIL)),
+        "{label}: la skill enregistrée est au catalogue, description raccourcie"
+    );
+
+    std::fs::write(
+        fixture.working_dir.join(SKILL_DIR).join("SKILL.md"),
+        skill_file(EDITED_SKILL),
+    )?;
+
+    let after = replay_once(&fixture, &label).await?;
+    assert_eq!(
+        before.transcript.rendered(),
+        after.transcript.rendered(),
+        "{label}: une skill réécrite après l'enregistrement ne déplace pas le rejeu"
+    );
+    assert_eq!(
+        before.prompts, after.prompts,
+        "{label}: le rejeu sert le catalogue du journal, pas celui du disque"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn edited_skills_do_not_move_the_replay_on_the_legacy_loop() -> Result<()> {
+    assert_edited_skills_do_not_move_the_replay(None).await
+}
+
+#[tokio::test]
+async fn edited_skills_do_not_move_the_replay_on_the_state_machine_loop() -> Result<()> {
+    assert_edited_skills_do_not_move_the_replay(Some("1")).await
 }
 
 /// `toolshim` vide la liste d'outils envoyée au provider, pousse leur schéma

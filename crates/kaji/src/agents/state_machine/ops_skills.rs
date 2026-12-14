@@ -53,25 +53,25 @@ fn skill_tool() -> Result<Tool> {
 
 fn skill_instructions(working_dir: &Path) -> Option<String> {
     let sources = crate::skills::discover_skills(Some(working_dir));
-    let mut skills: Vec<&SourceEntry> = sources
-        .iter()
-        .filter(|source| {
-            matches!(
-                source.source_type,
-                SourceType::Skill | SourceType::BuiltinSkill
-            )
-        })
-        .collect();
-    skills.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
-    if skills.is_empty() {
+    let catalog = crate::skills::catalog::catalog(&sources);
+    if catalog.entries.is_empty() {
         return None;
     }
 
     let mut instructions = String::from(
         "# Skills\n\nYou have these skills at your disposal. Load one when it can help with the task or when the user asks for it:",
     );
-    for skill in skills {
-        instructions.push_str(&format!("\n- {}: {}", skill.name, skill.description));
+    for entry in &catalog.entries {
+        match &entry.description {
+            Some(description) => {
+                instructions.push_str(&format!("\n- {}: {}", entry.name, description))
+            }
+            None => instructions.push_str(&format!("\n- {}", entry.name)),
+        }
+    }
+    if catalog.shortened {
+        instructions.push_str("\n\n");
+        instructions.push_str(crate::skills::catalog::SHORTENED_NOTE);
     }
     Some(instructions)
 }

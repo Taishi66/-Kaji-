@@ -245,23 +245,25 @@ impl McpClientTrait for SkillsClient {
 
     fn get_instructions(&self) -> Option<String> {
         let sources = self.discover_skills();
-        let mut skills: Vec<&SourceEntry> = sources
-            .iter()
-            .filter(|s| {
-                s.source_type == SourceType::Skill || s.source_type == SourceType::BuiltinSkill
-            })
-            .collect();
-        skills.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
-
-        if skills.is_empty() {
+        let catalog = super::catalog::catalog(&sources);
+        if catalog.entries.is_empty() {
             return None;
         }
 
         let mut instructions = String::from(
             "\n\nYou have these skills at your disposal, when it is clear they can help you solve a problem or you are asked to use them:",
         );
-        for skill in &skills {
-            instructions.push_str(&format!("\n• {} - {}", skill.name, skill.description));
+        for entry in &catalog.entries {
+            match &entry.description {
+                Some(description) => {
+                    instructions.push_str(&format!("\n• {} - {}", entry.name, description))
+                }
+                None => instructions.push_str(&format!("\n• {}", entry.name)),
+            }
+        }
+        if catalog.shortened {
+            instructions.push_str("\n\n");
+            instructions.push_str(super::catalog::SHORTENED_NOTE);
         }
         Some(instructions)
     }

@@ -4,6 +4,7 @@
 
 mod arguments;
 mod builtin;
+pub(crate) mod catalog;
 pub mod client;
 
 pub use client::{SkillsClient, EXTENSION_NAME};
