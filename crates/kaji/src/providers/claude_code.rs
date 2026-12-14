@@ -346,20 +346,22 @@ impl ClaudeCodeProvider {
     }
 
     /// Returns true when the control protocol is enabled.
-    fn apply_permission_flags(cmd: &mut Command) -> Result<bool, ProviderError> {
-        let config = Config::global();
-        let kaji_mode = config.get_kaji_mode().unwrap_or(KajiMode::Auto);
-
+    fn apply_permission_flags(cmd: &mut Command, kaji_mode: KajiMode) -> bool {
         match kaji_mode {
             KajiMode::Auto => {
                 cmd.arg("--dangerously-skip-permissions");
-                Ok(false)
+                false
             }
             KajiMode::SmartApprove | KajiMode::Approve => {
-                cmd.arg("--permission-prompt-tool").arg("stdio");
-                Ok(true)
+                // Pin the CLI's own mode: a user-level `defaultMode` (e.g. auto)
+                // would otherwise approve tools without ever asking kaji.
+                cmd.arg("--permission-prompt-tool")
+                    .arg("stdio")
+                    .arg("--permission-mode")
+                    .arg("default");
+                true
             }
-            KajiMode::Chat => Ok(false),
+            KajiMode::Chat => false,
         }
     }
 
@@ -381,7 +383,8 @@ impl ClaudeCodeProvider {
             .arg("--model")
             .arg(&model.model_name);
 
-        let control_protocol_enabled = Self::apply_permission_flags(&mut cmd)?;
+        let kaji_mode = Config::global().get_kaji_mode().unwrap_or(KajiMode::Auto);
+        let control_protocol_enabled = Self::apply_permission_flags(&mut cmd, kaji_mode);
 
         let mut child = cmd.spawn().map_err(|e| {
             ProviderError::RequestFailed(format!(
@@ -1028,6 +1031,29 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
     use test_case::test_case;
+
+    #[test_case(KajiMode::Auto, &["--dangerously-skip-permissions"] ; "auto_skips_the_cli_prompts")]
+    #[test_case(
+        KajiMode::Approve,
+        &["--permission-prompt-tool", "stdio", "--permission-mode", "default"]
+        ; "approve_routes_every_prompt_to_kaji"
+    )]
+    #[test_case(
+        KajiMode::SmartApprove,
+        &["--permission-prompt-tool", "stdio", "--permission-mode", "default"]
+        ; "smart_approve_routes_every_prompt_to_kaji"
+    )]
+    #[test_case(KajiMode::Chat, &[] as &[&str] ; "chat_adds_no_flags")]
+    fn test_apply_permission_flags(mode: KajiMode, expected: &[&str]) {
+        let mut cmd = Command::new("claude");
+        ClaudeCodeProvider::apply_permission_flags(&mut cmd, mode);
+        let args: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(args, expected);
+    }
 
     #[test_case(
         json!({"input_tokens": 100, "output_tokens": 50}),
