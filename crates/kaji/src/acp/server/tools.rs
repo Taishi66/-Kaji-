@@ -83,14 +83,6 @@ impl KajiAcpAgent {
             }
         };
 
-        let tool_call = {
-            let mut params = CallToolRequestParams::new(req.name);
-            if let Some(args) = arguments {
-                params = params.with_arguments(args);
-            }
-            params
-        };
-
         let session = self
             .session_manager
             .get_session(session_id, false)
@@ -99,6 +91,23 @@ impl KajiAcpAgent {
                 agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
                     .data(format!("Session not found: {}", session_id))
             })?;
+
+        if let Some(refusal) = app_call_refusal(
+            &self.permission_manager(),
+            &req.name,
+            arguments.as_ref(),
+            &session.working_dir,
+        ) {
+            return Err(agent_client_protocol::Error::invalid_params().data(refusal));
+        }
+
+        let tool_call = {
+            let mut params = CallToolRequestParams::new(req.name);
+            if let Some(args) = arguments {
+                params = params.with_arguments(args);
+            }
+            params
+        };
 
         let ctx = crate::agents::ToolCallContext::new(
             session_id.clone(),
@@ -145,5 +154,45 @@ impl KajiAcpAgent {
             permission_manager.update_user_permission(&entry.tool_name, level);
         }
         Ok(SetToolPermissionsResponse {})
+    }
+}
+
+/// Why an app client may not run this call directly. This path has no
+/// confirmation step, so a connector write is always refused, and the user's
+/// `never_allow` rules hold here as they do in the agent loops.
+fn app_call_refusal(
+    permission_manager: &PermissionManager,
+    name: &str,
+    arguments: Option<&rmcp::model::JsonObject>,
+    working_dir: &std::path::Path,
+) -> Option<String> {
+    if crate::config::connectors::is_confirmed_write(name) {
+        return Some(format!(
+            "{name} needs a person to confirm each call; an app cannot call it directly"
+        ));
+    }
+    if permission_manager.is_call_denied(name, arguments, Some(working_dir)) {
+        return Some(format!("{name} is denied by a never_allow rule"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod app_call_tests {
+    use super::*;
+
+    #[test]
+    fn an_app_cannot_write_through_a_connector_or_pass_never_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PermissionManager::new(dir.path().to_path_buf());
+        for name in ["gitlab_write", "connectors__redmine_write"] {
+            assert!(
+                app_call_refusal(&manager, name, None, dir.path()).is_some(),
+                "{name}"
+            );
+        }
+        assert_eq!(app_call_refusal(&manager, "okd", None, dir.path()), None);
+        manager.update_user_permission("okd", PermissionLevel::NeverAllow);
+        assert!(app_call_refusal(&manager, "okd", None, dir.path()).is_some());
     }
 }

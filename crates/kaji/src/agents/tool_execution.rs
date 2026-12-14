@@ -43,6 +43,7 @@ pub struct ToolCallContext {
     notification_emitter: Option<ToolCallNotificationEmitter>,
     turn_recorder: Option<Arc<TurnRecorder>>,
     replay_cursor: Option<Arc<EventCursor>>,
+    permission_checked: bool,
 }
 
 impl ToolCallContext {
@@ -58,7 +59,20 @@ impl ToolCallContext {
             notification_emitter: None,
             turn_recorder: None,
             replay_cursor: None,
+            permission_checked: false,
         }
+    }
+
+    /// Set by the agent loops only, for a call the permission inspector let
+    /// through (allowed, or confirmed by a person). Tools that must never run
+    /// unconfirmed refuse a call without it, whatever path dispatched it.
+    pub(crate) fn with_permission_checked(mut self, checked: bool) -> Self {
+        self.permission_checked = checked;
+        self
+    }
+
+    pub fn permission_checked(&self) -> bool {
+        self.permission_checked
     }
 
     pub fn working_dir_str(&self) -> Option<&str> {

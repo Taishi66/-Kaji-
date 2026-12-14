@@ -1709,6 +1709,8 @@ impl Agent {
             gen_ai.tool.call.result = tracing::field::Empty,
         )
     )]
+    /// Runs a call the permission inspector already let through: the context
+    /// it builds is marked as permission-checked.
     pub async fn dispatch_tool_call(
         &self,
         tool_call: CallToolRequestParams,
@@ -1817,7 +1819,8 @@ impl Agent {
             Some(request_id.clone()),
         )
         .with_turn_recorder(self.turn_recorder())
-        .with_replay_cursor(self.replay_cursor());
+        .with_replay_cursor(self.replay_cursor())
+        .with_permission_checked(true);
 
         debug!("WAITING_TOOL_START: {}", tool_call.name);
         let result: ToolCallResult = if self.is_frontend_tool(&tool_call.name).await {

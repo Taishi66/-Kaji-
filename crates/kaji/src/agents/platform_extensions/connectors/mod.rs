@@ -244,12 +244,22 @@ impl ConnectorsClient {
         self
     }
 
-    async fn write_allowed_in(&self, session_id: &str) -> Result<()> {
+    /// A write runs only when an agent loop let it through its permission
+    /// inspector (so a person confirmed it), and never in a session nobody
+    /// answers. Direct dispatches (ACP `_kaji/tools/call`, Code Mode callbacks,
+    /// any future path) are refused.
+    pub async fn write_allowed_in(&self, ctx: &ToolCallContext) -> Result<()> {
         use crate::session::session_manager::SessionType;
+        if !ctx.permission_checked() {
+            return Err(anyhow!(
+                "connector writes run only after a person confirms them in the agent loop; \
+                 nothing was sent"
+            ));
+        }
         let Some(sessions) = &self.sessions else {
             return Ok(());
         };
-        match sessions.get_session(session_id, false).await {
+        match sessions.get_session(&ctx.session_id, false).await {
             Ok(session)
                 if !matches!(
                     session.session_type,
@@ -612,7 +622,7 @@ impl McpClientTrait for ConnectorsClient {
         cancellation_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
         if crate::config::connectors::is_confirmed_write(name) {
-            if let Err(error) = self.write_allowed_in(&ctx.session_id).await {
+            if let Err(error) = self.write_allowed_in(ctx).await {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "{name}: {error}"
                 ))]));
@@ -640,6 +650,53 @@ mod tests {
 
     fn settings(yaml: &str) -> ConnectorsSettings {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    struct AnySecret;
+
+    impl SecretSource for AnySecret {
+        fn secret(&self, _key: &str) -> Option<String> {
+            Some("fake-token".to_owned())
+        }
+    }
+
+    async fn gitlab_against(server: &wiremock::MockServer) -> ConnectorsClient {
+        ConnectorsClient::new(
+            settings(&format!("gitlab: {{url: '{}'}}", server.uri())),
+            None,
+            Arc::new(AnySecret),
+        )
+        .unwrap()
+    }
+
+    fn resolve_arguments() -> Option<JsonObject> {
+        Some(rmcp::object!({
+            "op": "resolve", "project": "g/p", "iid": 4, "discussion_id": "abc1"
+        }))
+    }
+
+    /// ACP `_kaji/tools/call`, a Code Mode callback or any other direct
+    /// dispatch carries no permission check: the write must not leave.
+    #[tokio::test]
+    async fn a_write_dispatched_outside_the_agent_loop_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let client = gitlab_against(&server).await;
+        let ctx = ToolCallContext::new("any-session".to_owned(), None, None);
+
+        let result = client
+            .call_tool(
+                &ctx,
+                "gitlab_write",
+                resolve_arguments(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("only after a person confirms them"), "{text}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

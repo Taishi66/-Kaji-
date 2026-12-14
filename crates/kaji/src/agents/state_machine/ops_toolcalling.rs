@@ -314,7 +314,8 @@ impl<'a> ToolExecutionOperation<'a> {
                 Some(request_id),
             )
             .with_turn_recorder(self.turn_recorder())
-            .with_replay_cursor(self.replay_cursor());
+            .with_replay_cursor(self.replay_cursor())
+            .with_permission_checked(true);
             let result = self
                 .extension_manager
                 .dispatch_tool_call(&context, tool_call.clone(), cancellation_token)

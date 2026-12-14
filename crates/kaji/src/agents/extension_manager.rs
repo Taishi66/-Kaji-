@@ -2062,7 +2062,8 @@ impl ExtensionManager {
             ctx.session_id.clone(),
             ctx.working_dir.clone(),
             ctx.tool_call_request_id.clone(),
-        );
+        )
+        .with_permission_checked(ctx.permission_checked());
         let (owned_ctx, tool_call_notifications_receiver) =
             if let Some(notification_emitter) = ctx.notification_emitter().cloned() {
                 (
