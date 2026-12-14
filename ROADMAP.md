@@ -1,6 +1,6 @@
 # Kaji roadmap
 
-Updated 2026-10-09. This is the repository view of the maintainer's canonical
+Updated 2026-10-23. This is the repository view of the maintainer's canonical
 project roadmap. Historical delivery records and architectural decisions remain
 in the maintainer's vault.
 
@@ -24,6 +24,42 @@ efficiency take priority over executable size. Disk footprint is secondary if
 the runtime benefits are measured.
 The desktop follows terminal work. Existing UI copy stays in English; kanji remain
 visual accents accompanied by meaningful text.
+
+**Primary platforms, maintainer decision 2026-10-21: Linux and macOS, with equal
+priority.** Windows is secondary. Completion requires evidence on both OSes;
+macOS-only validation does not close a terminal feature. Target full functional
+parity, reliable isolation and measured performance/RAM, without claiming a
+universal numerical optimum. Desktop Tauri stays after this terminal work.
+
+Next platform gates, before claiming terminal readiness:
+
+- [x] Record the Linux/macOS priority in repository agent instructions and acceptance criteria.
+- [x] Configure native terminal portability CI for Linux/macOS on x86_64 and ARM64.
+  The workflow is local and has not run; configuration is not validation evidence.
+- [x] Deliver and verify the first Linux native shell backend on Ubuntu x86_64:
+  Bubblewrap/seccomp, 111 selected tests, both engines and a real CLI recipe pass.
+  macOS ARM64 retains 107 passing selected tests. Host prerequisites and remaining
+  architecture/distribution gates are documented below; no silent downgrade.
+- [x] Pass native builds, targeted tests and strict clippy on both primary OSes,
+  with real legacy/state-machine turns and CLI/TUI workflows.
+  Verified on Ubuntu x86_64 and macOS ARM64 with the same lean CLI features and
+  a deterministic localhost provider. Other architectures, broader terminal
+  acceptance, default/workspace/release checks and performance remain open.
+- [ ] Measure startup, interactive latency, peak/idle/long-session RAM and disk
+  growth separately on both OSes using the same bounded workload. Keep compiler
+  time, model latency and sandbox overhead separate from runtime improvements.
+- [ ] Finish default-feature/workspace/release checks and terminal acceptance on
+  both OSes; document supported distributions, OS versions and architectures.
+
+Contracts and observed platform gaps:
+[primary-platform design](docs/superpowers/specs/2026-10-21-terminal-platforms-design.md),
+[validation report](docs/superpowers/reports/2026-10-21-terminal-platforms-validation.md).
+Initial read-only probes on Atari (Ubuntu 24.04.5, kernel 6.8, Bubblewrap 0.9.0)
+failed namespace setup. Kernel audit confirmed AppArmor denials. The maintainer
+then explicitly approved a temporary launcher-specific compatibility profile;
+native tests and the real CLI recipe pass with it, and each run removes it.
+No persistent host policy/sysctl change was made. A compatible host policy remains
+a prerequisite; installing/finding a launcher is not proof of working isolation.
 
 ## Implemented and locally validated
 
@@ -161,13 +197,20 @@ Evidence and limitations:
 
 The maintainer explicitly requested maximum security robustness and an honest
 comparison with other harnesses. Permissions alone are not OS isolation. The
-current native shell path executes a host shell. Declared provider credential
+default native shell path executes a host shell. The opt-in Linux/macOS workspace
+backends are implemented and natively validated below. Declared provider credential
 environment inheritance is filtered in the new shared shell path;
 `configure_subprocess` manages process groups, not filesystem/network confinement.
 
 - [ ] Define and enforce a sandbox boundary for shell commands and their child
   processes; test blocked writes, reads and network egress, symlinks and escape
   attempts. Keep an explicit, reviewable path for authorised exceptions.
+  - [x] First opt-in native macOS backend, validated locally 2026-10-21. Broader
+    platform support and the remaining tool boundaries keep this milestone open.
+  - [x] First native Linux x86_64 backend, validated on Atari with an explicitly
+    approved temporary compatibility profile, removed after every run.
+  - [ ] Execute the remaining distribution/architecture CI matrix and complete
+    broader security/resource verification before claiming release readiness.
 - [ ] Keep provider credentials outside untrusted subprocesses; audit logs,
   exports, memory recall and MCP boundaries using fake-secret fixtures.
   Limited shell inheritance filtering is implemented: current builtin/custom
@@ -282,3 +325,127 @@ and match `/cost`. The quick self-test recipe passes on that build (62 passed,
 zero failed, seven skipped, one not run). Exact published-source tests are pending. This work does not start Docker. User visual acceptance
 remains open.
 [Session status evidence](docs/superpowers/reports/2026-10-09-terminal-session-status-validation.md).
+
+## Path permission denials — local implementation 2026-10-21
+
+The next canonical backlog item is implemented locally on top of `56b68ab91`:
+write/edit path denials use the session working directory and compare lexical
+absolute paths plus resolved symbolic-link targets. Rules retain their raw
+spelling; links are resolved before following `..`. Missing parents, dangling
+targets and resolution failures are covered. Checks run off the async event
+loop and denials still take precedence over grants and read-only annotations
+in Approve/SmartApprove modes. Auto/Chat behavior is unchanged.
+
+Both engines record `tool_inspection` verdict snapshots and serve them during
+replay, avoiding live filesystem/policy checks. Missing snapshots for historical
+path-tool requests in approval modes are reported explicitly; malformed and
+duplicate snapshots are refused. The new kind follows replay retention.
+
+The new integration suite passes **15 tests, zero failures**, including real
+legacy/state-machine turns and replay after changing a symlink and permissions.
+The targeted gates pass: **237 distinct tests** across the new integration suite,
+existing permissions and replay/precedence suites, plus strict core all-target
+clippy and per-file formatting checks. This is local source work, not a published
+commit, release or installed executable update.
+Inspection-time checks do not prevent concurrent link replacement or establish
+OS isolation. Full sandbox/secrets, ancillary usage accounting, RAM profiling,
+state-machine migration and desktop priorities remain open.
+
+Design and evidence:
+[path denial design](docs/superpowers/specs/2026-10-21-path-permission-denials-design.md),
+[validation report](docs/superpowers/reports/2026-10-21-path-permission-denials-validation.md).
+
+## Native shell sandbox — first macOS lot, 2026-10-21
+
+The maintainer selected explicit activation: `KAJI_SHELL_SANDBOX=workspace`.
+The shared native shell now has a macOS backend with workspace/private-temp
+filesystem access, protected project metadata, blocked network/Unix sockets,
+fixed Bash without startup profiles and a clean environment. Both engines enforce
+the policy in Auto mode. Invalid configuration, an unavailable backend or failed
+isolation returns an error; there is no automatic host retry or tool-call override.
+Unset/`off` retains existing host execution. This first lot refused other platforms;
+the Linux continuation below adds native support.
+
+Selected final gates: **107 tests passed**, zero failed, covering native isolation,
+Developer units, environment filtering, path denials and replay capture/hermeticity.
+Strict core all-target clippy and the lean-feature CLI build pass. The rebuilt
+CLI executes the sandbox smoke recipe with a deterministic local provider:
+workspace work succeeds and reading an outside fake-secret file is refused.
+The installed/debug binary is preserved; this remains local uncommitted work.
+
+This first boundary covers native shell children. In-process file/document tools,
+MCP, hooks, external runtimes and secrets inside the project remain outside its
+guarantees. Subsequent Linux work is recorded below. Windows, hostile-output
+resource limits, broader secret isolation and release/workspace verification
+remain open. The canonical Shosoin roadmap is
+not rewritten by this repository update.
+
+Design and evidence:
+[sandbox design](docs/superpowers/specs/2026-10-21-shell-sandbox-design.md),
+[validation report](docs/superpowers/reports/2026-10-21-shell-sandbox-validation.md).
+
+## Linux shell sandbox — native continuation, 2026-10-21
+
+`KAJI_SHELL_SANDBOX=workspace` now supports Linux through `/usr/bin/bwrap` and a
+native seccomp filter. The launcher creates private namespaces and a restricted
+filesystem view; sockets (including project Unix sockets), io_uring and privileged
+escape operations are blocked. Fixed Bash, clean environment, private HOME/TMPDIR
+and immutable activation are shared with macOS. A refused setup never retries on
+the host. Linux metadata guards are read-only, coordinated across processes and
+cleaned without deleting pre-existing/user data; abrupt drops can retain empty
+guards. Concurrent strict jobs in one workspace return a busy error.
+
+Final selected gates: **111 tests on Ubuntu x86_64**, **107 on macOS ARM64**, zero
+failures; strict core all-target clippy passes on both. Native isolation fixtures
+exercise both full agent loops. Rebuilt CLIs execute the sandbox recipe through
+deterministic localhost providers on both OSes: workspace work succeeds, outside
+fake-secret reads are refused, files stay intact. A replay fixture's implicit
+dependency on the host Git identity was removed using scoped fake values.
+
+Linux tests required the maintainer-approved temporary AppArmor compatibility
+profile, removed after each run. The normal Atari policy is preserved, so namespace
+permission remains a deployment prerequisite. No installed binary, permanent
+security setting, commit or release was changed. Linux ARM64/macOS Intel CI runs,
+broader distro support, production checkpoint behavior without a Git identity,
+full-agent isolation and matched runtime/RAM measurements remain open.
+
+Design and evidence:
+[Linux backend design](docs/superpowers/specs/2026-10-21-linux-shell-sandbox-design.md),
+[native validation report](docs/superpowers/reports/2026-10-21-linux-shell-sandbox-validation.md).
+
+## Terminal parity and live confirmations — 2026-10-22/23
+
+Linux x86_64 and macOS ARM64 now pass native validation with identical lean CLI
+features: `tui,rustls-tls,system-keyring,update`. Each OS passes **1,170 CLI tests**
+(five explicit timing/artifact helpers ignored), **49 state-machine lifecycle
+tests** and **40 permission/replay integration tests**, plus strict core/CLI
+clippy on all targets and a rebuilt debug terminal. Additional approval-replay
+results are recorded in the report below; no full/default/workspace/release
+validation follows from these selected gates.
+
+Real TUI acceptance exposed a live confirmation gap in the state-machine Agent:
+`y` displayed “allowed” but the request had no registered receiver. The live path
+now registers before prompting and consumes the decision through the existing
+hidden typed response, while standalone machines retain persist-and-resume and
+replay reads recorded approvals. A legacy approval wait now observes cancellation
+too. Three regression tests exercise both engines: allow/deny/mixed batches,
+cancelled waits and dropped streams. Test memory and permissions are isolated.
+The restore fixture also uses a scoped fake Git identity; production checkpoints
+without a configured identity remain a separate open issue.
+
+The same real-terminal fixture passes on both OSes and engines: bare `kaji` in a
+repository, startup at 80/40 columns, local document reading without inference,
+attachment delivery, allow/refuse tool decisions, clean exit and session resume.
+It waits for a completed turn before testing normal resume. These are controlled
+transport/workflow checks, not autonomous model-quality or performance results.
+CI configuration now includes lifecycle/live confirmations and replay intercepts;
+syntax/configuration checks pass, while remote matrix runs remain pending.
+
+On Atari, `kaji` already resolves from `~/.local/bin` after the 2026-10-21 install.
+That installed debug binary precedes this fix; these rebuilt validation artifacts
+remain separate. The AppArmor compatibility profile stays removed and the opt-in
+sandbox still needs compatible host policy. No permanent security setting,
+commit, push, merge or release was changed by this continuation.
+
+Sources: [confirmation design](docs/superpowers/specs/2026-10-22-live-tool-confirmations-design.md),
+[validation report](docs/superpowers/reports/2026-10-22-terminal-parity-validation.md).

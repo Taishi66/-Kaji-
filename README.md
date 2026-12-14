@@ -6,6 +6,12 @@ the work, and make decisions when Kaji asks.
 Kaji is an independent project built from Goose. Its focus is a clear terminal
 interface, a small local footprint, and useful memory across sessions.
 
+Linux and macOS are the primary terminal platforms. Both require native
+verification of behavior, security and runtime performance before release;
+Windows is secondary. Full release and performance validation remains incomplete;
+the opt-in native shell sandbox supports Linux and macOS. See the
+[platform acceptance criteria](docs/superpowers/specs/2026-10-21-terminal-platforms-design.md).
+
 ## Start
 
 Build from this repository with Rust 1.94.1 or newer:
@@ -72,6 +78,39 @@ They are optional; Tab accepts one into the composer for editing.
 The welcome explains the current permission mode. Choose **approve** when you
 want Kaji to ask before each tool call; **auto** allows it to act without asking.
 Existing permission rules still apply.
+
+On Linux or macOS, opt into the native shell sandbox when launching Kaji:
+
+```bash
+KAJI_SHELL_SANDBOX=workspace kaji
+```
+
+The shell can read system tools and the session's project directory, and write
+inside that project or its private temporary directory. Writes to `.git`, `.kaji`,
+`.agents` and `.codex` are blocked. Network connections, including localhost and
+Unix sockets, are blocked. The shell uses system Bash without startup profiles,
+a fixed system PATH and a clean environment; home-installed toolchains are not
+automatically available. The selected policy also applies in **auto** mode and
+cannot be disabled by a tool call. Missing isolation returns an error without
+retrying on the host. A missing, home or overly broad working directory is refused.
+
+Linux requires `/usr/bin/bwrap` (Bubblewrap), a compatible x86_64/ARM64 kernel and
+host policy permitting unprivileged user namespaces. Some Ubuntu/AppArmor setups
+require an administrator-approved application profile. Kaji does not modify host
+security settings or fall back when they prevent isolation. On Linux, absent
+reserved metadata paths become temporary empty directories during a command;
+concurrent strict commands in the same project return a busy error. Cleanup keeps
+pre-existing data; an abruptly dropped job can leave empty guard directories.
+Metadata symbolic links are refused by this backend. On macOS, the backend uses
+the system's sandbox-exec. Other platforms refuse requested isolated execution.
+
+Unset `KAJI_SHELL_SANDBOX`, or set it to `off`, for host execution in a
+separately launched process. The boundary covers the native shell and its children;
+other tools, MCP servers and hooks retain their own access. Files and secrets
+already inside the project remain readable. See the
+[sandbox design](docs/superpowers/specs/2026-10-21-shell-sandbox-design.md) and
+[Linux backend design](docs/superpowers/specs/2026-10-21-linux-shell-sandbox-design.md)
+for scope and backend limitations.
 
 The terminal status update under validation separates model/context information
 from recorded session spending. Context is an estimate against the configured
