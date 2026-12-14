@@ -2313,6 +2313,7 @@ impl Agent {
             ),
             Arc::new(
                 ToolApprovalOperation::new(&self.current_kaji_mode, &self.tool_inspection_manager)
+                    .with_confirmation_router(&self.tool_confirmation_router)
                     .with_turn_recorder(self.turn_recorder())
                     .with_replay_source(self.replay_source()),
             ),

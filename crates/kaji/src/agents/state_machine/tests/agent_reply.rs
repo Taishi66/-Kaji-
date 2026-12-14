@@ -8,16 +8,22 @@ use anyhow::Result;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
+use super::calculator_extension::{value, CalculatorExtension, ADD};
 use super::dummy_api::{DummyApi, ProviderFeatures};
+use crate::agents::mcp_client::McpClientTrait;
+use crate::agents::ExtensionConfig;
 use crate::agents::{Agent, AgentConfig, AgentEvent, KajiPlatform, SessionConfig};
 use crate::config::permission::PermissionManager;
 use crate::config::KajiMode;
-use crate::conversation::message::Message;
+use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
+use crate::permission::permission_confirmation::PrincipalType;
+use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::Provider;
 use crate::session::{SessionManager, SessionType};
 use kaji_providers::model::ModelConfig;
 
 async fn agent_with_dummy_api() -> Result<(Agent, Arc<DummyApi>, String, tempfile::TempDir)> {
+    crate::kaji::isolate_test_memory_dir();
     let api = Arc::new(DummyApi::start(ProviderFeatures::default()).await);
     let api_client = kaji_providers::api_client::ApiClient::new_with_tls(
         api.uri(),
@@ -42,7 +48,7 @@ async fn agent_with_dummy_api() -> Result<(Agent, Arc<DummyApi>, String, tempfil
         .await?;
     let agent = Agent::with_config(AgentConfig::new(
         session_manager,
-        PermissionManager::instance(),
+        Arc::new(PermissionManager::new(temp_dir.path().join("permissions"))),
         None,
         KajiMode::Auto,
         true,
@@ -58,6 +64,267 @@ async fn agent_with_dummy_api() -> Result<(Agent, Arc<DummyApi>, String, tempfil
         .await?;
 
     Ok((agent, api, session.id, temp_dir))
+}
+
+async fn live_approval_agent() -> Result<(
+    Agent,
+    Arc<DummyApi>,
+    String,
+    tempfile::TempDir,
+    Arc<CalculatorExtension>,
+)> {
+    let (agent, api, session_id, root) = agent_with_dummy_api().await?;
+    agent
+        .update_kaji_mode(KajiMode::Approve, &session_id)
+        .await?;
+    let calculator = Arc::new(CalculatorExtension::new(
+        agent.config.session_manager.action_required(),
+    ));
+    agent
+        .extension_manager
+        .add_client(
+            "calculator".into(),
+            ExtensionConfig::Platform {
+                name: "calculator".into(),
+                description: "Fixture calculator".into(),
+                display_name: None,
+                bundled: None,
+                available_tools: vec![],
+            },
+            calculator.clone(),
+            calculator.get_info().cloned(),
+            None,
+        )
+        .await;
+    Ok((agent, api, session_id, root, calculator))
+}
+
+async fn next_confirmation(
+    stream: &mut futures::stream::BoxStream<'_, Result<AgentEvent>>,
+) -> Result<String> {
+    while let Some(event) = stream.next().await {
+        if let AgentEvent::Message(message) = event? {
+            for content in message.content {
+                if let MessageContent::ActionRequired(action) = content {
+                    if let ActionRequiredData::ToolConfirmation { id, .. } = action.data {
+                        return Ok(id);
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("reply ended before tool confirmation")
+}
+
+#[tokio::test]
+async fn live_confirmations_allow_deny_and_batch_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        for decisions in [
+            vec![Permission::AllowOnce],
+            vec![Permission::DenyOnce],
+            vec![Permission::AllowOnce, Permission::DenyOnce],
+        ] {
+            let (agent, api, session_id, _root, calculator) = live_approval_agent().await?;
+            if decisions.len() == 1 {
+                api.on("run live confirmation")
+                    .calls([("first", ADD, value(1))]);
+            } else {
+                api.on("run live confirmation")
+                    .calls([("first", ADD, value(1)), ("second", ADD, value(10))]);
+            }
+            api.on("result: 1").reply("live confirmation done");
+            api.on(crate::agents::tool_execution::DECLINED_RESPONSE)
+                .reply("live confirmation done");
+            api.on_system("You are the memory curator").reply("[]");
+            let config = SessionConfig {
+                id: session_id.clone(),
+                schedule_id: None,
+                max_turns: Some(3),
+                retry_config: None,
+            };
+            let mut stream = agent
+                .reply(
+                    Message::user().with_text("run live confirmation"),
+                    config,
+                    Some(CancellationToken::new()),
+                )
+                .await?;
+            for permission in &decisions {
+                let id =
+                    tokio::time::timeout(Duration::from_secs(10), next_confirmation(&mut stream))
+                        .await??;
+                assert_eq!(
+                    calculator.total(),
+                    0,
+                    "batch must not execute before all approvals"
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), stream.next())
+                        .await
+                        .is_err(),
+                    "reply must stay open awaiting a decision"
+                );
+                agent
+                    .handle_confirmation(
+                        id,
+                        PermissionConfirmation {
+                            principal_type: PrincipalType::Tool,
+                            permission: permission.clone(),
+                        },
+                    )
+                    .await;
+            }
+            let replies = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut replies = Vec::new();
+                while let Some(event) = stream.next().await {
+                    if let AgentEvent::Message(message) = event? {
+                        replies.push(message.as_concat_text());
+                    }
+                }
+                anyhow::Ok(replies)
+            })
+            .await??;
+            assert_eq!(
+                calculator.total(),
+                i64::from(decisions[0] == Permission::AllowOnce)
+            );
+            assert!(
+                replies.join("").contains("live confirmation done"),
+                "engine={state_machine:?}, decisions={decisions:?}, replies={replies:?}"
+            );
+            assert_eq!(
+                api.calls()
+                    .iter()
+                    .filter(|call| call.tool_schema(ADD).is_some())
+                    .count(),
+                2
+            );
+            if state_machine.is_some() {
+                let session = agent
+                    .config
+                    .session_manager
+                    .get_session(&session_id, true)
+                    .await?;
+                let responses: Vec<_> = session
+                    .conversation
+                    .as_ref()
+                    .unwrap()
+                    .messages()
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter_map(|content| match content {
+                        MessageContent::ActionRequired(action) => match &action.data {
+                            ActionRequiredData::ToolConfirmationResponse { permission, .. } => {
+                                Some(permission.clone())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(responses, decisions);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_confirmations_cancel_waiting_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let (agent, api, session_id, _root, calculator) = live_approval_agent().await?;
+        api.on("wait for decision")
+            .calls([("pending", ADD, value(1))]);
+        api.on_system("You are the memory curator").reply("[]");
+        let cancel = CancellationToken::new();
+        let config = SessionConfig {
+            id: session_id,
+            schedule_id: None,
+            max_turns: Some(2),
+            retry_config: None,
+        };
+        let mut stream = agent
+            .reply(
+                Message::user().with_text("wait for decision"),
+                config,
+                Some(cancel.clone()),
+            )
+            .await?;
+        let id =
+            tokio::time::timeout(Duration::from_secs(10), next_confirmation(&mut stream)).await??;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                event?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        assert_eq!(calculator.total(), 0);
+        assert_eq!(
+            api.calls()
+                .iter()
+                .filter(|call| call.tool_schema(ADD).is_some())
+                .count(),
+            1
+        );
+        assert!(
+            !agent
+                .tool_confirmation_router
+                .deliver(
+                    id,
+                    PermissionConfirmation {
+                        principal_type: PrincipalType::Tool,
+                        permission: Permission::AllowOnce
+                    }
+                )
+                .await
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_confirmations_drop_waiting_stream_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let (agent, api, session_id, _root, calculator) = live_approval_agent().await?;
+        api.on("wait for decision")
+            .calls([("pending", ADD, value(1))]);
+        api.on_system("You are the memory curator").reply("[]");
+        let config = SessionConfig {
+            id: session_id,
+            schedule_id: None,
+            max_turns: Some(2),
+            retry_config: None,
+        };
+        let mut stream = agent
+            .reply(
+                Message::user().with_text("wait for decision"),
+                config,
+                Some(CancellationToken::new()),
+            )
+            .await?;
+        let id =
+            tokio::time::timeout(Duration::from_secs(10), next_confirmation(&mut stream)).await??;
+        drop(stream);
+        assert_eq!(calculator.total(), 0);
+        assert!(
+            !agent
+                .tool_confirmation_router
+                .deliver(
+                    id,
+                    PermissionConfirmation {
+                        principal_type: PrincipalType::Tool,
+                        permission: Permission::AllowOnce
+                    }
+                )
+                .await
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

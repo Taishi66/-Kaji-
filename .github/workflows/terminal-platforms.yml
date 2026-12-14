@@ -84,11 +84,17 @@ jobs:
           cargo test --locked -p kaji --no-default-features --features rustls-tls
           --lib agents::platform_extensions::developer::
 
+      - name: State-machine lifecycle and live Agent confirmations
+        run: >-
+          cargo test --locked -p kaji --no-default-features --features rustls-tls
+          --lib agents::state_machine::tests::
+
       - name: Permissions, shell and replay integration
         run: >-
           cargo test --locked -p kaji --no-default-features --features rustls-tls
           --test shell_workspace_sandbox --test shell_environment_security
           --test path_permission_denials --test replay_capture_test --test replay_hermetic_test
+          --test replay_intercept_test
 
       - name: Lean terminal library tests
         run: cargo test --locked -p kaji-cli --no-default-features --features tui,rustls-tls,system-keyring,update --lib

@@ -188,7 +188,11 @@ impl Agent {
         inspection_results: &'a [crate::tool_inspection::InspectionResult],
     ) -> BoxStream<'a, anyhow::Result<Message>> {
         try_stream! {
+        let cancel = cancellation_token.clone().unwrap_or_default();
         for request in tool_requests.iter() {
+            if cancel.is_cancelled() {
+                break;
+            }
             if let Ok(tool_call) = request.tool_call.clone() {
                 let security_message = inspection_results.iter()
                     .find(|result| result.tool_request_id == request.id)
@@ -212,8 +216,11 @@ impl Agent {
                     .user_only();
                 yield action_required_msg;
 
-                let confirmation = confirmation_rx.await
-                    .map_err(|_| anyhow::anyhow!("Confirmation channel closed for request {}", request.id))?;
+                let confirmation = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    answer = confirmation_rx => answer,
+                }.map_err(|_| anyhow::anyhow!("Confirmation channel closed for request {}", request.id))?;
 
                 if let Some(finding_id) = get_security_finding_id_from_results(&request.id, inspection_results) {
                     let action = if confirmation.permission.allows_execution() { "ALLOW" } else { "BLOCK" };

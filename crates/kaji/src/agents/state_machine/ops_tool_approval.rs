@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use rmcp::model::JsonObject;
 
@@ -10,6 +10,7 @@ use crate::agents::state_machine::operation::{
     applied, messages_since_kickoff, not_applicable, Emitter, Operation, OperationResult,
     StateEffect,
 };
+use crate::agents::tool_confirmation_router::ToolConfirmationRouter;
 use crate::config::KajiMode;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent, ToolRequest};
 use crate::conversation::Conversation;
@@ -28,6 +29,7 @@ pub struct ToolApprovalOperation<'a> {
     tool_inspection_manager: &'a ToolInspectionManager,
     replay_source: Option<crate::replay::source::ReplaySource>,
     turn_recorder: Option<std::sync::Arc<crate::replay::record::TurnRecorder>>,
+    confirmation_router: Option<&'a ToolConfirmationRouter>,
 }
 
 impl<'a> ToolApprovalOperation<'a> {
@@ -40,7 +42,15 @@ impl<'a> ToolApprovalOperation<'a> {
             tool_inspection_manager,
             replay_source: None,
             turn_recorder: None,
+            confirmation_router: None,
         }
+    }
+
+    /// Standalone machines consume persisted responses; live Agent clients
+    /// deliver their decisions through the router instead.
+    pub fn with_confirmation_router(mut self, router: &'a ToolConfirmationRouter) -> Self {
+        self.confirmation_router = Some(router);
+        self
     }
 
     pub fn with_turn_recorder(
@@ -140,6 +150,14 @@ impl Operation for ToolApprovalOperation<'_> {
             for request in permission_check_result.needs_approval {
                 let tool_call = request.tool_call.clone()?;
                 effects.push(mark_executable(&request.id, false));
+                let replayed_answer = crate::replay::source::replayed_confirmation(
+                    self.replay_source.as_ref(),
+                    &request.id,
+                );
+                let confirmation_rx = match (replayed_answer.is_none(), self.confirmation_router) {
+                    (true, Some(router)) => Some(router.register(request.id.clone()).await),
+                    _ => None,
+                };
 
                 let security_message = inspection_results
                     .iter()
@@ -160,10 +178,22 @@ impl Operation for ToolApprovalOperation<'_> {
                 let action_required = emit.message(action_required).await;
                 effects.push(action_required.into());
 
-                if let Some(answer) = crate::replay::source::replayed_confirmation(
-                    self.replay_source.as_ref(),
-                    &request.id,
-                ) {
+                if let Some(answer) = replayed_answer {
+                    effects.push(emit.message(answer).await.into());
+                } else if let Some(confirmation_rx) = confirmation_rx {
+                    let confirmation = tokio::select! {
+                        biased;
+                        _ = emit.cancelled() => return applied(effects),
+                        answer = confirmation_rx => answer.map_err(|_| anyhow!(
+                            "Confirmation channel closed for request {}", request.id
+                        ))?,
+                    };
+                    let answer = Message::user()
+                        .with_content(MessageContent::action_required_tool_confirmation_response(
+                            request.id.clone(),
+                            confirmation.permission,
+                        ))
+                        .with_visibility(false, false);
                     effects.push(emit.message(answer).await.into());
                 }
 
