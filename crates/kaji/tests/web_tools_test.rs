@@ -716,9 +716,13 @@ async fn a_named_permission_locks_the_web_tools_in_an_approval_mode() {
         );
         assert_eq!(
             inspect_web_tool(tool, KajiMode::Auto, Some(PermissionLevel::NeverAllow)).await,
+            InspectionAction::Deny,
+            "{tool} : un refus explicite l'emporte dans tous les modes, Auto compris"
+        );
+        assert_eq!(
+            inspect_web_tool(tool, KajiMode::Auto, Some(PermissionLevel::AskBefore)).await,
             InspectionAction::Allow,
-            "{tool} : en Auto le contrat du mode passe avant toute permission — \
-             c'est le mode qu'il faut changer, pas l'annotation"
+            "{tool} : en Auto, ce qui n'est pas refusé passe sans demander"
         );
     }
 }
