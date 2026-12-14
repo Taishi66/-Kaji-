@@ -456,8 +456,21 @@ mod native {
                         commands.push(format!("{homebrew_tool} --version"));
                     }
                 }
+                // xcrun shims start xcodebuild once per fresh private TMPDIR, which
+                // alone can exceed the 5 s fixture budget on a loaded machine.
                 for command in commands {
-                    assert_success(&run(&tool, &cwd, command).await);
+                    let result = tool
+                        .shell_with_cwd(
+                            ShellParams {
+                                command,
+                                timeout_secs: Some(60),
+                            },
+                            Some(&cwd),
+                            None,
+                            CancellationToken::new(),
+                        )
+                        .await;
+                    assert_success(&result);
                 }
                 let result = run(&tool, &cwd, "/usr/bin/curl -sS https://example.com").await;
                 assert_eq!(result.is_error, Some(true), "{result:?}");
