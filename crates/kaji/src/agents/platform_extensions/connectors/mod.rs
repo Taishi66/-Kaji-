@@ -378,6 +378,135 @@ impl ConnectorsClient {
     }
 }
 
+/// The one-line confirmation of a connector write, built from the arguments
+/// and the configured host only, so a replay rebuilds the same text. Free
+/// text appears only as a length; the full arguments stay in the detail view.
+pub fn confirmation_summary(name: &str, arguments: Option<&JsonObject>) -> String {
+    let settings = load_settings(Config::global()).unwrap_or_default();
+    let url = match name {
+        "gitlab_write" => settings.gitlab.and_then(|gitlab| gitlab.url),
+        "redmine_write" => settings.redmine.and_then(|redmine| redmine.url),
+        _ => None,
+    };
+    let host = url
+        .and_then(|url| url::Url::parse(url.trim()).ok())
+        .and_then(|url| url.host_str().map(str::to_owned));
+    summary_for(name, host.as_deref(), arguments)
+}
+
+fn summary_for(name: &str, host: Option<&str>, arguments: Option<&JsonObject>) -> String {
+    let arg = |key: &str| -> Option<String> {
+        let value = arguments?.get(key)?;
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Null => return None,
+            other => other.to_string(),
+        };
+        Some(output::one_line(&text, 80))
+    };
+    let shown = |key: &str| arg(key).unwrap_or_else(|| "?".to_owned());
+    let length = |key: &str| -> Option<String> {
+        let value = arguments?.get(key)?;
+        let chars = match value {
+            serde_json::Value::String(text) => text.chars().count(),
+            serde_json::Value::Null => return None,
+            other => other.to_string().chars().count(),
+        };
+        Some(format!("{key} ({chars} chars)"))
+    };
+    let custom_fields = || -> Option<String> {
+        let fields = arguments?.get("custom_fields")?.as_object()?;
+        let ids: Vec<&str> = fields.keys().map(String::as_str).collect();
+        Some(format!("custom fields {}", ids.join(", ")))
+    };
+    let op = arg("op").unwrap_or_default();
+    let host = host.unwrap_or("(no url configured)");
+
+    let (service, detail) = match name {
+        "gitlab_write" => {
+            let target = format!("{}!{}", shown("project"), shown("iid"));
+            let detail = match op.as_str() {
+                "tag" => format!(
+                    "create tag {} at {} in {}{}",
+                    shown("tag"),
+                    shown("ref"),
+                    shown("project"),
+                    length("body").map(|b| format!(", {b}")).unwrap_or_default()
+                ),
+                "mr_create" => format!(
+                    "create MR {} → {} in {}, {}, assigned to me, squash",
+                    shown("source_branch"),
+                    shown("target_branch"),
+                    shown("project"),
+                    length("title").unwrap_or_else(|| "no title".to_owned())
+                ),
+                "comment" => format!(
+                    "comment on {target}, {}",
+                    length("body").unwrap_or_else(|| "no body".to_owned())
+                ),
+                "reply" => format!(
+                    "reply in discussion {} on {target}, {}",
+                    shown("discussion_id"),
+                    length("body").unwrap_or_else(|| "no body".to_owned())
+                ),
+                "edit_note" => format!(
+                    "edit note {} on {target}, {}",
+                    shown("note_id"),
+                    length("body").unwrap_or_else(|| "no body".to_owned())
+                ),
+                "resolve" => {
+                    let verb = if arg("resolved").as_deref() == Some("false") {
+                        "unresolve"
+                    } else {
+                        "resolve"
+                    };
+                    format!("{verb} discussion {} on {target}", shown("discussion_id"))
+                }
+                other => format!("op {other:?}"),
+            };
+            ("GitLab", detail)
+        }
+        _ => {
+            let detail = match op.as_str() {
+                "update" => {
+                    let mut parts = Vec::new();
+                    if let Some(status) = arg("status") {
+                        parts.push(format!("status → {status:?}"));
+                    }
+                    if let Some(done) = arg("done_ratio") {
+                        parts.push(format!("done {done} %"));
+                    }
+                    parts.extend(length("notes"));
+                    parts.extend(custom_fields());
+                    format!("update issue #{}: {}", shown("id"), parts.join(", "))
+                }
+                "log_time" => {
+                    let mut parts = vec![
+                        format!("log {} h on #{}", shown("hours"), shown("id")),
+                        format!("activity {:?}", shown("activity")),
+                        arg("spent_on").unwrap_or_else(|| "today".to_owned()),
+                    ];
+                    parts.extend(length("comments"));
+                    parts.join(", ")
+                }
+                "create" => {
+                    let mut parts = vec![format!("create issue in {}", shown("project"))];
+                    if let Some(tracker) = arg("tracker") {
+                        parts.push(format!("tracker {tracker:?}"));
+                    }
+                    parts.extend(length("subject"));
+                    parts.extend(length("description"));
+                    parts.extend(custom_fields());
+                    parts.join(", ")
+                }
+                other => format!("op {other:?}"),
+            };
+            ("Redmine", detail)
+        }
+    };
+    format!("{service} {host} — {detail}")
+}
+
 pub(crate) fn untrusted_frame(origin: &str, source: &str, body: &str) -> String {
     crate::agents::platform_extensions::web::untrusted::frame_from(origin, source, body)
 }
@@ -427,6 +556,31 @@ mod tests {
 
     fn settings(yaml: &str) -> ConnectorsSettings {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn a_confirmation_shows_ids_but_only_the_length_of_free_text() {
+        let arguments = rmcp::object!({
+            "op": "update",
+            "id": 14136,
+            "status": "Code review",
+            "done_ratio": 90,
+            "notes": "secret plan in a long note",
+            "custom_fields": {"33": "x"}
+        });
+        assert_eq!(
+            summary_for("redmine_write", Some("redmine.test"), Some(&arguments)),
+            "Redmine redmine.test — update issue #14136: status → \"Code review\", done 90 %, \
+             notes (26 chars), custom fields 33"
+        );
+
+        let arguments = rmcp::object!({
+            "op": "resolve", "project": "g/p", "iid": 412, "discussion_id": "3f2a"
+        });
+        assert_eq!(
+            summary_for("gitlab_write", None, Some(&arguments)),
+            "GitLab (no url configured) — resolve discussion 3f2a on g/p!412"
+        );
     }
 
     #[test]

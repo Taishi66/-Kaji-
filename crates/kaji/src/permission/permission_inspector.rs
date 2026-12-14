@@ -90,6 +90,20 @@ impl PermissionInspector {
         self.permission_manager.apply_tool_annotations(tools);
     }
 
+    /// Whether a person can answer a confirmation in this session. An unknown
+    /// session counts as no.
+    async fn session_can_confirm(&self, session_id: &str) -> bool {
+        use crate::session::session_manager::SessionType;
+
+        match self.session_manager.get_session(session_id, false).await {
+            Ok(session) => !matches!(
+                session.session_type,
+                SessionType::SubAgent | SessionType::Scheduled | SessionType::Hidden
+            ),
+            Err(_) => false,
+        }
+    }
+
     pub fn is_readonly_annotated_tool(&self, tool_name: &str) -> bool {
         self.readonly_tools.read().unwrap().contains(tool_name)
     }
@@ -227,6 +241,36 @@ impl ToolInspector for PermissionInspector {
                     || ((!checked_paths.contains(&request.id)
                         || !permission_manager.has_path_denials(tool_name))
                         && permission_manager.is_call_denied(tool_name, arguments, None));
+                // A connector write is confirmed by a person in every mode,
+                // grants and the SmartApprove judge included; where nobody can
+                // answer (sub-agent, scheduled, hidden), it is refused.
+                if kaji_mode != KajiMode::Chat && !denied {
+                    if let Some(prompt) =
+                        crate::config::connectors::confirmation_prompt(tool_name, arguments)
+                    {
+                        let (action, reason) = if self.session_can_confirm(session_id).await {
+                            (
+                                InspectionAction::RequireApproval(Some(prompt)),
+                                "Connector writes are confirmed in every mode".to_string(),
+                            )
+                        } else {
+                            (
+                                InspectionAction::Deny,
+                                "connector writes need a person to confirm them".to_string(),
+                            )
+                        };
+                        results.push(InspectionResult {
+                            tool_request_id: request.id.clone(),
+                            action,
+                            reason,
+                            confidence: 1.0,
+                            inspector_name: self.name().to_string(),
+                            finding_id: None,
+                        });
+                        continue;
+                    }
+                }
+
                 let action = match kaji_mode {
                     KajiMode::Chat => continue,
                     // An explicit never_allow rule outranks every mode, Auto included.
@@ -647,6 +691,155 @@ mod tests {
         assert_eq!(
             pm.get_smart_approve_permission("multipurpose"),
             Some(PermissionLevel::AskBefore)
+        );
+    }
+}
+
+#[cfg(test)]
+mod connector_write_tests {
+    use super::*;
+    use crate::session::session_manager::SessionType;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::object;
+    use tokio::sync::Mutex;
+
+    struct Fixture {
+        permission_manager: Arc<PermissionManager>,
+        session_manager: Arc<crate::session::SessionManager>,
+        inspector: PermissionInspector,
+    }
+
+    fn fixture() -> Fixture {
+        let permission_manager =
+            Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        let session_manager = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let inspector = PermissionInspector::new(
+            Arc::clone(&permission_manager),
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&session_manager),
+        );
+        Fixture {
+            permission_manager,
+            session_manager,
+            inspector,
+        }
+    }
+
+    impl Fixture {
+        async fn session(&self, session_type: SessionType) -> String {
+            self.session_manager
+                .create_session(
+                    tempfile::tempdir().unwrap().keep(),
+                    "connector writes".to_owned(),
+                    session_type,
+                    KajiMode::Auto,
+                )
+                .await
+                .unwrap()
+                .id
+        }
+
+        async fn inspect(&self, session_id: &str, tool: &str, mode: KajiMode) -> InspectionAction {
+            let request = ToolRequest {
+                id: "write".into(),
+                tool_call: Ok(CallToolRequestParams::new(tool.to_owned())
+                    .with_arguments(object!({ "op": "resolve", "project": "g/p", "iid": 4 }))),
+                metadata: None,
+                tool_meta: None,
+            };
+            self.inspector
+                .inspect(session_id, &[request], &[], mode)
+                .await
+                .unwrap()
+                .remove(0)
+                .action
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connector_write_needs_a_confirmation_in_every_mode() {
+        let fixture = fixture();
+        let session = fixture.session(SessionType::User).await;
+        for mode in [KajiMode::Auto, KajiMode::Approve, KajiMode::SmartApprove] {
+            for tool in [
+                "gitlab_write",
+                "connectors__gitlab_write",
+                "functions.gitlab_write",
+            ] {
+                assert!(
+                    matches!(
+                        fixture.inspect(&session, tool, mode).await,
+                        InspectionAction::RequireApproval(Some(_))
+                    ),
+                    "{tool} in {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grants_and_the_read_only_annotation_cannot_skip_it() {
+        let fixture = fixture();
+        let session = fixture.session(SessionType::User).await;
+        fixture
+            .inspector
+            .grant_for_session(&session, "redmine_write", None);
+        fixture
+            .permission_manager
+            .update_user_permission("redmine_write", PermissionLevel::AlwaysAllow);
+        *fixture.inspector.readonly_tools.write().unwrap() =
+            ["redmine_write".to_string()].into_iter().collect();
+
+        for mode in [KajiMode::Approve, KajiMode::SmartApprove] {
+            assert!(matches!(
+                fixture.inspect(&session, "redmine_write", mode).await,
+                InspectionAction::RequireApproval(Some(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_nobody_answers_refuse_it() {
+        let fixture = fixture();
+        for session_type in [
+            SessionType::SubAgent,
+            SessionType::Scheduled,
+            SessionType::Hidden,
+        ] {
+            let session = fixture.session(session_type).await;
+            assert_eq!(
+                fixture
+                    .inspect(&session, "gitlab_write", KajiMode::Auto)
+                    .await,
+                InspectionAction::Deny
+            );
+        }
+        assert_eq!(
+            fixture
+                .inspect("no-such-session", "gitlab_write", KajiMode::Auto)
+                .await,
+            InspectionAction::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn never_allow_still_wins_and_reads_keep_the_mode_rules() {
+        let fixture = fixture();
+        let session = fixture.session(SessionType::User).await;
+        assert_eq!(
+            fixture.inspect(&session, "gitlab", KajiMode::Auto).await,
+            InspectionAction::Allow
+        );
+        fixture
+            .permission_manager
+            .update_user_permission("gitlab_write", PermissionLevel::NeverAllow);
+        assert_eq!(
+            fixture
+                .inspect(&session, "gitlab_write", KajiMode::Auto)
+                .await,
+            InspectionAction::Deny
         );
     }
 }
