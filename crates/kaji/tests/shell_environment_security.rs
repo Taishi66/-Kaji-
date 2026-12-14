@@ -36,6 +36,8 @@ mod unix {
             .env("BASH_ENV", &startup)
             .env("ENV", &startup)
             .env("KAJI_SECURITY_DEV_VARIABLE", "preserved-development-value")
+            .env("KAJI_GITLAB_TOKEN", "fake-gitlab-connector-token")
+            .env("KAJI_OKD_TOKEN", "fake-okd-connector-token")
             .output()
             .unwrap();
         assert!(
@@ -87,6 +89,20 @@ mod unix {
         assert_eq!(
             std::env::var("FIXTURE_PROVIDER_KEY").unwrap(),
             "fake-custom-provider-key"
+        );
+        let result = tool
+            .shell(ShellParams {
+                command:
+                    "printf '%s:%s' \"${KAJI_GITLAB_TOKEN-unset}\" \"${KAJI_OKD_TOKEN-unset}\""
+                        .to_owned(),
+                timeout_secs: Some(5),
+            })
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(result.structured_content.unwrap()["stdout"], "unset:unset");
+        assert_eq!(
+            std::env::var("KAJI_GITLAB_TOKEN").unwrap(),
+            "fake-gitlab-connector-token"
         );
         let directory = std::path::PathBuf::from(std::env::var_os("KAJI_PATH_ROOT").unwrap());
         std::fs::write(

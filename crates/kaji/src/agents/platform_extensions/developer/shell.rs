@@ -853,7 +853,13 @@ fn shell_environment_keys(provider_keys: &[String]) -> Vec<String> {
 }
 
 pub(crate) async fn filtered_shell_environment() -> Vec<String> {
-    shell_environment_keys(&crate::providers::secret_environment_keys().await)
+    let mut keys = crate::providers::secret_environment_keys().await;
+    keys.extend(
+        crate::config::connectors::SECRET_ENV_KEYS
+            .iter()
+            .map(|key| (*key).to_owned()),
+    );
+    shell_environment_keys(&keys)
 }
 
 #[cfg(not(windows))]

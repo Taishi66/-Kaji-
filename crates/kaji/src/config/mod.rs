@@ -1,4 +1,5 @@
 pub mod base;
+pub mod connectors;
 pub mod declarative_providers;
 mod experiments;
 pub mod extensions;

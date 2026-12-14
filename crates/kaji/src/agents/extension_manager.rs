@@ -1293,6 +1293,11 @@ impl ExtensionManager {
                 } else {
                     let cmd = resolve_command(cmd);
                     Command::new(cmd).configure(|command| {
+                        for key in crate::config::connectors::SECRET_ENV_KEYS.iter() {
+                            if !all_envs.contains_key(*key) {
+                                command.env_remove(key);
+                            }
+                        }
                         command.args(args).envs(all_envs);
                     })
                 };
