@@ -63,3 +63,20 @@ fn a_completed_tool_keeps_its_checkmark() {
         assert!(line.starts_with('✓'), "{line}");
     }
 }
+
+#[test]
+fn a_tool_returning_an_error_is_not_shown_as_successful() {
+    let failed = || {
+        CallToolResult::error(vec![ContentBlock::text(
+            "No match found for the specified text.",
+        )])
+    };
+    for line in [line_after(failed()), forge_line_after(failed())] {
+        assert!(!line.contains('✓'), "{line}");
+        assert!(line.contains('✗'), "{line}");
+        assert!(
+            !line.contains("denied") && !line.contains("interrupted"),
+            "{line}"
+        );
+    }
+}

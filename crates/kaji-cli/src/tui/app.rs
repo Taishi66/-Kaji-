@@ -4470,7 +4470,10 @@ impl App {
                             };
                             self.chat[idx].tool = None;
                         }
-                        None => self.push_system("✓ tool finished"),
+                        None => match ToolOutcome::of(&resp.tool_result) {
+                            ToolOutcome::Completed => self.push_system("✓ tool finished"),
+                            _ => self.push_system("✗ tool failed"),
+                        },
                     }
                     self.reset_agent_merge_ids();
                 }
@@ -4591,8 +4594,8 @@ enum ToolOutcome {
 }
 
 impl ToolOutcome {
-    // Both engines report denials and interruptions as successful calls whose
-    // result is an error carrying a fixed marker text.
+    // Tools report most failures as successful calls flagged as errors; both
+    // engines also flag denials and interruptions that way, with a fixed marker.
     fn of<E>(result: &Result<CallToolResult, E>) -> Self {
         let Ok(result) = result else {
             return Self::Failed;
@@ -4606,7 +4609,7 @@ impl ToolOutcome {
         } else if texts().any(|text| text.text.ends_with(INTERRUPTED_RESPONSE)) {
             Self::Interrupted
         } else {
-            Self::Completed
+            Self::Failed
         }
     }
 }
