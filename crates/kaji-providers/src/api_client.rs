@@ -128,6 +128,17 @@ impl Default for TlsConfig {
     }
 }
 
+impl TlsConfig {
+    /// Adds the configured roots and client identity to a client that is not
+    /// an `ApiClient` (the native connectors build their own).
+    pub fn apply_to(
+        &self,
+        client_builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder> {
+        ApiClient::configure_tls(client_builder, self)
+    }
+}
+
 /// Convert a PEM private key from any format (PKCS#1, SEC1, PKCS#8) to PKCS#8 PEM.
 ///
 /// `reqwest::Identity::from_pkcs8_pem` (native-tls) only accepts PKCS#8
