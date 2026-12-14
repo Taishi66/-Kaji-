@@ -1,0 +1,46 @@
+(version 1)
+(deny default)
+
+(allow process-exec process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read
+    (sysctl-name-prefix "hw.")
+    (sysctl-name "kern.argmax" "kern.hostname" "kern.ostype"
+                 "kern.osrelease" "kern.osversion" "kern.osproductversion"))
+(allow system-mac-syscall (mac-policy-name "vnguard"))
+(allow system-mac-syscall
+    (require-all (mac-policy-name "Sandbox") (mac-syscall-number 67)))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+
+(allow file-read-metadata)
+(allow file-read* file-map-executable
+    (literal "/")
+    (subpath "/System")
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/usr/bin")
+    (subpath "/usr/sbin")
+    (subpath "/usr/lib")
+    (subpath "/usr/libexec")
+    (subpath "/usr/share")
+    (subpath "/Library/Apple")
+    (literal "/private/etc/passwd")
+    (literal "/private/etc/group")
+    (literal "/private/etc/localtime")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+
+(allow file-read* file-write* file-map-executable
+    (subpath (param "WORKSPACE"))
+    (subpath (param "SCRATCH")))
+(allow file-read* file-write-data
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (regex #"^/dev/fd/[012]$"))
+
+(deny file-write*
+    (subpath (param "PROJECT_GIT"))
+    (subpath (param "PROJECT_KAJI"))
+    (subpath (param "PROJECT_AGENTS"))
+    (subpath (param "PROJECT_CODEX")))
