@@ -151,6 +151,10 @@ impl ApiCall {
         request_input(&self.body).matches(needle).count()
     }
 
+    pub(super) fn system(&self) -> String {
+        request_system(&self.body)
+    }
+
     pub(super) fn system_contains(&self, needle: &str) -> bool {
         request_system(&self.body).contains(needle)
     }

@@ -3,7 +3,7 @@ use futures::StreamExt;
 use kaji::agents::{Agent, AgentConfig, KajiPlatform, SessionConfig};
 use kaji::config::permission::PermissionManager;
 use kaji::config::KajiMode;
-use kaji::conversation::message::Message;
+use kaji::conversation::message::{Message, MessageMetadata};
 use kaji::kaji::{
     curation_due, fact_index_path, ingest_turn, latest_user_instruction, migrate_legacy_txt_memory,
     project_facts_dir, run_curation, splice_memory_block, user_facts_dir, SessionMemory,
@@ -104,6 +104,32 @@ fn ingest_is_idempotent_and_extracts_entities() {
         mem.ingest("Network the raspberry pi and deploy the gateway");
         let hits = mem.recall("raspberry gateway", 5);
         assert_eq!(hits.hits.len(), 1, "same body must be deduplicated");
+    })
+}
+
+#[test]
+fn turn_context_events_are_neither_journaled_nor_used_as_the_recall_query() {
+    with_root(|| {
+        let turn_context = Message::user()
+            .with_text("<turn-context>\n<turn-budget>4/8 used</turn-budget>\n</turn-context>")
+            .with_metadata(MessageMetadata::agent_only().with_turn_context());
+        let messages = vec![
+            Message::user().with_text("Fix the flaky heron importer"),
+            turn_context,
+        ];
+
+        assert_eq!(
+            latest_user_instruction(&messages).as_deref(),
+            Some("Fix the flaky heron importer")
+        );
+
+        ingest_turn("turn-context-session", &messages);
+        let bodies: Vec<_> = SessionMemory::load("turn-context-session")
+            .list()
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect();
+        assert_eq!(bodies, ["Fix the flaky heron importer"]);
     })
 }
 

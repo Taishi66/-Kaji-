@@ -604,16 +604,22 @@ fn now_secs() -> u64 {
 pub fn latest_user_instruction(
     messages: &[crate::conversation::message::Message],
 ) -> Option<String> {
-    messages.iter().rev().find_map(|message| {
-        let role = crate::conversation::effective_role(message);
-        if role == crate::conversation::EffectiveRole::User {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| is_user_instruction(message))
+        .find_map(|message| {
             let text = message.as_concat_text();
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-        None
-    })
+            (!text.trim().is_empty()).then_some(text)
+        })
+}
+
+/// A message the user wrote. Turn-context events carry the user role but are
+/// composed by the harness from live state: journaling them pollutes memory,
+/// and recalling on them changes the system prompt within a turn.
+fn is_user_instruction(message: &crate::conversation::message::Message) -> bool {
+    crate::conversation::effective_role(message) == crate::conversation::EffectiveRole::User
+        && !message.is_turn_context()
 }
 
 fn extract_entities(text: &str) -> Vec<String> {
@@ -639,9 +645,7 @@ pub fn ingest_turn(session_id: &str, messages: &[crate::conversation::message::M
     let mut mem = SessionMemory::load(session_id);
     let instructions = messages
         .iter()
-        .filter(|message| {
-            crate::conversation::effective_role(message) == crate::conversation::EffectiveRole::User
-        })
+        .filter(|message| is_user_instruction(message))
         .filter_map(|message| {
             let text = message.as_concat_text();
             (!text.trim().is_empty()).then_some(text)
