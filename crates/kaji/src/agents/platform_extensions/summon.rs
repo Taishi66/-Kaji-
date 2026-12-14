@@ -2022,23 +2022,15 @@ impl McpClientTrait for SummonClient {
         }
 
         let mut lines = vec!["Background tasks:".to_string()];
-        let now = current_epoch_millis();
 
         let mut sorted_running: Vec<_> = running.values().collect();
         sorted_running.sort_by_key(|t| &t.id);
 
+        // Live progress counters stay out: the block is re-sent whenever its
+        // bytes change, so a ticking counter would append a new turn-context
+        // event on every inference. `load` with `peek` reports progress.
         for task in sorted_running {
-            let elapsed = task.started_at.elapsed();
-            let idle_ms = now.saturating_sub(task.last_activity.load(Ordering::Relaxed));
-
-            lines.push(format!(
-                "• {}: \"{}\" - running {}, {} turns, idle {}",
-                task.id,
-                task.description,
-                round_duration(elapsed),
-                task.turns.load(Ordering::Relaxed),
-                round_duration(Duration::from_millis(idle_ms)),
-            ));
+            lines.push(format!("• {}: \"{}\" - running", task.id, task.description));
         }
 
         let mut sorted_completed: Vec<_> = completed.values().collect();
@@ -2063,7 +2055,7 @@ impl McpClientTrait for SummonClient {
 
         if !running.is_empty() {
             lines.push(
-                "\n→ Use load(source: \"<id>\") to wait for a task, or load(source: \"<id>\", cancel: true) to stop it"
+                "\n→ Use load(source: \"<id>\") to wait for a task, load(source: \"<id>\", peek: true) to check its progress, or load(source: \"<id>\", cancel: true) to stop it"
                     .to_string(),
             );
         }
@@ -3212,6 +3204,29 @@ You review code."#;
             cancellation_token: CancellationToken::new(),
             notification_buffer: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    #[tokio::test]
+    async fn test_moim_of_a_running_task_is_stable_while_it_progresses() {
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let task = pending_background_task("20260820_1", "Running analysis", 1);
+        let (turns, last_activity) = (task.turns.clone(), task.last_activity.clone());
+        client
+            .background_tasks
+            .lock()
+            .await
+            .insert("20260820_1".to_string(), task);
+
+        let before = client.get_moim("session").await.unwrap();
+        turns.store(6, Ordering::Relaxed);
+        last_activity.store(current_epoch_millis() - 45_000, Ordering::Relaxed);
+        let after = client.get_moim("session").await.unwrap();
+
+        assert!(before.contains("20260820_1") && before.contains("running"));
+        assert_eq!(
+            before, after,
+            "progress counters change on every inference: each change re-persists a turn-context event"
+        );
     }
 
     #[tokio::test]
