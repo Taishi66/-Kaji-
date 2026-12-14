@@ -77,6 +77,10 @@ pub(crate) fn isolate_test_memory_dir() {
         let dir = tempfile::tempdir().expect("tempdir for memory isolation");
         std::env::set_var("KAJI_MEMORY_DIR", dir.path());
         std::mem::forget(dir);
+        // The shared store fills up from every test in the binary, so a
+        // background curation would fire mid-test and send an extra request to
+        // whichever test's provider happens to be serving that turn.
+        LAST_CURATION_SECS.store(u64::MAX, Ordering::Release);
     });
 }
 
