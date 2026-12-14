@@ -594,25 +594,13 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
                         fallback_model_config,
                     ),
                     Err(e2) => {
-                        output::render_error(&format!(
-                        "Error {}.\n\
-                        Please check your system keychain and run 'kaji configure' again.\n\
-                        If your system is unable to use the keyring, please try setting secret key(s) via environment variables.\n\
-                        For more info, see: https://goose-docs.ai/docs/troubleshooting/#keychainkeyring-errors",
-                        e2
-                    ));
+                        output::render_error(&provider_setup_error(&e2));
                         process::exit(1);
                     }
                 }
             }
             Err(e) => {
-                output::render_error(&format!(
-                "Error {}.\n\
-                Please check your system keychain and run 'kaji configure' again.\n\
-                If your system is unable to use the keyring, please try setting secret key(s) via environment variables.\n\
-                For more info, see: https://goose-docs.ai/docs/troubleshooting/#keychainkeyring-errors",
-                e
-            ));
+                output::render_error(&provider_setup_error(&e));
                 process::exit(1);
             }
         };
@@ -692,6 +680,15 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     session
 }
 
+fn provider_setup_error(error: &anyhow::Error) -> String {
+    format!(
+        "Error {error}.\n\
+        Please check your system keychain and run 'kaji configure' again.\n\
+        If your system is unable to use the keyring, set KAJI_DISABLE_KEYRING=1 \
+        and provide the secret key(s) through environment variables instead."
+    )
+}
+
 fn is_provider_unavailable_error(e: &anyhow::Error) -> bool {
     let msg = e.to_string();
     msg.contains("is not set")
@@ -704,6 +701,14 @@ mod tests {
     use super::*;
     use kaji::session::SessionManager;
     use tempfile::TempDir;
+
+    #[test]
+    fn provider_setup_error_is_self_contained() {
+        let message = provider_setup_error(&anyhow::anyhow!("OPENAI_API_KEY is not set"));
+        assert!(message.contains("OPENAI_API_KEY is not set"));
+        assert!(message.contains("KAJI_DISABLE_KEYRING=1"));
+        assert!(!message.contains("http"), "{message}");
+    }
 
     #[test]
     fn test_session_builder_config_creation() {
