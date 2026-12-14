@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
 use kaji::agents::{Agent, AgentEvent, SessionConfig};
@@ -794,20 +794,53 @@ async fn context_limit_recovery_compaction(state_machine: Option<&str>) -> Resul
         .expect("Session should have conversation");
     assert_conversation_compacted(&updated_conversation);
 
+    // The user's question was the last thing before the overflow, so the model
+    // must be told to answer it, not to keep calling tools.
+    let continuation = updated_conversation
+        .messages()
+        .iter()
+        .find(|msg| {
+            msg.as_concat_text()
+                .starts_with("Your context was compacted")
+        })
+        .expect("Compaction should add a continuation message");
+    assert!(
+        continuation
+            .as_concat_text()
+            .contains("Just continue the conversation naturally"),
+        "Recovery from an overflowing user turn should continue the conversation. Got: {}",
+        continuation.as_concat_text()
+    );
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_manual_compaction_updates_token_counts_and_conversation() -> Result<()> {
-    manual_compaction_updates_token_counts_and_conversation(None).await
+    manual_compaction_updates_token_counts_and_conversation(None)
+        .await
+        .context("legacy loop")?;
+    manual_compaction_updates_token_counts_and_conversation(Some("1"))
+        .await
+        .context("state machine")
 }
 
 #[tokio::test]
 async fn test_auto_compaction_during_reply() -> Result<()> {
-    auto_compaction_during_reply(None).await
+    auto_compaction_during_reply(None)
+        .await
+        .context("legacy loop")?;
+    auto_compaction_during_reply(Some("1"))
+        .await
+        .context("state machine")
 }
 
 #[tokio::test]
 async fn test_context_limit_recovery_compaction() -> Result<()> {
-    context_limit_recovery_compaction(None).await
+    context_limit_recovery_compaction(None)
+        .await
+        .context("legacy loop")?;
+    context_limit_recovery_compaction(Some("1"))
+        .await
+        .context("state machine")
 }

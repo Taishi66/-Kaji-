@@ -132,7 +132,11 @@ pub async fn compact_messages(
         });
 
         if let Some((idx, msg)) = found_msg {
-            let is_last = messages[idx + 1..].iter().all(Message::is_turn_context);
+            // The state machine keeps the hidden context-overflow error in the
+            // conversation; it does not make the prompt any less recent.
+            let is_last = messages[idx + 1..]
+                .iter()
+                .all(|msg| msg.is_turn_context() || !msg.is_agent_visible());
             (Some(msg), Some(idx), is_last)
         } else {
             (None, None, false)
