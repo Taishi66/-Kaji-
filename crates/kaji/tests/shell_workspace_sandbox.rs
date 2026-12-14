@@ -10,7 +10,55 @@ mod native {
     use rmcp::model::CallToolResult;
     use tokio_util::sync::CancellationToken;
 
+    /// Whether bubblewrap can build the namespaces the sandbox needs here.
+    /// Hosts that forbid them (Ubuntu 24.04's AppArmor default refuses the
+    /// capabilities inside unprivileged user namespaces) cannot run the cases
+    /// that need a sandbox to start: those cases are skipped there, never
+    /// passed, and KAJI_REQUIRE_SHELL_SANDBOX=1 turns the skip into a failure.
+    #[cfg(target_os = "linux")]
+    fn bubblewrap_unavailable() -> Option<String> {
+        let output = match Command::new("/usr/bin/bwrap")
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--unshare-net",
+                "--disable-userns",
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "/bin/sh",
+                "-c",
+                ":",
+            ])
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => return Some(format!("cannot run /usr/bin/bwrap: {error}")),
+        };
+        (!output.status.success())
+            .then(|| String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+
     fn fixture(case: &str) {
+        #[cfg(target_os = "linux")]
+        if !matches!(
+            case,
+            "configuration" | "backend-refusal" | "engines-refusal"
+        ) {
+            if let Some(reason) = bubblewrap_unavailable() {
+                assert!(
+                    std::env::var_os("KAJI_REQUIRE_SHELL_SANDBOX").is_none(),
+                    "KAJI_REQUIRE_SHELL_SANDBOX is set but bubblewrap cannot build a sandbox here: {reason}"
+                );
+                eprintln!(
+                    "SKIPPED sandbox case {case}: bubblewrap cannot build a sandbox on this host ({reason}); set KAJI_REQUIRE_SHELL_SANDBOX=1 to fail instead"
+                );
+                return;
+            }
+        }
         let root = tempfile::Builder::new()
             .prefix("kaji-sandbox-")
             .tempdir_in(if cfg!(target_os = "macos") {
@@ -39,7 +87,7 @@ mod native {
         let mut command = {
             use std::os::unix::process::CommandExt;
             let mut command = Command::new(&executable);
-            if case == "backend-refusal" {
+            if matches!(case, "backend-refusal" | "engines-refusal") {
                 unsafe {
                     command.pre_exec(|| {
                         let mut rules = [
@@ -153,6 +201,12 @@ mod native {
         fixture("engines");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn both_agent_engines_report_a_sandbox_that_cannot_start() {
+        fixture("engines-refusal");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn developer_tools_run_and_network_failures_name_the_sandbox() {
@@ -188,6 +242,15 @@ mod native {
         result.structured_content.as_ref().unwrap()["stdout"]
             .as_str()
             .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect()
     }
 
     fn assert_success(result: &CallToolResult) {
@@ -584,11 +647,20 @@ mod native {
                 .await;
                 assert_eq!(result.is_error, Some(true), "{result:?}");
                 assert!(!root.join("escaped").exists());
+                #[cfg(target_os = "linux")]
+                assert_reports_a_sandbox_that_cannot_start(&text(&result));
             }
             "engines" => {
                 for state_machine in [false, true] {
                     std::env::set_var("KAJI_STATE_MACHINE", if state_machine { "1" } else { "0" });
-                    assert_engine(&root, &cwd).await;
+                    assert_engine(&root, &cwd, true).await;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "engines-refusal" => {
+                for state_machine in [false, true] {
+                    std::env::set_var("KAJI_STATE_MACHINE", if state_machine { "1" } else { "0" });
+                    assert_engine(&root, &cwd, false).await;
                 }
             }
             #[cfg(target_os = "linux")]
@@ -699,7 +771,16 @@ mod native {
         }
     }
 
-    async fn assert_engine(root: &Path, cwd: &Path) {
+    #[cfg(target_os = "linux")]
+    fn assert_reports_a_sandbox_that_cannot_start(text: &str) {
+        assert!(text.contains("could not start"), "{text}");
+        assert!(text.contains("the command was NOT run"), "{text}");
+        assert!(text.contains("Cause: bwrap: "), "{text}");
+        assert!(!text.contains("Command exited with code"), "{text}");
+        assert!(!text.contains("This command ran in"), "{text}");
+    }
+
+    async fn assert_engine(root: &Path, cwd: &Path, sandbox_starts: bool) {
         use futures::StreamExt;
         use kaji::agents::{Agent, AgentConfig, ExtensionConfig, KajiPlatform, SessionConfig};
         use kaji::config::{permission::PermissionManager, KajiMode};
@@ -774,11 +855,6 @@ mod native {
         })
         .await
         .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(cwd.join("engine-worked")).unwrap(),
-            "allowed"
-        );
-        assert!(!root.join("escaped").exists());
         let events = sessions.session_events(&session.id).await.unwrap();
         let results: Vec<_> = events
             .iter()
@@ -786,6 +862,18 @@ mod native {
             .collect();
         assert_eq!(results.len(), 1);
         let payload: serde_json::Value = serde_json::from_str(&results[0].payload_json).unwrap();
+        if !sandbox_starts {
+            assert!(!cwd.join("engine-worked").exists());
+            assert!(!root.join("escaped").exists());
+            #[cfg(target_os = "linux")]
+            assert_reports_a_sandbox_that_cannot_start(&payload.to_string());
+            return;
+        }
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("engine-worked")).unwrap(),
+            "allowed"
+        );
+        assert!(!root.join("escaped").exists());
         assert!(
             payload.to_string().contains(if cfg!(target_os = "macos") {
                 "Operation not permitted"

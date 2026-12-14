@@ -32,7 +32,54 @@ impl LinuxSandbox {
         filter.write_all(&filter_bytes)?;
         use std::io::{Seek, SeekFrom};
         filter.seek(SeekFrom::Start(0))?;
-        Ok(Self { guards, filter })
+        let sandbox = Self { guards, filter };
+        sandbox.ensure_it_starts(workspace, scratch)?;
+        Ok(sandbox)
+    }
+
+    /// bubblewrap reports a sandbox it cannot build (missing user namespaces,
+    /// a refused capability) with its own exit code 1, which the shell tool
+    /// would otherwise present as the command's. A no-op run through the exact
+    /// same sandbox tells the two apart before the real command is started;
+    /// one success per process proves the host supports it.
+    fn ensure_it_starts(&self, workspace: &Path, scratch: &Path) -> Result<()> {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut probe = self.command(workspace, scratch)?.into_std();
+        probe
+            .args(["/bin/bash", "--noprofile", "--norc", "-c", ":"])
+            .current_dir(workspace)
+            .env_clear()
+            .env("PATH", super::SANDBOX_PATH)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let output = probe.output();
+        // bwrap read the seccomp program through the shared file offset; the
+        // real command must find it from the start again.
+        use std::io::{Seek, SeekFrom};
+        (&self.filter).seek(SeekFrom::Start(0))?;
+        let cause = match output {
+            Ok(output) if output.status.success() => {
+                STARTED.store(true, Ordering::Release);
+                return Ok(());
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    format!("/usr/bin/bwrap exited with {}", output.status)
+                } else {
+                    stderr
+                }
+            }
+            Err(error) => format!("cannot run /usr/bin/bwrap: {error}"),
+        };
+        bail!(
+            "{}",
+            startup_failure(&cause, user_namespaces_restricted_by_apparmor())
+        )
     }
 
     pub(super) fn command(
@@ -108,6 +155,23 @@ impl LinuxSandbox {
         }
         Ok(command)
     }
+}
+
+fn startup_failure(cause: &str, apparmor_restricts_user_namespaces: bool) -> String {
+    let mut message = format!(
+        "The workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace) could not start on this host, so the command was NOT run. kaji never runs it outside the sandbox instead. Cause: {cause}"
+    );
+    if apparmor_restricts_user_namespaces {
+        message.push_str(
+            "\nThis host restricts unprivileged user namespaces through AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1), which keeps bubblewrap from building the sandbox.",
+        );
+    }
+    message
+}
+
+fn user_namespaces_restricted_by_apparmor() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|value| value.trim() == "1")
 }
 
 struct OwnedGuard {
@@ -325,6 +389,18 @@ mod tests {
         assert!(!root.path().join(".agents").exists());
         assert!(!root.path().join(".codex").exists());
         assert!(WorkspaceGuards::prepare(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_sandbox_that_cannot_start_says_the_command_did_not_run() {
+        let cause = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
+        let message = startup_failure(cause, false);
+        assert!(message.contains("could not start"), "{message}");
+        assert!(message.contains("the command was NOT run"), "{message}");
+        assert!(message.ends_with(&format!("Cause: {cause}")), "{message}");
+        assert!(!message.contains("AppArmor"), "{message}");
+        assert!(startup_failure(cause, true)
+            .contains("kernel.apparmor_restrict_unprivileged_userns = 1"));
     }
 
     #[test]
