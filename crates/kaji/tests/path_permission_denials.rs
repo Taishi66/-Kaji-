@@ -226,6 +226,54 @@ fn whole_tool_fallback_denials_are_reported_once_loaded() {
     );
 }
 
+/// On a case- or normalization-insensitive file system (APFS by default) another
+/// spelling of an existing file is that same file. Where the spelling names a
+/// different or missing file, nothing changes.
+#[test]
+fn existing_files_are_denied_whatever_their_spelling() {
+    let root = TempDir::new().unwrap();
+    let nfc = "caf\u{e9}.txt";
+    let nfd = "cafe\u{301}.txt";
+    std::fs::write(root.path().join("secret.txt"), "original").unwrap();
+    std::fs::write(root.path().join(nfc), "original").unwrap();
+    for (rule, call) in [
+        ("secret.txt", "SECRET.txt"),
+        ("secret.txt", "Secret.TXT"),
+        ("SECRET.txt", "secret.txt"),
+        (nfc, nfd),
+        (nfd, nfc),
+    ] {
+        let same_file = root.path().join(call).exists();
+        assert_eq!(
+            denied("write", rule, Path::new(call), root.path()),
+            same_file,
+            "write({rule:?}) against {call:?}"
+        );
+    }
+    if cfg!(target_os = "macos") {
+        assert!(root.path().join("SECRET.txt").exists());
+    }
+    std::fs::hard_link(root.path().join("secret.txt"), root.path().join("hard")).unwrap();
+    assert!(denied(
+        "write",
+        "secret.txt",
+        Path::new("hard"),
+        root.path()
+    ));
+    assert!(!denied(
+        "write",
+        "missing.txt",
+        Path::new("MISSING.txt"),
+        root.path()
+    ));
+    assert!(!denied(
+        "write",
+        "secret.txt",
+        Path::new("other.txt"),
+        root.path()
+    ));
+}
+
 struct Fixture {
     _root: TempDir,
     sessions: Arc<SessionManager>,
@@ -956,4 +1004,42 @@ async fn legacy_engine_denies_unevaluable_argument_rules() {
 #[tokio::test]
 async fn state_machine_denies_unevaluable_argument_rules() {
     assert_engine_denies_unevaluable_argument_rules(Some("1")).await;
+}
+
+async fn assert_engine_denies_other_spellings(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", engine),
+        ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
+    ]);
+    for mode in [KajiMode::Auto, KajiMode::Approve] {
+        let fixture = Fixture::new().await;
+        let protected = fixture.session.working_dir.join("secret");
+        std::fs::write(&protected, "original").unwrap();
+        if !fixture.session.working_dir.join("SECRET").exists() {
+            return;
+        }
+        run_agent(
+            &fixture,
+            mode,
+            "write",
+            object!({ "path": "SECRET", "content": "replacement" }),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&protected).unwrap(),
+            "original",
+            "{engine:?} {mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_engine_denies_other_spellings_of_an_existing_file() {
+    assert_engine_denies_other_spellings(None).await;
+}
+
+#[tokio::test]
+async fn state_machine_denies_other_spellings_of_an_existing_file() {
+    assert_engine_denies_other_spellings(Some("1")).await;
 }

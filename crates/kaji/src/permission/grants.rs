@@ -411,8 +411,12 @@ pub fn call_denied_by_any(
         let Ok(paths) = path_identities(&call.argument, working_dir) else {
             return true;
         };
+        let call_file = file_identity(&working_dir.join(&call.argument));
         return specs.iter().any(|spec| {
             let (Spec::Exact(text) | Spec::Prefix(text)) = spec;
+            if call_file.is_some() && call_file == file_identity(&working_dir.join(text)) {
+                return true;
+            }
             let Ok(rule_paths) = path_identities(text, working_dir) else {
                 return true;
             };
@@ -431,6 +435,21 @@ pub fn call_denied_by_any(
     specs.iter().any(|spec| {
         spec.matches(&call.argument) || call.stages.iter().any(|stage| spec.matches(stage))
     })
+}
+
+/// Device and inode of an existing file. Spellings a string comparison keeps apart
+/// can name one file: case or Unicode normalization on APFS, or a hard link.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 fn path_identities(text: &str, working_dir: &Path) -> io::Result<[PathBuf; 2]> {
