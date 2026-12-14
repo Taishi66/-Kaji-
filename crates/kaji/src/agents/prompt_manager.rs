@@ -251,6 +251,9 @@ impl<'a> SystemPromptBuilder<'a, PromptManager> {
     }
 }
 
+/// State-machine prompt parts that the default template renders itself.
+const TEMPLATE_RENDERED_PARTS: &[&str] = &["extensions", "skills", "frontend"];
+
 impl PromptManager {
     pub fn new() -> Self {
         Self::new_with_clock(&RealClock)
@@ -333,10 +336,16 @@ impl PromptManager {
 
     pub fn build_system_prompt(
         &self,
-        prompt_parts: Vec<(String, String)>,
+        mut prompt_parts: Vec<(String, String)>,
         kaji_mode: KajiMode,
         hints: Option<String>,
     ) -> String {
+        // The legacy loop renders these through the default template's
+        // extensions section, which an override replaces: a delegate's prompt
+        // must not carry the parent's extension, skill and frontend catalog.
+        if self.system_prompt_override.is_some() {
+            prompt_parts.retain(|(key, _)| !TEMPLATE_RENDERED_PARTS.contains(&key.as_str()));
+        }
         self.builder()
             .with_prompt_extras(prompt_parts)
             .with_hints_block(hints)
