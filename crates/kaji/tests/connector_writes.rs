@@ -5,6 +5,8 @@
 
 #![cfg(feature = "connectors")]
 
+kaji_test_support::isolated_home!();
+
 use kaji::agents::platform_extensions::connectors::{
     ConnectorsClient, ConnectorsSettings, SecretSource,
 };

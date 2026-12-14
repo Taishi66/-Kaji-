@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+kaji_test_support::isolated_home!();
+
 use kaji::subprocess::{configure_subprocess, SubprocessExt};
 use std::process::Stdio;
 use tokio::process::Command;
