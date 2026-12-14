@@ -1,5 +1,13 @@
 kaji_test_support::isolated_home!();
 
+/// Tests here share one memory store and their sessions reuse the same ids: a
+/// curation armed by one test's journal sends another test's provider one
+/// request more than it expects.
+#[ctor::ctor(unsafe)]
+fn no_background_curation() {
+    kaji::kaji::disable_background_curation();
+}
+
 use std::sync::Arc;
 
 use anyhow::Result;

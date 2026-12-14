@@ -91,6 +91,14 @@ pub(crate) fn isolate_test_memory_dir() {
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn no_background_curation_in_unit_tests() {
+    disable_background_curation();
+}
+
+/// Keeps this process from ever arming a background curation. For test
+/// targets outside the crate, which share one memory store and reuse session
+/// ids across tests just like the unit tests above.
+#[doc(hidden)]
+pub fn disable_background_curation() {
     LAST_CURATION_SECS.store(u64::MAX, Ordering::Release);
 }
 
