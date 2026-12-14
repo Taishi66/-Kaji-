@@ -115,7 +115,9 @@ Create, list, update, pause, resume, and remove scheduled recipe runs, and inspe
 
 
 You have these skills at your disposal, when it is clear they can help you solve a problem or you are asked to use them:
-• kaji-doc-guide - Reference kaji documentation to create, configure, or explain kaji-specific features like recipes, extensions, sessions, and providers. You MUST read the relevant kaji docs before answering. You MUST NOT rely on training data or assumptions for any kaji-specific fields, values, names, syntax, or commands.
+• kaji-doc-guide - Reference kaji documentation to create, configure, or explain kaji-specific features like recipes, extensions, sessions, and providers.…
+
+Some descriptions above are shortened or left out to save context; load_skill returns a skill's full description and instructions.
 ## summarize
 
 
