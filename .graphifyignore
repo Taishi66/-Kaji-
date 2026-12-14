@@ -1,0 +1,8 @@
+graphify-out/
+target/
+.hermit/
+ui/node_modules/
+ui/sdk/node_modules/
+# bundles JS/CSS minifiés vendorés dans l'extension MCP auto-visualiser — pas du code kaji
+crates/kaji-mcp/src/autovisualiser/templates/assets/
+crates/kaji-mcp/src/**/*.min.js
