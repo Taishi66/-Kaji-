@@ -153,10 +153,18 @@ impl ToolInspectionManager {
                 }
             }
             if !historical.is_empty() {
-                results.extend(
-                    self.inspect_tools(session_id, &historical, messages, kaji_mode)
-                        .await?,
-                );
+                let live = self
+                    .inspect_tools(session_id, &historical, messages, kaji_mode)
+                    .await?;
+                results.extend(live.into_iter().map(|mut result| {
+                    // Turns without snapshots predate never_allow in Auto mode, which
+                    // then allowed every call; today's rules must not rewrite them.
+                    if kaji_mode == KajiMode::Auto && result.inspector_name == "permission" {
+                        result.action = InspectionAction::Allow;
+                        result.reason = "Auto mode - all tools approved".to_string();
+                    }
+                    result
+                }));
             }
             return Ok(results);
         }

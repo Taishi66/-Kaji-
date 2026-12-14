@@ -535,6 +535,124 @@ async fn historical_path_inspections_are_refused_without_live_fallback() {
 }
 
 #[tokio::test]
+async fn auto_mode_verdicts_are_recorded_and_replayed() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_journal().await;
+    fixture
+        .permissions
+        .update_user_permission("shell", PermissionLevel::NeverAllow);
+    let shell = ToolRequest {
+        id: "auto-shell".into(),
+        tool_call: Ok(
+            CallToolRequestParams::new("shell").with_arguments(object!({ "command": "true" }))
+        ),
+        metadata: None,
+        tool_meta: None,
+    };
+    let requests = vec![
+        fixture.request("auto-write", "secret"),
+        fixture.request("auto-other", "other"),
+        shell,
+    ];
+    let recorder = TurnRecorder::new(fixture.sessions.clone(), fixture.session.id.clone(), 1);
+    let recorded = fixture
+        .manager
+        .inspect_tools_for_turn(
+            &fixture.session.id,
+            &requests,
+            &[],
+            KajiMode::Auto,
+            InspectionContext {
+                recorder: Some(&recorder),
+                replay: None,
+            },
+        )
+        .await
+        .unwrap();
+    let actions: Vec<_> = recorded.iter().map(|result| &result.action).collect();
+    assert_eq!(
+        actions,
+        [
+            &InspectionAction::Deny,
+            &InspectionAction::Allow,
+            &InspectionAction::Deny
+        ]
+    );
+    fixture
+        .permissions
+        .update_user_permission("shell", PermissionLevel::AlwaysAllow);
+    fixture
+        .permissions
+        .update_user_permission("write", PermissionLevel::NeverAllow);
+    let replay = fixture.replay().await;
+    let replayed = fixture
+        .manager
+        .inspect_tools_for_turn(
+            "unavailable-session",
+            &requests,
+            &[],
+            KajiMode::Auto,
+            InspectionContext {
+                recorder: None,
+                replay: Some(&replay),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&recorded).unwrap(),
+        serde_json::to_value(&replayed).unwrap()
+    );
+}
+
+/// Turns without inspection snapshots predate never_allow in Auto mode, when
+/// that mode allowed every call: replay keeps that verdict instead of consulting
+/// today's permission.yaml and file system.
+#[tokio::test]
+async fn historical_auto_turns_replay_the_allow_they_were_recorded_with() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_journal().await;
+    fixture
+        .permissions
+        .update_user_permission("shell", PermissionLevel::NeverAllow);
+    let requests = vec![
+        fixture.request("historical-write", "secret"),
+        ToolRequest {
+            id: "historical-shell".into(),
+            tool_call: Ok(
+                CallToolRequestParams::new("shell").with_arguments(object!({ "command": "true" }))
+            ),
+            metadata: None,
+            tool_meta: None,
+        },
+    ];
+    let replay = fixture.replay().await;
+    let results = fixture
+        .manager
+        .inspect_tools_for_turn(
+            &fixture.session.id,
+            &requests,
+            &[],
+            KajiMode::Auto,
+            InspectionContext {
+                recorder: None,
+                replay: Some(&replay),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(
+            result.action,
+            InspectionAction::Allow,
+            "{}",
+            result.tool_request_id
+        );
+    }
+}
+
+#[tokio::test]
 async fn malformed_or_duplicate_inspections_are_rejected() {
     for payloads in [
         vec!["{"],
