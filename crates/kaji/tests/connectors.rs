@@ -569,18 +569,29 @@ async fn a_long_log_keeps_its_tail_within_the_cap() {
 }
 
 #[tokio::test]
-async fn the_four_schemas_stay_under_the_token_budget() {
+async fn the_six_schemas_stay_under_the_token_budget() {
     let client = client_for(
         "gitlab: {url: 'https://git.test'}\nredmine: {url: 'https://redmine.test'}\n\
          sonarqube: {url: 'https://sonar.test'}\nokd: {url: 'https://api.okd.test:6443'}",
     );
     let tools = client.tools();
-    assert_eq!(tools.len(), 4);
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        [
+            "gitlab",
+            "gitlab_write",
+            "redmine",
+            "redmine_write",
+            "sonar",
+            "okd"
+        ]
+    );
 
     let counter = kaji::token_counter::TokenCounter::new().await.unwrap();
     let tokens = counter.count_tokens_for_tools(&tools);
-    assert!(tokens <= 2_000, "{tokens} tokens");
-
     let bytes = serde_json::to_string(&tools).unwrap().len();
-    assert!(bytes <= 8_000, "{bytes} bytes of serialised tools");
+    eprintln!("connector tools: {tokens} tokens, {bytes} bytes of serialised tools");
+    assert!(tokens <= 2_000, "{tokens} tokens");
+    assert!(bytes <= 10_000, "{bytes} bytes of serialised tools");
 }

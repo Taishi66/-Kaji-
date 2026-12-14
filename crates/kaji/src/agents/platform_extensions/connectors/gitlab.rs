@@ -172,7 +172,7 @@ fn project(params: &Params, op: &str) -> Result<String> {
     http::project_path(required(&params.project, TOOL, op, "project")?)
 }
 
-fn api(
+pub(super) fn api(
     http: &ConnectorHttp,
     project: Option<&str>,
     rest: &[&str],

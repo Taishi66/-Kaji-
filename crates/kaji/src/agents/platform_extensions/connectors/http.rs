@@ -1,11 +1,12 @@
-//! The connectors' HTTP layer. It sends `GET` only: the method is fixed here,
-//! and no function of this module takes one as a parameter. URLs are built
-//! from fixed path templates whose variable parts are validated, then
-//! percent-encoded one segment at a time.
+//! The connectors' HTTP layer. Reads go through `get`; writes through `send`,
+//! whose method is `POST` or `PUT` only, and which read-only connectors never
+//! reach (they hold a [`ReadOnly`] view). URLs are built from fixed path
+//! templates whose variable parts are validated, then percent-encoded one
+//! segment at a time.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, LOCATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
@@ -80,6 +81,71 @@ impl Reply {
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|value| !value.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WriteMethod {
+    Post,
+    Put,
+}
+
+impl WriteMethod {
+    fn verb(self) -> reqwest::Method {
+        match self {
+            WriteMethod::Post => reqwest::Method::POST,
+            WriteMethod::Put => reqwest::Method::PUT,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            WriteMethod::Post => "POST",
+            WriteMethod::Put => "PUT",
+        }
+    }
+}
+
+/// What became of a write that left the machine.
+pub enum Sent {
+    /// 2xx.
+    Accepted(Reply),
+    /// 4xx: the server refused it; the text quotes its answer.
+    Rejected(String),
+    /// Transport error, redirect or 5xx after sending: only a re-read can tell.
+    Unknown(String),
+}
+
+/// A connector that can only read: no function reachable from it sends
+/// anything but `GET`. The OKD connector only ever receives this view.
+#[derive(Clone, Copy)]
+pub struct ReadOnly<'a> {
+    http: &'a ConnectorHttp,
+}
+
+impl<'a> ReadOnly<'a> {
+    pub fn new(http: &'a ConnectorHttp) -> Self {
+        Self { http }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.http.label()
+    }
+
+    pub fn host(&self) -> &'a str {
+        self.http.host()
+    }
+
+    pub fn url(&self, segments: &[&str], query: &[(&str, String)]) -> Result<Url> {
+        self.http.url(segments, query)
+    }
+
+    pub async fn get(&self, url: Url, auth: &Auth) -> Result<Reply> {
+        self.http.get(url, auth).await
+    }
+
+    pub async fn get_any(&self, url: Url, auth: &Auth) -> Result<Reply> {
+        self.http.get_any(url, auth).await
     }
 }
 
@@ -169,20 +235,33 @@ impl ConnectorHttp {
         Ok(url)
     }
 
-    /// `GET` and return any non-redirect answer, success or not.
-    pub async fn get_any(&self, url: Url, auth: &Auth) -> Result<Reply> {
+    fn prepare(
+        &self,
+        method: reqwest::Method,
+        url: &Url,
+        auth: &Auth,
+    ) -> Result<reqwest::RequestBuilder> {
         let client = self.client()?;
         let (auth_name, auth_value) = auth
             .header()
             .with_context(|| format!("{} connector: secret {}", self.label, self.secret_key))?;
-        let request = client
-            .request(reqwest::Method::GET, url.clone())
-            .header(auth_name, auth_value);
+        Ok(client
+            .request(method, url.clone())
+            .header(auth_name, auth_value))
+    }
 
+    /// Sends a prepared request and reads the answer, bounded. A redirect is
+    /// an error: the auth header must never follow it.
+    async fn exchange(
+        &self,
+        method: &str,
+        url: &Url,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Reply> {
         let mut response = request
             .send()
             .await
-            .map_err(|error| self.transport_error(&url, &error))?;
+            .map_err(|error| self.transport_error(url, &error))?;
         let status = response.status();
         let headers = response.headers().clone();
 
@@ -192,8 +271,8 @@ impl ConnectorHttp {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("no location");
             bail!(
-                "{} answered {status} for GET {} with a redirect to {target}; redirects are not \
-                 followed, check the connector url",
+                "{} answered {status} for {method} {} with a redirect to {target}; redirects \
+                 are not followed, check the connector url",
                 self.label,
                 url.path()
             );
@@ -203,11 +282,11 @@ impl ConnectorHttp {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| self.transport_error(&url, &error))?
+            .map_err(|error| self.transport_error(url, &error))?
         {
             if body.len() + chunk.len() > MAX_BODY_BYTES {
                 bail!(
-                    "{} answered more than {} MB for GET {}; narrow the request",
+                    "{} answered more than {} MB for {method} {}; narrow the request",
                     self.label,
                     MAX_BODY_BYTES / (1024 * 1024),
                     url.path()
@@ -220,6 +299,45 @@ impl ConnectorHttp {
             status: status.as_u16(),
             headers,
             body,
+        })
+    }
+
+    /// `GET` and return any non-redirect answer, success or not.
+    pub async fn get_any(&self, url: Url, auth: &Auth) -> Result<Reply> {
+        let request = self.prepare(reqwest::Method::GET, &url, auth)?;
+        self.exchange("GET", &url, request).await
+    }
+
+    /// One write, never retried. `Err` means nothing left the machine; the
+    /// [`Sent`] variants say what the server did with it.
+    pub async fn send(
+        &self,
+        method: WriteMethod,
+        url: Url,
+        auth: &Auth,
+        body: &serde_json::Value,
+    ) -> Result<Sent> {
+        let request = self
+            .prepare(method.verb(), &url, auth)?
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(body.to_string());
+        let label = method.label();
+        Ok(match self.exchange(label, &url, request).await {
+            Ok(reply) if (200..300).contains(&reply.status) => Sent::Accepted(reply),
+            Ok(reply) if reply.status >= 500 => Sent::Unknown(format!(
+                "{} answered {} for {label} {}",
+                self.label,
+                reply.status,
+                url.path()
+            )),
+            Ok(reply) => Sent::Rejected(format!(
+                "{} answered {} for {label} {}: {}",
+                self.label,
+                reply.status,
+                url.path(),
+                super::output::one_line(&reply.text(), MAX_ERROR_BODY_CHARS)
+            )),
+            Err(error) => Sent::Unknown(format!("{error:#}")),
         })
     }
 

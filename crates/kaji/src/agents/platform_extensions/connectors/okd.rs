@@ -2,14 +2,15 @@
 //! Kubernetes REST API.
 //!
 //! No write can leave this module, by construction:
-//! - every request goes through [`ReadOnlyCluster`], whose only methods send
-//!   `GET` (the shared HTTP layer has no other verb either);
+//! - this module only ever receives an [`http::ReadOnly`] view, whose only
+//!   methods send `GET`; the write path of the HTTP layer is not reachable
+//!   from it;
 //! - every path comes from one of the fixed [`Resource`] templates, whose
 //!   variable parts are DNS-1123 names, so `exec`, `attach`, `portforward`,
 //!   `proxy`, `eviction` or `secrets` cannot be reached.
 
 use super::args::{self, lenient_u64, required};
-use super::http::{self, Auth, ConnectorHttp, Reply};
+use super::http::{self, Auth, ReadOnly, Reply};
 use super::output::{self, items, one_line, render_list, scalar, text};
 use anyhow::{bail, Result};
 use rmcp::model::JsonObject;
@@ -153,7 +154,7 @@ impl Resource<'_> {
 
 /// The cluster as this connector sees it: `GET` on a [`Resource`], nothing else.
 struct ReadOnlyCluster<'a> {
-    http: &'a ConnectorHttp,
+    http: ReadOnly<'a>,
     auth: &'a Auth,
 }
 
@@ -174,7 +175,7 @@ impl ReadOnlyCluster<'_> {
 }
 
 pub async fn call(
-    http: &ConnectorHttp,
+    http: ReadOnly<'_>,
     auth: &Auth,
     allowed_namespaces: &[String],
     arguments: Option<JsonObject>,
