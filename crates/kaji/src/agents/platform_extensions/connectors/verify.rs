@@ -107,6 +107,11 @@ where
             ));
         }
     };
+    if checks.is_empty() {
+        return Err(anyhow!(
+            "OUTCOME UNKNOWN: {what}; the re-read checked nothing. {UNVERIFIED} {DO_NOT_REPORT}"
+        ));
+    }
     let lines: Vec<String> = checks.iter().map(Check::line).collect();
     let applied = checks.iter().filter(|check| check.applied).count();
     if applied == checks.len() {
@@ -153,6 +158,15 @@ mod tests {
         .await
         .unwrap();
         assert!(text.contains("verified on the remote"));
+    }
+
+    #[tokio::test]
+    async fn a_reread_that_checks_nothing_proves_nothing() {
+        let error = settle("resolve", None, || async { Ok(vec![]) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("OUTCOME UNKNOWN: resolve"), "{error}");
     }
 
     #[tokio::test]

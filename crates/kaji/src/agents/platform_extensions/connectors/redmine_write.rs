@@ -208,7 +208,7 @@ fn custom_field_checks(issue: &Value, fields: &Map<String, Value>) -> Vec<Check>
                 .iter()
                 .find(|field| scalar(field, "/id") == id.trim())
                 .map(|field| value_text(field.get("value").unwrap_or(&Value::Null)))
-                .unwrap_or_default();
+                .unwrap_or_else(|| "(no such field on this issue)".to_owned());
             Check::text(
                 &format!("custom field {id}"),
                 &value_text(requested),
@@ -682,6 +682,17 @@ async fn reread_created(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_the_issue_does_not_have_is_never_applied() {
+        let issue = json!({"custom_fields": [{"id": 12, "value": ""}]});
+        let applied = |field: &str| {
+            let requested: Map<String, Value> = serde_json::from_value(json!({field: ""})).unwrap();
+            custom_field_checks(&issue, &requested)[0].applied
+        };
+        assert!(applied("12"));
+        assert!(!applied("33"));
+    }
 
     #[test]
     fn every_op_deserialises() {

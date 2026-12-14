@@ -1254,12 +1254,19 @@ impl KajiAcpAgent {
                 .to_string();
             PermissionOption::new(id.clone(), id, kind)
         }
-        let options = vec![
-            option(PermissionOptionKind::AllowAlways),
-            option(PermissionOptionKind::AllowOnce),
-            option(PermissionOptionKind::RejectOnce),
-            option(PermissionOptionKind::RejectAlways),
-        ];
+        let options = if crate::config::connectors::is_confirmed_write(&tool_name) {
+            vec![
+                option(PermissionOptionKind::AllowOnce),
+                option(PermissionOptionKind::RejectOnce),
+            ]
+        } else {
+            vec![
+                option(PermissionOptionKind::AllowAlways),
+                option(PermissionOptionKind::AllowOnce),
+                option(PermissionOptionKind::RejectOnce),
+                option(PermissionOptionKind::RejectAlways),
+            ]
+        };
 
         let permission_request =
             RequestPermissionRequest::new(session_id, tool_call_update, options);

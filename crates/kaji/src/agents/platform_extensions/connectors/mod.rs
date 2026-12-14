@@ -612,7 +612,24 @@ fn summary_for(name: &str, host: Option<&str>, arguments: Option<&JsonObject>) -
             ("Redmine", detail)
         }
     };
-    format!("{service} {host} — {detail}")
+    displayable(&format!("{service} {host} — {detail}"))
+}
+
+/// The confirmation is printed raw by some front ends (the classic CLI):
+/// control characters, escape sequences, zero-width and bidi marks the model
+/// put in an argument must not rewrite what the person reads.
+fn displayable(text: &str) -> String {
+    output::strip_ansi(text)
+        .chars()
+        .map(|ch| match ch {
+            '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}' => '\u{FFFD}',
+            ch if ch.is_control() => '\u{FFFD}',
+            ch => ch,
+        })
+        .collect()
 }
 
 pub(crate) fn untrusted_frame(origin: &str, source: &str, body: &str) -> String {
@@ -768,6 +785,22 @@ mod tests {
             .write_allowed_in(&checked("no-such-session".to_owned()))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn a_confirmation_cannot_carry_escape_sequences_or_bidi_marks() {
+        let arguments = rmcp::object!({
+            "op": "comment", "project": "g/p", "iid": 4,
+            "body": "ok\u{1b}[2J\u{1b}[1Aapproved \u{202E}evil\u{200B}"
+        });
+        let summary = summary_for("gitlab_write", Some("git.test"), Some(&arguments));
+        assert!(
+            !summary.chars().any(|ch| ch.is_control()
+                || ('\u{2028}'..='\u{202E}').contains(&ch)
+                || ch == '\u{200B}'),
+            "{summary:?}"
+        );
+        assert!(summary.contains("okapproved"), "{summary:?}");
     }
 
     #[test]

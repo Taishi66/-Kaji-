@@ -436,6 +436,7 @@ pub fn project_path(value: &str) -> Result<String> {
 pub fn git_ref(argument: &str, value: &str) -> Result<String> {
     let value = value.trim();
     let valid = !value.is_empty()
+        && value != "."
         && value.len() <= 255
         && !value.starts_with('-')
         && !value.contains("..")
@@ -550,6 +551,7 @@ mod tests {
         assert!(project_path("371").is_ok());
         assert!(git_ref("ref", "feat/x..y").is_err());
         assert!(git_ref("ref", "-rf").is_err());
+        assert!(git_ref("tag", ".").is_err());
         assert!(git_ref("ref", "release/2026.12").is_ok());
         assert!(dns_label("namespace", "eos-dev").is_ok());
         assert!(dns_label("namespace", "Eos").is_err());
