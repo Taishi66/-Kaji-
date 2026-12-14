@@ -184,12 +184,20 @@ impl SessionMemory {
     /// Rendered as plain markdown so it can be appended to a system prompt by
     /// either agent-loop path. Returns `None` when nothing relevant is stored.
     pub fn recall_prompt(&self, query: &str, k: usize) -> Option<String> {
-        let result = self.recall(query, k);
-        if result.hits.is_empty() {
+        // The instruction being answered is journaled before recall runs and
+        // always ranks first against itself; it is already in the conversation.
+        let hits: Vec<_> = self
+            .recall(query, k + 1)
+            .hits
+            .into_iter()
+            .filter(|hit| hit.body != query)
+            .take(k)
+            .collect();
+        if hits.is_empty() {
             return None;
         }
         let mut parts = vec![BLOCK_HEADER.to_string()];
-        for (i, hit) in result.hits.iter().enumerate() {
+        for (i, hit) in hits.iter().enumerate() {
             let source = if hit.session_id.is_empty() {
                 String::new()
             } else {

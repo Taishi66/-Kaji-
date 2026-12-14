@@ -514,6 +514,33 @@ fn splice_prepends_curated_facts_then_raw_journal() {
     })
 }
 
+/// The instruction being answered is journaled before the recall runs: it must
+/// not come back as a memory of itself, only earlier entries may.
+#[test]
+fn recall_never_returns_the_instruction_it_was_queried_with() {
+    with_scope_root(|root| {
+        let working_dir = root.join("workspace");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        SessionMemory::load("earlier-session").remember(
+            "The heron importer reads the staging bucket",
+            &["heron", "importer"],
+            None,
+        );
+        let prompt = "Fix the heron importer";
+        ingest_turn("current-session", &[Message::user().with_text(prompt)]);
+
+        let (out, _) = splice_memory_block("SYSTEM", "current-session", prompt, &working_dir);
+        assert!(
+            out.contains("The heron importer reads the staging bucket"),
+            "earlier entries are still recalled:\n{out}"
+        );
+        assert!(
+            !out.contains(&format!("] {prompt}")),
+            "the current instruction is already in the conversation:\n{out}"
+        );
+    })
+}
+
 /// Non-regression: with no curated fact in scope the splice is byte-for-byte
 /// what `recall_prompt` alone produced before the facts block existed.
 #[test]
@@ -907,6 +934,11 @@ async fn memory_block_seen_by_the_loop(state_machine: Option<&str>) -> String {
             "le TTL du cache est fixé à 60 secondes",
         ))
         .unwrap();
+    SessionMemory::load("earlier-session").remember(
+        "le cache doit être vidé à la main",
+        &["cache"],
+        None,
+    );
 
     let data_dir = tmp.path().join("agent");
     let session_manager = Arc::new(SessionManager::new(data_dir.clone()));
@@ -1056,8 +1088,12 @@ async fn both_agent_loops_splice_the_same_memory_block() {
         "the curated fact must reach the provider:\n{legacy}"
     );
     assert!(
-        legacy.contains("KAJI memory") && legacy.contains("combien de temps vit le cache"),
+        legacy.contains("KAJI memory") && legacy.contains("vidé à la main"),
         "the raw journal must reach it too:\n{legacy}"
+    );
+    assert!(
+        !legacy.contains("combien de temps vit le cache"),
+        "the prompt being answered is not recalled as a memory:\n{legacy}"
     );
     assert_eq!(
         legacy, state_machine,
