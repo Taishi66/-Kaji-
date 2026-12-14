@@ -3515,6 +3515,14 @@ impl Agent {
 
                 while let Some(next) = stream.next().await {
                     if is_token_cancelled(&cancel_token) || exit_chat {
+                        // A tool runs while the stream is still open, so the
+                        // usage chunk that follows it is read after a cancel:
+                        // the inference was paid for and is still counted.
+                        if let Ok((_, Some(usage))) = &next {
+                            let enriched = self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), usage, None).await?;
+                            yield AgentEvent::Usage(enriched.clone());
+                            turn_total_usage += enriched.usage;
+                        }
                         break;
                     }
 
