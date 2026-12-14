@@ -85,6 +85,15 @@ instructions: |
   Never claim a passing UI/build gate from an unavailable report, and never start Docker or Colima.
   {% endif %}
 
+  ## Primary Platform Evidence
+  Linux and macOS have equal priority. Record the current OS and architecture in
+  the report; evidence collected here applies only to that platform and build.
+  Never close Linux acceptance from a macOS result or the reverse. The current
+  workspace shell sandbox has native Linux and macOS backends; a setup refusal
+  is not working isolation. Inspect the separate platform report and flag missing native
+  security/performance evidence instead of inferring parity. Never change host
+  security policy to make a test pass.
+
   ## Core Testing Philosophy
   - You ARE the system under test AND the tester
   - Use your tools to create test scenarios, then validate the results

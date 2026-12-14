@@ -1,0 +1,103 @@
+name: Terminal primary platforms
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terminal-platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-terminal:
+    name: Terminal portability (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x86_64
+            runner: ubuntu-24.04
+          - platform: Linux ARM64
+            runner: ubuntu-24.04-arm
+          - platform: macOS Apple Silicon
+            runner: macos-15
+          - platform: macOS Intel
+            runner: macos-15-intel
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUSTC_WRAPPER: ""
+      RUST_MIN_STACK: "8388608"
+      KAJI_DISABLE_KEYRING: "1"
+      KAJI_SHELL_SANDBOX: "off"
+      GIT_AUTHOR_NAME: "Kaji CI fixture"
+      GIT_AUTHOR_EMAIL: "kaji-ci@invalid.test"
+      GIT_COMMITTER_NAME: "Kaji CI fixture"
+      GIT_COMMITTER_EMAIL: "kaji-ci@invalid.test"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+          components: clippy
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libxcb1-dev bubblewrap
+
+      - name: Cache native artifacts
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: terminal-${{ matrix.runner }}
+
+      - name: Record native environment and coverage limits
+        shell: bash
+        run: |
+          uname -srm
+          rustc --version
+          cargo --version
+          {
+            echo '## Terminal portability — ${{ matrix.platform }}'
+            echo 'This workflow checks native portability; it does not establish full release readiness or optimal performance.'
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              echo 'Linux workspace sandbox: real Bubblewrap/seccomp fixtures run. Host policy must permit required namespaces; refusal fails the gate.'
+            else
+              echo 'macOS workspace sandbox: native isolation fixtures run; full-agent isolation and performance acceptance remain separate.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Developer unit tests
+        run: >-
+          cargo test --locked -p kaji --no-default-features --features rustls-tls
+          --lib agents::platform_extensions::developer::
+
+      - name: Permissions, shell and replay integration
+        run: >-
+          cargo test --locked -p kaji --no-default-features --features rustls-tls
+          --test shell_workspace_sandbox --test shell_environment_security
+          --test path_permission_denials --test replay_capture_test --test replay_hermetic_test
+
+      - name: Lean terminal library tests
+        run: cargo test --locked -p kaji-cli --no-default-features --features tui,rustls-tls,system-keyring,update --lib
+
+      - name: Strict core lint
+        run: cargo clippy --locked -p kaji --no-default-features --features rustls-tls --all-targets -- -D warnings
+
+      - name: Strict lean terminal lint
+        run: cargo clippy --locked -p kaji-cli --no-default-features --features tui,rustls-tls,system-keyring,update --all-targets -- -D warnings
+
+      - name: Build native terminal
+        run: cargo build --locked -p kaji-cli --bin kaji --no-default-features --features tui,rustls-tls,system-keyring,update

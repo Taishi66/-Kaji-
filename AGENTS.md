@@ -2,6 +2,17 @@
 
 kaji is an AI agent framework in Rust with a CLI interface. The desktop UI target is Tauri v2 on ACP (not yet implemented — see ADR `2026-08-08-ipc-core-lib-tui-inprocess-desktop-acp`, kept in the maintainer's decision log outside this repo); the legacy Electron desktop (`ui/desktop`) has been removed.
 
+## Primary platforms
+
+Linux and macOS are equally important primary platforms for the terminal product
+(maintainer decision, 2026-10-21). Windows is secondary; Tauri follows the terminal.
+Prioritize security, runtime speed, responsiveness and RAM on both primary OSes.
+Do not infer Linux readiness from macOS tests or the reverse. Record the tested
+OS, architecture, toolchain and feature set; separate configured CI from completed
+runs. A feature unavailable on a primary OS remains incomplete even if it fails
+closed correctly. Never weaken isolation or alter host security settings to make
+a platform test pass. See `docs/superpowers/specs/2026-10-21-terminal-platforms-design.md`.
+
 ## Workflow
 
 Kaji is an independent product, maintained directly from this repository. There is no upstream target: work is tracked in the repo's own issues, and changes land on `main` via the maintainer's local branch workflow.
