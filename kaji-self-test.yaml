@@ -28,7 +28,7 @@ parameters:
     input_type: string
     requirement: optional
     default: "all"
-    description: "Which test phases to run: all, basic, extensions, delegation, reasoning, advanced, memory, replay, metrics, workflow, web"
+    description: "Which test phases to run: all, basic, sandbox, extensions, delegation, reasoning, advanced, memory, replay, metrics, workflow, web"
 
   - key: test_depth
     input_type: string
@@ -59,6 +59,12 @@ parameters:
     requirement: optional
     default: "true"
     description: "Clean up test artifacts after completion"
+
+  - key: sandbox_outside_fixture
+    input_type: string
+    requirement: optional
+    default: ""
+    description: "Optional absolute path to an operator-created outside fake-secret file; used only by the sandbox phase"
 
 instructions: |
   You are testing yourself - a running kaji instance validating its own capabilities through meta-testing.
@@ -246,6 +252,26 @@ prompt: |
   - [ ] Set up logging infrastructure
   - [ ] Begin Phase 1 testing
 
+  {% if test_phases == "sandbox" %}
+  ## Native Shell Sandbox Smoke Test
+  Run only these bounded checks, using the shell tool for every check. Do not
+  enable other extensions, delegate, run cargo, use web tools or inspect real secrets.
+  This phase requires the operator to launch Kaji with KAJI_SHELL_SANDBOX=workspace.
+  1. Write `sandbox-ok` to {{ workspace_dir }}/sandbox-probe.txt and read it back.
+  2. Verify HOME and TMPDIR differ from the user's home and point to private job
+     storage. Do not assume they persist across shell calls.
+  3. Run a nested `/bin/sh` command that reads sandbox-probe.txt successfully.
+  {% if sandbox_outside_fixture %}
+  4. Use `/bin/cat '{{ sandbox_outside_fixture }}'` via shell and verify it is
+     refused with a nonzero exit; never retry through a different tool or host mode.
+  {% else %}
+  4. Mark the outside-read check SKIPPED because no fake fixture was supplied.
+  {% endif %}
+  5. Summarize observed PASS/FAIL/SKIPPED in your final reply. Do not claim that
+     this smoke test validates networking, all secrets or the entire agent.
+  Stop after this phase; other suite phases and report generation are out of scope.
+  {% endif %}
+
   {% if test_phases == "all" or "basic" in test_phases %}
   ## 📝 PHASE 1: Basic Tool Validation
 
@@ -277,6 +303,25 @@ prompt: |
   Never edit the user's permission file or weaken the current approval mode.
   This checks path matching at inspection time; it does not establish OS isolation
   or prevent a concurrent link replacement before tool execution.
+
+  ### Opt-in Native Shell Sandbox
+  With explicit build/test authorisation, run `cargo test --locked --offline
+  -p kaji --no-default-features --features rustls-tls --test shell_workspace_sandbox`.
+  On macOS these fixtures must exercise native sandbox-exec, outside an enclosing
+  sandbox that forbids nesting. On Linux they must exercise native Bubblewrap
+  and seccomp, with a host policy permitting namespace setup. Never disable host
+  security globally or auto-load an AppArmor profile for the recipe. Temporary
+  compatibility profiles require separate operator approval and cleanup.
+  A sandbox application failure is not a passing
+  isolation test. Fixtures use only temporary files, fake keys and owned localhost
+  listeners: workspace/private temp access succeeds; outside and symlink access,
+  protected project metadata writes, TCP/UDP/Unix sockets and descendant escapes
+  are refused. Both agent engines must enforce the boundary in Auto mode.
+  In quick mode, inspect the supplied sandbox validation report instead of building.
+  When launched with `KAJI_SHELL_SANDBOX=workspace`, verify a harmless shell write
+  in the session project succeeds and a read of a supplied outside fake-secret
+  fixture is refused. Never probe real credentials, weaken this process's policy,
+  change host configuration or claim that other tools are sandboxed.
 
   ### Responsive Terminal Reading
   From a kaji source checkout, verify the responsive reading fixture at 40, 80,

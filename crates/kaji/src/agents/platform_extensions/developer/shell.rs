@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::tool_execution::ToolCallNotificationEmitter;
 use crate::subprocess::configure_subprocess;
 
+use super::sandbox::{ShellSandbox, WorkspaceSandbox};
 pub use super::shell_output_streaming::{
     parse_shell_output_notification, ShellOutputNotificationChunk, ShellOutputNotificationParams,
     ShellOutputStream, DEVELOPER_SHELL_OUTPUT_NOTIFICATION_METHOD,
@@ -133,6 +134,11 @@ pub fn shell_display_name() -> String {
 
 #[cfg(not(windows))]
 pub fn shell_display_name() -> String {
+    if std::env::var_os(super::sandbox::SANDBOX_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("workspace"))
+    {
+        return "bash (workspace sandbox; network blocked)".to_string();
+    }
     shell_basename(&unix_shell())
 }
 
@@ -343,19 +349,22 @@ impl LoginPath {
 pub struct ShellTool {
     output_dir: tempfile::TempDir,
     call_index: AtomicUsize,
+    sandbox: ShellSandbox,
     #[cfg(not(windows))]
     login_path: LoginPath,
 }
 
 impl ShellTool {
     pub fn new(use_login_shell_path: bool) -> std::io::Result<Self> {
+        let sandbox = ShellSandbox::from_env().map_err(std::io::Error::other)?;
         #[cfg(windows)]
         let _unused = use_login_shell_path;
         Ok(Self {
             output_dir: tempfile::tempdir()?,
             call_index: AtomicUsize::new(0),
+            sandbox,
             #[cfg(not(windows))]
-            login_path: if use_login_shell_path {
+            login_path: if use_login_shell_path && sandbox == ShellSandbox::Off {
                 LoginPath::spawn()
             } else {
                 LoginPath::resolved(None)
@@ -368,6 +377,7 @@ impl ShellTool {
         Ok(Self {
             output_dir: tempfile::tempdir()?,
             call_index: AtomicUsize::new(0),
+            sandbox: ShellSandbox::Off,
             #[cfg(not(windows))]
             login_path: LoginPath::resolved(None),
         })
@@ -417,9 +427,12 @@ impl ShellTool {
         let execution = match run_command(
             &params.command,
             params.timeout_secs,
-            working_dir,
-            login_path_ref,
-            session_id,
+            ShellCommandContext {
+                working_dir,
+                login_path: login_path_ref,
+                session_id,
+                sandbox: self.sandbox,
+            },
             notification_emitter,
             cancellation_token,
         )
@@ -577,25 +590,47 @@ fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
     })
 }
 
+struct ShellCommandContext<'a> {
+    working_dir: Option<&'a std::path::Path>,
+    login_path: Option<&'a str>,
+    session_id: Option<&'a str>,
+    sandbox: ShellSandbox,
+}
+
 async fn run_command(
     command_line: &str,
     timeout_secs: Option<u64>,
-    working_dir: Option<&std::path::Path>,
-    login_path: Option<&str>,
-    session_id: Option<&str>,
+    context: ShellCommandContext<'_>,
     notification_emitter: Option<ToolCallNotificationEmitter>,
     cancellation_token: CancellationToken,
 ) -> Result<ExecutionOutput, String> {
     let timeout_secs = Some(resolve_shell_timeout(timeout_secs));
 
-    let environment = filtered_shell_environment().await;
-    let mut command = build_shell_command(
-        command_line,
-        working_dir,
-        login_path,
-        session_id,
-        &environment,
-    );
+    let sandbox = if context.sandbox == ShellSandbox::Workspace {
+        let directory = context.working_dir.map(std::path::Path::to_path_buf);
+        Some(
+            tokio::task::spawn_blocking(move || WorkspaceSandbox::prepare(directory.as_deref()))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
+    let mut command = if let Some(sandbox) = &sandbox {
+        sandbox
+            .command(command_line, context.session_id)
+            .map_err(|error| error.to_string())?
+    } else {
+        let environment = filtered_shell_environment().await;
+        build_shell_command(
+            command_line,
+            context.working_dir,
+            context.login_path,
+            context.session_id,
+            &environment,
+        )
+    };
 
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -604,6 +639,11 @@ async fn run_command(
     let mut child = command
         .spawn()
         .map_err(|error| format!("Failed to spawn shell command: {}", error))?;
+    if let Some(sandbox) = &sandbox {
+        sandbox.child_started();
+    }
+    #[cfg(unix)]
+    let sandbox_process_group = sandbox.as_ref().and_then(|_| child.id());
 
     let child_stdout = child
         .stdout
@@ -652,6 +692,14 @@ async fn run_command(
             }
         }
     };
+
+    #[cfg(unix)]
+    if let Some(pid) = sandbox_process_group {
+        crate::subprocess::kill_process_group(pid);
+    }
+    if let Some(sandbox) = &sandbox {
+        sandbox.child_reaped();
+    }
 
     const OUTPUT_DRAIN_TIMEOUT_MILLIS: u64 = 500;
     let mut output_collection_error = None;

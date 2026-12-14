@@ -1,0 +1,197 @@
+use std::ffi::OsStr;
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use anyhow::Context;
+use anyhow::{bail, Result};
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+pub(crate) const SANDBOX_ENV: &str = "KAJI_SHELL_SANDBOX";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShellSandbox {
+    #[default]
+    Off,
+    Workspace,
+}
+
+impl ShellSandbox {
+    pub(crate) fn from_env() -> Result<Self> {
+        Self::parse(std::env::var_os(SANDBOX_ENV).as_deref())
+    }
+
+    fn parse(value: Option<&OsStr>) -> Result<Self> {
+        match value.map(OsStr::to_str) {
+            None | Some(Some("off")) => Ok(Self::Off),
+            Some(Some("workspace")) => Ok(Self::Workspace),
+            _ => bail!("{SANDBOX_ENV} must be off or workspace"),
+        }
+    }
+}
+
+pub(crate) struct WorkspaceSandbox {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    workspace: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    scratch: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    linux: linux::LinuxSandbox,
+}
+
+impl WorkspaceSandbox {
+    pub(crate) fn child_started(&self) {
+        #[cfg(target_os = "linux")]
+        self.linux.child_started();
+    }
+
+    pub(crate) fn child_reaped(&self) {
+        #[cfg(target_os = "linux")]
+        self.linux.child_reaped();
+    }
+
+    pub(crate) fn prepare(working_dir: Option<&Path>) -> Result<Self> {
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = working_dir;
+            bail!("workspace shell sandbox requires native Linux or macOS; no host fallback is allowed");
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let working_dir = working_dir
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "workspace shell sandbox requires an absolute session working directory"
+                    )
+                })?;
+            let workspace = working_dir
+                .canonicalize()
+                .context("cannot resolve shell sandbox workspace")?;
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                anyhow::anyhow!("workspace shell sandbox requires a home directory")
+            })?;
+            let home = PathBuf::from(home)
+                .canonicalize()
+                .context("cannot resolve home directory for shell sandbox")?;
+            validate_workspace(&workspace, &home)?;
+            let scratch = tempfile::Builder::new().prefix("kaji-shell-").tempdir()?;
+            std::fs::create_dir(scratch.path().join("home"))?;
+            std::fs::create_dir(scratch.path().join("tmp"))?;
+            #[cfg(target_os = "linux")]
+            let linux = linux::LinuxSandbox::prepare(&workspace, scratch.path())?;
+            Ok(Self {
+                workspace,
+                scratch,
+                #[cfg(target_os = "linux")]
+                linux,
+            })
+        }
+    }
+
+    pub(crate) fn command(
+        &self,
+        command_line: &str,
+        session_id: Option<&str>,
+    ) -> Result<tokio::process::Command> {
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (command_line, session_id);
+            bail!("workspace shell sandbox requires native Linux or macOS; no host fallback is allowed");
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let scratch = self.scratch.path().canonicalize()?;
+            #[cfg(target_os = "linux")]
+            let mut command = self.linux.command(&self.workspace, &scratch)?;
+            #[cfg(target_os = "macos")]
+            let mut command = self.macos_command(&scratch)?;
+            command.args(["/bin/bash", "--noprofile", "--norc", "-c", command_line]);
+            command
+                .current_dir(&self.workspace)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", scratch.join("home"))
+                .env("TMPDIR", scratch.join("tmp"))
+                .env("LC_ALL", "C")
+                .kill_on_drop(true);
+            if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+                command.env("AGENT_SESSION_ID", session_id);
+            }
+            crate::subprocess::configure_subprocess(&mut command);
+            Ok(command)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_command(&self, scratch: &Path) -> Result<tokio::process::Command> {
+        let mut command = tokio::process::Command::new("/usr/bin/sandbox-exec");
+        for (name, path) in [
+            ("WORKSPACE", self.workspace.clone()),
+            ("SCRATCH", scratch.to_path_buf()),
+            ("PROJECT_GIT", self.workspace.join(".git")),
+            ("PROJECT_KAJI", self.workspace.join(".kaji")),
+            ("PROJECT_AGENTS", self.workspace.join(".agents")),
+            ("PROJECT_CODEX", self.workspace.join(".codex")),
+        ] {
+            let path = path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("shell sandbox paths must be UTF-8"))?;
+            command.arg("-D").arg(format!("{name}={path}"));
+        }
+        command.args(["-p", include_str!("shell_workspace.sbpl")]);
+        Ok(command)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn validate_workspace(workspace: &Path, home: &Path) -> Result<()> {
+    if !workspace.is_dir() || workspace.parent().is_none() || home.starts_with(workspace) {
+        bail!(
+            "shell sandbox workspace must be a project directory, not home or an ancestor of home"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_requires_an_explicit_known_value() {
+        assert_eq!(ShellSandbox::parse(None).unwrap(), ShellSandbox::Off);
+        assert_eq!(
+            ShellSandbox::parse(Some(OsStr::new("off"))).unwrap(),
+            ShellSandbox::Off
+        );
+        assert_eq!(
+            ShellSandbox::parse(Some(OsStr::new("workspace"))).unwrap(),
+            ShellSandbox::Workspace
+        );
+        for invalid in ["", "on", "false", "workspace "] {
+            assert!(ShellSandbox::parse(Some(OsStr::new(invalid))).is_err());
+        }
+    }
+
+    #[test]
+    fn broad_workspace_roots_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(validate_workspace(directory.path(), &home).is_err());
+        assert!(validate_workspace(&home, &home).is_err());
+        assert!(validate_workspace(&project, &home).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_activation_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(ShellSandbox::parse(Some(OsStr::from_bytes(b"workspace\xff"))).is_err());
+    }
+}
