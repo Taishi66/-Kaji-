@@ -258,7 +258,7 @@ impl ToolApprovalRequest {
     pub fn grant_label(&self) -> String {
         match derive_grant_spec(&self.tool_name, Some(&self.arguments)) {
             Some(spec) => spec.to_string(),
-            None => format!("tout l'outil {}", self.tool_name),
+            None => format!("every {} call", self.tool_name),
         }
     }
 
@@ -8452,7 +8452,7 @@ mod tests {
         open_approval(&mut app, "other__tool", object!({ "x": 1 }));
         assert_eq!(
             app.tool_approval.as_ref().expect("open").grant_label(),
-            "tout l'outil other__tool"
+            "every other__tool call"
         );
     }
 
