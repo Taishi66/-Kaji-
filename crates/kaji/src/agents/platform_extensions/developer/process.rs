@@ -492,6 +492,7 @@ pub(crate) enum Attach {
 
 #[cfg(unix)]
 mod terminal {
+    use std::ffi::{CStr, CString};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
@@ -502,6 +503,18 @@ mod terminal {
     /// partial line it only hands that line over, so a second one is needed.
     pub(super) const END_OF_FILE: u8 = 0x04;
 
+    /// Test hook: how long `open` keeps the new terminal in kaji before it
+    /// returns, so a concurrent spawn has room to inherit what it should not.
+    #[cfg(test)]
+    pub(super) static HOLD_OPEN_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(test)]
+    fn hold_open() {
+        let millis = HOLD_OPEN_MS.load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
+
     fn check(result: libc::c_int) -> io::Result<libc::c_int> {
         if result < 0 {
             Err(io::Error::last_os_error())
@@ -511,33 +524,38 @@ mod terminal {
     }
 
     /// A pseudo-terminal sized `COLUMNS`x`ROWS`: the non-blocking master stays
-    /// with kaji, the slave becomes the child's stdio. Both are close-on-exec
-    /// so no other child keeps the terminal open. Echo is off: what `input`
-    /// writes is not read back as output.
+    /// with kaji, the slave becomes the child's stdio. Echo is off: what
+    /// `input` writes is not read back as output.
+    ///
+    /// Both ends are opened close-on-exec in the same call that creates them,
+    /// so a child spawned meanwhile from another thread, which can be any
+    /// spawn in the process, never inherits either. `openpty` sets the flag
+    /// only afterwards, and `posix_openpt` refuses `O_CLOEXEC` on macOS: both
+    /// open `/dev/ptmx`, which takes it on Linux and macOS alike.
     pub(super) fn open() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut master = -1;
-        let mut slave = -1;
-        let mut size = libc::winsize {
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let master = check(unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) })?;
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        check(unsafe { libc::grantpt(master.as_raw_fd()) })?;
+        check(unsafe { libc::unlockpt(master.as_raw_fd()) })?;
+        let name = slave_name(&master)?;
+        let slave = check(unsafe { libc::open(name.as_ptr(), flags) })?;
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        #[cfg(test)]
+        hold_open();
+        let size = libc::winsize {
             ws_row: ROWS,
             ws_col: COLUMNS,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
         check(unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut::<libc::c_char>(),
-                std::ptr::null_mut::<libc::termios>(),
-                std::ptr::addr_of_mut!(size),
+            libc::ioctl(
+                slave.as_raw_fd(),
+                libc::TIOCSWINSZ as _,
+                std::ptr::addr_of!(size),
             )
         })?;
-        let (master, slave) =
-            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        for fd in [&master, &slave] {
-            let flags = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) })?;
-            check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) })?;
-        }
         let flags = check(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) })?;
         check(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
         let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
@@ -545,6 +563,30 @@ mod terminal {
         settings.c_lflag &= !libc::ECHO;
         check(unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) })?;
         Ok((master, slave))
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn slave_name(master: &OwnedFd) -> io::Result<CString> {
+        let mut name = [0 as libc::c_char; 128];
+        let error = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        Ok(unsafe { CStr::from_ptr(name.as_ptr()) }.to_owned())
+    }
+
+    /// macOS has no `ptsname_r` in libc; this ioctl is what it is built on.
+    #[cfg(target_vendor = "apple")]
+    fn slave_name(master: &OwnedFd) -> io::Result<CString> {
+        let mut name = [0 as libc::c_char; 128];
+        check(unsafe {
+            libc::ioctl(
+                master.as_raw_fd(),
+                libc::TIOCPTYGNAME as _,
+                name.as_mut_ptr(),
+            )
+        })?;
+        Ok(unsafe { CStr::from_ptr(name.as_ptr()) }.to_owned())
     }
 
     /// Reads what the child wrote. Once every holder of the slave is gone,
@@ -1849,6 +1891,79 @@ mod tests {
         assert_eq!(splitter.push(b"10%\r50%\r100%\n"), vec![b"100%".to_vec()]);
         splitter.push(b"tail");
         assert_eq!(splitter.finish(), vec![b"tail".to_vec()]);
+    }
+
+    /// Lists the descriptors above 2 that are terminals, in a plain child.
+    #[cfg(unix)]
+    const TERMINAL_FDS_PROBE: &str =
+        "i=3; while [ $i -lt 256 ]; do [ -t $i ] && printf '%s ' $i; i=$((i+1)); done; true";
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_spawned_while_a_terminal_opens_inherits_none_of_it() {
+        const TERMINALS: usize = 8;
+        const PLAIN_THREADS: usize = 4;
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProcessRegistry::new(directory.path().to_path_buf()));
+        terminal::HOLD_OPEN_MS.store(40, Ordering::Relaxed);
+        let opening = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let plain: Vec<_> = (0..PLAIN_THREADS)
+            .map(|_| {
+                let opening = Arc::clone(&opening);
+                std::thread::spawn(move || {
+                    let mut leaks = Vec::new();
+                    let mut spawned = 0;
+                    while opening.load(Ordering::Relaxed) {
+                        let output = std::process::Command::new("sh")
+                            .args(["-c", TERMINAL_FDS_PROBE])
+                            .stdin(Stdio::null())
+                            .output()
+                            .unwrap();
+                        spawned += 1;
+                        let seen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !seen.is_empty() {
+                            leaks.push(seen);
+                        }
+                    }
+                    (spawned, leaks)
+                })
+            })
+            .collect();
+
+        let starts: Vec<_> = (0..TERMINALS)
+            .map(|_| {
+                let registry = Arc::clone(&registry);
+                tokio::task::spawn_blocking(move || {
+                    let mut command = tokio::process::Command::new("sh");
+                    command.args(["-c", "exit 0"]);
+                    crate::subprocess::configure_terminal_subprocess(&mut command);
+                    registry
+                        .start(command, "exit 0", "session", Attach::Terminal)
+                        .map(|_| ())
+                })
+            })
+            .collect();
+        for start in starts {
+            start.await.unwrap().unwrap();
+        }
+        opening.store(false, Ordering::Relaxed);
+        terminal::HOLD_OPEN_MS.store(0, Ordering::Relaxed);
+
+        let mut spawned = 0;
+        let mut leaks = Vec::new();
+        for thread in plain {
+            let (count, seen) = thread.join().unwrap();
+            spawned += count;
+            leaks.extend(seen);
+        }
+        registry.shutdown().await;
+        assert!(spawned >= PLAIN_THREADS, "{spawned}");
+        assert!(
+            leaks.is_empty(),
+            "{} of {spawned} plain children held a terminal descriptor: {leaks:?}",
+            leaks.len()
+        );
     }
 
     #[cfg(unix)]

@@ -233,3 +233,50 @@ async fn tty_needs_background() {
     assert_eq!(refused.is_error, Some(true));
     assert_eq!(result_text(&refused), "tty requires background: true.");
 }
+
+/// Every open descriptor of the probe, `t` marking a terminal.
+const OPEN_FDS: &str = "python3 -c 'import os
+fds = []
+for fd in range(256):
+    try:
+        os.fstat(fd)
+    except OSError:
+        continue
+    fds.append(str(fd) + (\"t\" if os.isatty(fd) else \"\"))
+print(\"fds\", \" \".join(fds))'";
+
+fn fds_line(text: &str) -> String {
+    text.lines()
+        .find(|line| line.starts_with("fds "))
+        .unwrap_or_else(|| panic!("no fds line: {text}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_terminal_job_holds_its_slave_as_0_1_2_and_nothing_else() {
+    let tool = ShellTool::new(false).unwrap();
+    let foreground = result_text(&shell_call(&tool, json!({ "command": OPEN_FDS }), None).await);
+    let piped = result_text(
+        &shell_call(
+            &tool,
+            json!({ "command": OPEN_FDS, "background": true, "timeout_secs": 10 }),
+            None,
+        )
+        .await,
+    );
+    let terminal = result_text(
+        &shell_call(
+            &tool,
+            json!({ "command": OPEN_FDS, "background": true, "tty": true, "timeout_secs": 10 }),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(fds_line(&foreground), "fds 0 1 2", "{foreground}");
+    assert_eq!(fds_line(&piped), "fds 0 1 2", "{piped}");
+    assert_eq!(
+        fds_line(&terminal),
+        "fds 0t 1t 2t",
+        "the slave as stdio, no master, no other kaji descriptor: {terminal}"
+    );
+}
