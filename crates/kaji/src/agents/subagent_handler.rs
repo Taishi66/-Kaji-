@@ -1,7 +1,11 @@
 use crate::{
-    agents::{subagent_task_config::TaskConfig, Agent, AgentConfig, AgentEvent, SessionConfig},
+    agents::{
+        subagent_approval::{self, SubagentAnswer, SubagentApprovalRequest},
+        subagent_task_config::TaskConfig,
+        Agent, AgentConfig, AgentEvent, SessionConfig,
+    },
     conversation::{
-        message::{Message, MessageContent},
+        message::{ActionRequiredData, Message, MessageContent},
         Conversation,
     },
     prompt_template::render_template,
@@ -204,6 +208,7 @@ fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
             .prompt
             .clone()
             .unwrap_or_else(|| "Begin.".to_string());
+        let agent_label = subagent_label(&recipe, &session_id);
 
         let agent = Arc::new(Agent::with_config(config));
 
@@ -251,6 +256,7 @@ fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
                 info!("Recipe activity: {}", activity);
             }
         }
+        let approval_cancel = cancellation_token.clone();
         let session_config = SessionConfig {
             id: session_id.clone(),
             schedule_id: None,
@@ -272,6 +278,32 @@ fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
                 Ok(AgentEvent::Message(msg)) => {
                     if let Some(ref callback) = on_message {
                         callback(&msg);
+                    }
+                    for (call_id, request) in
+                        approval_requests(&msg, &session_id, &task_config, &agent_label)
+                    {
+                        let answer = match &approval_cancel {
+                            Some(token) => tokio::select! {
+                                biased;
+                                _ = token.cancelled() => None,
+                                answer = ask_parent(request) => Some(answer),
+                            },
+                            None => Some(ask_parent(request).await),
+                        };
+                        let answer = answer.unwrap_or(SubagentAnswer {
+                            permission: crate::permission::Permission::Cancel,
+                            note: None,
+                        });
+                        agent
+                            .handle_confirmation_with_note(
+                                call_id,
+                                crate::permission::PermissionConfirmation {
+                                    principal_type: crate::permission::permission_confirmation::PrincipalType::Tool,
+                                    permission: answer.permission,
+                                },
+                                answer.note,
+                            )
+                            .await;
                     }
                     if let Some(ref tx) = notification_tx {
                         for content in &msg.content {
@@ -304,6 +336,75 @@ fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
 
         Ok((conversation, final_output))
     })
+}
+
+/// The delegated agent as the user knows it: the agent or recipe it runs,
+/// else the start of its task.
+fn subagent_label(recipe: &Recipe, session_id: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let title = recipe.title.trim();
+    let title = title.strip_prefix("Agent: ").unwrap_or(title);
+    if !title.is_empty() && !title.eq_ignore_ascii_case("Delegated Task") {
+        return title.to_string();
+    }
+    let task = recipe
+        .prompt
+        .as_deref()
+        .or(recipe.instructions.as_deref())
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if task.is_empty() {
+        session_id.to_string()
+    } else if task.chars().count() > MAX_CHARS {
+        format!("{}…", task.chars().take(MAX_CHARS).collect::<String>())
+    } else {
+        task
+    }
+}
+
+/// The approvals a delegated agent's message asks for, by call id, addressed
+/// to the session that started it.
+fn approval_requests(
+    message: &Message,
+    session_id: &str,
+    task_config: &TaskConfig,
+    agent_label: &str,
+) -> Vec<(String, SubagentApprovalRequest)> {
+    message
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            MessageContent::ActionRequired(action) => match &action.data {
+                ActionRequiredData::ToolConfirmation {
+                    id,
+                    tool_name,
+                    arguments,
+                    prompt,
+                } => Some((
+                    id.clone(),
+                    SubagentApprovalRequest {
+                        id: format!("{session_id}:{id}"),
+                        parent_session_id: task_config.parent_session_id.clone(),
+                        agent: agent_label.to_string(),
+                        tool_name: tool_name.clone(),
+                        arguments: arguments.clone(),
+                        prompt: prompt.clone(),
+                    },
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The parent's answer to `request`, or a denial saying no one could be asked.
+async fn ask_parent(request: SubagentApprovalRequest) -> SubagentAnswer {
+    subagent_approval::ask(request)
+        .await
+        .unwrap_or_else(subagent_approval::no_approver_answer)
 }
 
 async fn build_subagent_prompt(

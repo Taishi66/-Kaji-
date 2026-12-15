@@ -24,7 +24,7 @@ use crate::agents::subagent_handler::{run_subagent_task, SubagentRunParams};
 use crate::agents::subagent_task_config::TaskConfig;
 use crate::agents::{AgentConfig, KajiPlatform};
 use crate::config::permission::PermissionManager;
-use crate::config::{Config, KajiMode};
+use crate::config::Config;
 use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::Recipe;
@@ -177,13 +177,18 @@ impl SubagentRunner {
 #[async_trait]
 impl AgentRunner for SubagentRunner {
     async fn prepare(&self, request: &AgentRunRequest) -> Result<String, String> {
+        let mode = crate::agents::subagent_approval::inherited_mode(
+            &self.session_manager,
+            &request.parent_session_id,
+        )
+        .await;
         let session = self
             .session_manager
             .create_session(
                 request.working_dir.clone(),
                 request.label(),
                 SessionType::SubAgent,
-                KajiMode::Auto,
+                mode,
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -255,13 +260,17 @@ impl AgentRunner for SubagentRunner {
             extensions,
         );
 
-        // Auto comme summon : un sous-agent n'a pas de canal d'approbation
-        // remonté au parent, tout autre mode le bloquerait sur sa confirmation.
+        let mode = self
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|error| error.to_string())?
+            .kaji_mode;
         let agent_config = AgentConfig::new(
             Arc::clone(&self.session_manager),
             PermissionManager::instance(),
             None,
-            KajiMode::Auto,
+            mode,
             true,
             KajiPlatform::KajiCli,
         )

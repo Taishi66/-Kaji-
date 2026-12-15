@@ -500,11 +500,18 @@ impl SummonClient {
         })
     }
 
+    /// The delegated agent's session runs under the mode of the session that
+    /// started it: delegating never widens what runs without asking.
     async fn create_subagent_session(
         &self,
         task_config: &TaskConfig,
         name: String,
     ) -> Result<crate::session::Session, String> {
+        let mode = crate::agents::subagent_approval::inherited_mode(
+            &self.context.session_manager,
+            &task_config.parent_session_id,
+        )
+        .await;
         let session = self
             .context
             .session_manager
@@ -512,7 +519,7 @@ impl SummonClient {
                 task_config.parent_working_dir.clone(),
                 name,
                 SessionType::SubAgent,
-                KajiMode::Auto,
+                mode,
             )
             .await
             .map_err(|e| format!("Failed to create subagent session: {}", e))?;
@@ -528,6 +535,20 @@ impl SummonClient {
         }
 
         Ok(session)
+    }
+
+    /// A delegated agent asks, through its parent's front end, for every call
+    /// `mode` does not allow on its own (`subagent_approval`).
+    fn subagent_config(&self, mode: KajiMode) -> AgentConfig {
+        AgentConfig::new(
+            self.context.session_manager.clone(),
+            crate::config::permission::PermissionManager::instance(),
+            None,
+            mode,
+            true, // disable session naming for subagents
+            crate::agents::KajiPlatform::KajiCli,
+        )
+        .with_use_login_shell_path(self.context.use_login_shell_path)
     }
 
     fn spawn_notification_bridge(
@@ -1281,22 +1302,10 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to build task config: {}", e))?;
 
-        // Subagents must use Auto until get_agent_messages forwards
-        // ActionRequired messages to the parent. Until then, any mode
-        // that requires approval will hang on the subagent's confirmation_rx.
-        let agent_config = AgentConfig::new(
-            self.context.session_manager.clone(),
-            crate::config::permission::PermissionManager::instance(),
-            None,
-            KajiMode::Auto,
-            true, // disable session naming for subagents
-            crate::agents::KajiPlatform::KajiCli,
-        )
-        .with_use_login_shell_path(self.context.use_login_shell_path);
-
         let subagent_session = self
             .create_subagent_session(&task_config, "Delegated task".to_string())
             .await?;
+        let agent_config = self.subagent_config(subagent_session.kaji_mode);
 
         let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel::<ServerNotification>();
         Self::spawn_notification_bridge(
@@ -1837,22 +1846,10 @@ impl SummonClient {
 
         let description = safe_truncate(&Self::get_task_description(&params), TASK_LABEL_BUDGET);
 
-        // Subagents must use Auto until get_agent_messages forwards
-        // ActionRequired messages to the parent. Until then, any mode
-        // that requires approval will hang on the subagent's confirmation_rx.
-        let agent_config = AgentConfig::new(
-            self.context.session_manager.clone(),
-            crate::config::permission::PermissionManager::instance(),
-            None,
-            KajiMode::Auto,
-            true, // disable session naming for subagents
-            crate::agents::KajiPlatform::KajiCli,
-        )
-        .with_use_login_shell_path(self.context.use_login_shell_path);
-
         let subagent_session = self
             .create_subagent_session(&task_config, description.clone())
             .await?;
+        let agent_config = self.subagent_config(subagent_session.kaji_mode);
 
         let task_id = subagent_session.id.clone();
 
@@ -2553,8 +2550,8 @@ You review code."#;
         );
     }
 
-    #[test]
-    fn test_validate_delegate_params_rejects_zero_max_turns() {
+    #[tokio::test]
+    async fn test_validate_delegate_params_rejects_zero_max_turns() {
         let context = create_test_context();
         let client = SummonClient::new(context).unwrap();
 
@@ -2567,8 +2564,8 @@ You review code."#;
         assert_eq!(result, Err("'max_turns' must be at least 1".to_string()));
     }
 
-    #[test]
-    fn test_validate_delegate_params_accepts_positive_max_turns() {
+    #[tokio::test]
+    async fn test_validate_delegate_params_accepts_positive_max_turns() {
         let context = create_test_context();
         let client = SummonClient::new(context).unwrap();
 
@@ -2710,6 +2707,47 @@ You review code."#;
             .unwrap();
 
         assert!(Arc::ptr_eq(&parent_provider, &resolved_provider));
+    }
+
+    /// A delegated agent's session takes the mode of the session that started
+    /// it; it used to be created in auto mode whatever the parent's.
+    #[tokio::test]
+    async fn a_delegated_session_runs_under_its_parent_mode() {
+        let temp_dir = TempDir::new().unwrap();
+        let session_manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().join("data"),
+        ));
+        let client = SummonClient::new(PlatformExtensionContext {
+            extension_manager: None,
+            session_manager: Arc::clone(&session_manager),
+            scheduler: None,
+            session: None,
+            use_login_shell_path: false,
+        })
+        .unwrap();
+        for mode in [KajiMode::Approve, KajiMode::SmartApprove, KajiMode::Chat] {
+            let parent = session_manager
+                .create_session(
+                    temp_dir.path().to_path_buf(),
+                    "parent".to_string(),
+                    SessionType::User,
+                    mode,
+                )
+                .await
+                .unwrap();
+            let task_config = TaskConfig::new(
+                providers::create("openai", Vec::new()).await.unwrap(),
+                kaji_providers::model::ModelConfig::new("test-model"),
+                &parent.id,
+                temp_dir.path(),
+                Vec::new(),
+            );
+            let child = client
+                .create_subagent_session(&task_config, "Delegated task".to_string())
+                .await
+                .unwrap();
+            assert_eq!(child.kaji_mode, mode);
+        }
     }
 
     #[tokio::test]

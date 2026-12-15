@@ -1,0 +1,234 @@
+//! A delegated agent never runs more than the session that started it: under
+//! that session's mode, a call that needs approval is asked of the person
+//! driving the parent, attributed to the agent, or denied when no one can be
+//! asked. Covers both agent loops.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::json;
+
+use super::dummy_api::{DummyApi, ProviderFeatures};
+use crate::agents::subagent_approval::{
+    self, SubagentAnswer, SubagentApprovalRequest, NO_APPROVER_NOTE,
+};
+use crate::agents::subagent_handler::{run_subagent_task, SubagentRunParams};
+use crate::agents::tool_execution::DECLINED_RESPONSE;
+use crate::agents::{AgentConfig, ExtensionConfig, KajiPlatform, TaskConfig};
+use crate::config::permission::{PermissionLevel, PermissionManager};
+use crate::config::KajiMode;
+use crate::permission::Permission;
+use crate::providers::base::Provider;
+use crate::recipe::Recipe;
+use crate::session::{SessionManager, SessionType};
+use kaji_providers::model::ModelConfig;
+
+const TASK: &str = "delegated: write the marker";
+const MARKER: &str = "ran.txt";
+
+struct Outcome {
+    asked: Vec<SubagentApprovalRequest>,
+    ran: bool,
+    output: String,
+}
+
+/// Runs a delegated agent whose model calls `shell` once, under `mode`,
+/// with `answer` given by a front end subscribed for the parent (none when
+/// `answer` is `None`).
+async fn delegated_shell(
+    mode: KajiMode,
+    answer: Option<Permission>,
+    never_allow_shell: bool,
+) -> Result<Outcome> {
+    crate::kaji::isolate_test_memory_dir();
+    let api = Arc::new(DummyApi::start(ProviderFeatures::default()).await);
+    let api_client = kaji_providers::api_client::ApiClient::new_with_tls(
+        api.uri(),
+        kaji_providers::api_client::AuthMethod::NoAuth,
+        None,
+    )?;
+    let provider: Arc<dyn Provider> = Arc::new(
+        kaji_providers::openai::OpenAiProviderBuilder::new(api_client)
+            .name("openai")
+            .build(),
+    );
+    api.on(TASK).call(
+        "shell",
+        json!({ "command": format!("echo marker > {MARKER} && echo subagent-ran-$((1+1))") }),
+    );
+    api.on("subagent-ran-2").reply("the command ran");
+    api.on(DECLINED_RESPONSE).reply("the command was denied");
+    api.on("skipped in kaji chat mode")
+        .reply("the command was skipped");
+    api.on_system("You are the memory curator").reply("[]");
+
+    let root = tempfile::tempdir()?;
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let session_manager = Arc::new(SessionManager::new(root.path().join("data")));
+    let parent = session_manager
+        .create_session(
+            workspace.clone(),
+            "parent".to_string(),
+            SessionType::User,
+            mode,
+        )
+        .await?;
+    let child = session_manager
+        .create_session(
+            workspace.clone(),
+            "Delegated task".to_string(),
+            SessionType::SubAgent,
+            subagent_approval::inherited_mode(&session_manager, &parent.id).await,
+        )
+        .await?;
+    let permissions = Arc::new(PermissionManager::new(root.path().join("permissions")));
+    if never_allow_shell {
+        permissions.update_user_permission("shell", PermissionLevel::NeverAllow);
+    }
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let front_end = answer.map(|permission| {
+        let mut approvals = subagent_approval::subscribe(&parent.id);
+        let asked = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(request) = approvals.recv().await {
+                asked.lock().unwrap().push(request.clone());
+                subagent_approval::answer(
+                    &request.id,
+                    SubagentAnswer {
+                        permission: permission.clone(),
+                        note: None,
+                    },
+                );
+            }
+        })
+    });
+
+    let recipe = Recipe::builder()
+        .title("Agent: review-api")
+        .description("review the api")
+        .instructions("Run what the task says.")
+        .prompt(TASK)
+        .build()
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let task_config = TaskConfig::new(
+        provider,
+        ModelConfig::new(kaji_providers::openai::OPEN_AI_DEFAULT_MODEL)
+            .with_canonical_limits("openai"),
+        &parent.id,
+        &workspace,
+        vec![ExtensionConfig::Platform {
+            name: "developer".to_string(),
+            description: "developer".to_string(),
+            display_name: None,
+            bundled: None,
+            available_tools: vec![],
+        }],
+    )
+    .with_max_turns(Some(3));
+    let output = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_subagent_task(SubagentRunParams {
+            config: AgentConfig::new(
+                Arc::clone(&session_manager),
+                permissions,
+                None,
+                child.kaji_mode,
+                true,
+                KajiPlatform::KajiCli,
+            ),
+            recipe,
+            task_config,
+            return_last_only: true,
+            session_id: child.id.clone(),
+            cancellation_token: None,
+            on_message: None,
+            notification_tx: None,
+        }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the delegated agent never finished: it waits on nobody"))??;
+    if let Some(front_end) = front_end {
+        front_end.abort();
+    }
+    let asked = asked.lock().unwrap().clone();
+    Ok(Outcome {
+        asked,
+        ran: workspace.join(MARKER).exists(),
+        output,
+    })
+}
+
+#[tokio::test]
+async fn approve_mode_asks_the_parent_front_end_for_a_delegated_shell() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            ("KAJI_SHELL_SANDBOX", None),
+        ]);
+        let denied = delegated_shell(KajiMode::Approve, Some(Permission::DenyOnce), false).await?;
+        assert!(
+            !denied.ran,
+            "engine={state_machine:?}: a denied call never runs"
+        );
+        assert_eq!(denied.asked.len(), 1, "engine={state_machine:?}");
+        assert_eq!(denied.asked[0].agent, "review-api");
+        assert_eq!(denied.asked[0].tool_name, "shell");
+        assert!(
+            denied.output.contains("the command was denied"),
+            "engine={state_machine:?}: {}",
+            denied.output
+        );
+
+        let allowed =
+            delegated_shell(KajiMode::Approve, Some(Permission::AllowOnce), false).await?;
+        assert!(
+            allowed.ran,
+            "engine={state_machine:?}: the approved call ran"
+        );
+        assert_eq!(allowed.asked.len(), 1, "engine={state_machine:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_no_one_to_ask_a_delegated_call_is_denied_with_the_reason() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            ("KAJI_SHELL_SANDBOX", None),
+        ]);
+        let outcome = delegated_shell(KajiMode::Approve, None, false).await?;
+        assert!(!outcome.ran, "engine={state_machine:?}");
+        assert!(
+            outcome.output.contains("the command was denied"),
+            "engine={state_machine:?}: {}",
+            outcome.output
+        );
+    }
+    assert!(NO_APPROVER_NOTE.contains("never gets more rights than its parent session"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn never_allow_and_chat_mode_hold_inside_a_delegated_agent() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            ("KAJI_SHELL_SANDBOX", None),
+        ]);
+        let never = delegated_shell(KajiMode::Auto, Some(Permission::AllowOnce), true).await?;
+        assert!(!never.ran, "engine={state_machine:?}: never_allow holds");
+        assert!(never.asked.is_empty(), "engine={state_machine:?}");
+
+        let chat = delegated_shell(KajiMode::Chat, Some(Permission::AllowOnce), false).await?;
+        assert!(
+            !chat.ran,
+            "engine={state_machine:?}: chat mode runs no tool"
+        );
+        assert!(chat.asked.is_empty(), "engine={state_machine:?}");
+    }
+    Ok(())
+}

@@ -19,6 +19,7 @@ pub mod retry;
 mod schedule_tool;
 pub mod state_machine;
 pub mod subagent_execution_tool;
+pub mod subagent_approval;
 pub(crate) mod subagent_handler;
 pub(crate) mod subagent_task_config;
 mod tool_confirmation_router;
