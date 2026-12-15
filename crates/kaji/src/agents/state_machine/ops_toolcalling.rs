@@ -15,8 +15,8 @@ use crate::agents::state_machine::operation::{
 };
 use crate::agents::state_machine::ops_tool_approval::request_executable;
 use crate::agents::tool_execution::{
-    tool_stream, ToolCallResult, ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE,
-    DECLINED_RESPONSE, INTERRUPTED_RESPONSE,
+    interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult, ToolStreamItem,
+    CHAT_MODE_TOOL_SKIPPED_RESPONSE, DECLINED_RESPONSE,
 };
 use crate::agents::AgentEvent;
 use crate::config::KajiMode;
@@ -862,6 +862,8 @@ impl Operation for ToolExecutionOperation<'_> {
         let mut response = Message::user();
         let mut effects = Vec::new();
         let mut outputs: HashMap<String, ToolResult<CallToolResult>> = HashMap::new();
+        let cut_off = tool_results_cut_off(emit.cancel_token().clone());
+        tokio::pin!(cut_off);
 
         loop {
             tokio::select! {
@@ -896,7 +898,7 @@ impl Operation for ToolExecutionOperation<'_> {
                         }
                     }
                 },
-                _ = emit.cancelled() => break,
+                () = &mut cut_off => break,
             }
         }
 
@@ -905,13 +907,9 @@ impl Operation for ToolExecutionOperation<'_> {
         // mais la conversation persistée devient rejouable.
         for (request, disposition) in &pending {
             let result = match disposition {
-                ToolDisposition::Execute => {
-                    outputs.remove(request.id.as_str()).unwrap_or_else(|| {
-                        Ok(CallToolResult::error(vec![ContentBlock::text(
-                            INTERRUPTED_RESPONSE,
-                        )]))
-                    })
-                }
+                ToolDisposition::Execute => outputs
+                    .remove(request.id.as_str())
+                    .unwrap_or_else(interrupted_tool_result),
                 ToolDisposition::Decline => Ok(CallToolResult::error(vec![ContentBlock::text(
                     DECLINED_RESPONSE,
                 )])),

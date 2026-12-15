@@ -14,8 +14,8 @@ use super::gen_ai_telemetry;
 use super::mcp_client::{KajiMcpHostInfo, SubagentTaskSnapshot};
 use super::tool_confirmation_router::ToolConfirmationRouter;
 use super::tool_execution::{
-    tool_stream, ToolCallResult, ToolStream, ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE,
-    DECLINED_RESPONSE,
+    interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult, ToolStream,
+    ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE, DECLINED_RESPONSE,
 };
 use crate::action_required_manager::ElicitationOutcome;
 use crate::agents::extension::{ExtensionConfig, ExtensionResult, ToolInfo};
@@ -3855,6 +3855,10 @@ impl Agent {
                                         }
                                     }
 
+                                    let dispatched: Vec<String> = tool_futures
+                                        .iter()
+                                        .map(|(request_id, _)| request_id.clone())
+                                        .collect();
                                     let with_id = tool_futures
                                         .into_iter()
                                         .map(|(request_id, stream)| {
@@ -3864,12 +3868,10 @@ impl Agent {
 
                                     let mut combined = stream::select_all(with_id);
                                     let mut all_install_successful = true;
+                                    let cut_off = tool_results_cut_off(cancel_token.clone().unwrap_or_default());
+                                    tokio::pin!(cut_off);
 
                                     loop {
-                                        if is_token_cancelled(&cancel_token) {
-                                            break;
-                                        }
-
                                         tokio::select! {
                                             biased;
 
@@ -3921,7 +3923,19 @@ impl Agent {
                                                 }
                                             }
 
-                                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                                            () = &mut cut_off => break,
+                                        }
+                                    }
+
+                                    for request_id in dispatched {
+                                        if let Some(response) = request_to_response_map.get_mut(&request_id) {
+                                            let answered = response.content.iter().any(|content| {
+                                                matches!(content, MessageContent::ToolResponse(r) if r.id == request_id)
+                                            });
+                                            if !answered {
+                                                let metadata = request_metadata.get(&request_id).and_then(|m| m.as_ref());
+                                                response.add_tool_response_with_metadata(request_id, interrupted_tool_result(), metadata);
+                                            }
                                         }
                                     }
 

@@ -180,6 +180,23 @@ where
 
 pub const INTERRUPTED_RESPONSE: &str = "Tool call was interrupted before completing";
 
+/// A cancel reaches the running tools through their own token: they stop their
+/// work (a shell kills its process group) and still report what they did before
+/// the cut. Both agent loops keep driving the tool futures this long after the
+/// cancel so that report and the cleanup are not dropped with the futures.
+const TOOL_RESULTS_AFTER_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub(crate) async fn tool_results_cut_off(cancel: CancellationToken) {
+    cancel.cancelled().await;
+    tokio::time::sleep(TOOL_RESULTS_AFTER_CANCEL_WAIT).await;
+}
+
+pub(crate) fn interrupted_tool_result() -> ToolResult<CallToolResult> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(
+        INTERRUPTED_RESPONSE,
+    )]))
+}
+
 pub const DECLINED_RESPONSE: &str = "The user has declined to run this tool. \
     DO NOT attempt to call this tool again. \
     If there are no alternative methods to proceed, clearly explain the situation and STOP.";

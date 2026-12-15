@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use kaji::agents::{Agent, AgentConfig, ExtensionConfig, KajiPlatform, SessionConfig};
+use kaji::agents::{Agent, AgentConfig, AgentEvent, ExtensionConfig, KajiPlatform, SessionConfig};
 use kaji::config::permission::PermissionManager;
 use kaji::config::KajiMode;
 use kaji::conversation::message::{Message, MessageContent};
@@ -23,6 +23,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 const CALL_ID: &str = "slow-shell";
+const SLOW_COMMAND: &str = "echo $$ > slow.pid; echo started; exec sleep 30";
 
 struct SlowShellProvider {
     calls: AtomicUsize,
@@ -46,7 +47,7 @@ impl Provider for SlowShellProvider {
             Message::assistant().with_tool_request(
                 CALL_ID,
                 Ok(CallToolRequestParams::new("shell")
-                    .with_arguments(object!({ "command": "sleep 30" }))),
+                    .with_arguments(object!({ "command": SLOW_COMMAND }))),
             )
         } else {
             *self.seen.lock().unwrap() = messages.to_vec();
@@ -85,6 +86,7 @@ fn tool_response_text(messages: &[Message]) -> Option<String> {
 }
 
 async fn drain(agent: &Agent, session_id: &str, text: &str, cancel: Option<CancellationToken>) {
+    let cancel_on_output = cancel.clone();
     let stream = agent
         .reply(
             Message::user().with_text(text),
@@ -101,7 +103,13 @@ async fn drain(agent: &Agent, session_id: &str, text: &str, cancel: Option<Cance
     tokio::pin!(stream);
     tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(event) = stream.next().await {
-            event.unwrap();
+            if let (AgentEvent::McpNotification((id, _)), Some(cancel)) =
+                (event.unwrap(), &cancel_on_output)
+            {
+                if id == CALL_ID {
+                    cancel.cancel();
+                }
+            }
         }
     })
     .await
@@ -121,7 +129,7 @@ async fn assert_cancelled_shell_is_reported_as_interrupted(engine: Option<&str>)
     std::fs::create_dir(&workspace).unwrap();
     let session = sessions
         .create_session(
-            workspace,
+            workspace.clone(),
             "shell cancellation".into(),
             SessionType::User,
             KajiMode::Auto,
@@ -161,12 +169,31 @@ async fn assert_cancelled_shell_is_reported_as_interrupted(engine: Option<&str>)
         .unwrap();
 
     let cancel = CancellationToken::new();
-    let trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        trigger.cancel();
-    });
-    drain(&agent, &session.id, "run the slow command", Some(cancel)).await;
+    drain(
+        &agent,
+        &session.id,
+        "run the slow command",
+        Some(cancel.clone()),
+    )
+    .await;
+    assert!(
+        cancel.is_cancelled(),
+        "engine {engine:?}: the command never streamed its first line"
+    );
+    let pid = std::fs::read_to_string(workspace.join("slow.pid")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("engine {engine:?}: the cancelled command is still running"));
     drain(&agent, &session.id, "what happened?", None).await;
 
     let text = tool_response_text(&provider.seen.lock().unwrap())
