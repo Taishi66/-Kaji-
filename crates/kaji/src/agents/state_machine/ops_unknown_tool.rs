@@ -59,7 +59,9 @@ impl Operation for UnknownToolOperation {
                     ))])),
                     false,
                 ),
-                ToolDisposition::Execute | ToolDisposition::Decline => request
+                ToolDisposition::Execute
+                | ToolDisposition::Decline
+                | ToolDisposition::Refuse(_) => request
                     .tool_call
                     .as_ref()
                     .map(|tool_call| {

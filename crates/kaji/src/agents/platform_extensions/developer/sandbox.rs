@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+pub mod inspector;
 #[cfg(target_os = "linux")]
 mod linux;
 mod policy;

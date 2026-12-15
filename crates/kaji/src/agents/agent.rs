@@ -24,6 +24,9 @@ use crate::agents::extension_manager::{
     get_parameter_names, ExtensionManager, ExtensionManagerCapabilities,
 };
 use crate::agents::final_output_tool::{FINAL_OUTPUT_CONTINUATION_MESSAGE, FINAL_OUTPUT_TOOL_NAME};
+use crate::agents::platform_extensions::developer::sandbox::inspector::{
+    sandbox_refusal_of, SandboxInspector,
+};
 use crate::agents::platform_extensions::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
 use crate::agents::prompt_manager::PromptManager;
 use crate::agents::reply_parts::named_by;
@@ -702,18 +705,19 @@ impl Agent {
         let inspection_session_manager = Arc::clone(&config.session_manager);
         let permission_manager = Arc::clone(&config.permission_manager);
         let use_login_shell_path = config.resolve_use_login_shell_path();
+        let extension_manager = Arc::new(ExtensionManager::new(
+            provider.clone(),
+            session_manager,
+            scheduler,
+            client_name,
+            capabilities,
+            use_login_shell_path,
+        ));
         Self {
             provider: provider.clone(),
             config,
             current_kaji_mode: Mutex::new(initial_mode),
-            extension_manager: Arc::new(ExtensionManager::new(
-                provider.clone(),
-                session_manager,
-                scheduler,
-                client_name,
-                capabilities,
-                use_login_shell_path,
-            )),
+            extension_manager: Arc::clone(&extension_manager),
             final_output_tool: Arc::new(Mutex::new(None)),
             frontend_extensions: Mutex::new(HashMap::new()),
             frontend_tools: Mutex::new(HashMap::new()),
@@ -729,6 +733,7 @@ impl Agent {
                 permission_manager,
                 provider.clone(),
                 inspection_session_manager,
+                extension_manager,
             ),
             hook_manager: crate::hooks::HookManager::load(
                 project_root_from_cwd().as_deref(),
@@ -1341,8 +1346,15 @@ impl Agent {
         permission_manager: Arc<PermissionManager>,
         provider: SharedProvider,
         session_manager: Arc<SessionManager>,
+        extension_manager: Arc<ExtensionManager>,
     ) -> ToolInspectionManager {
         let mut tool_inspection_manager = ToolInspectionManager::new();
+
+        // A call the workspace sandbox refuses is refused before any approval is asked
+        tool_inspection_manager.add_inspector(Box::new(SandboxInspector::new(
+            extension_manager,
+            session_manager.clone(),
+        )));
 
         // Add security inspector (highest priority - runs first)
         tool_inspection_manager.add_inspector(Box::new(SecurityInspector::new()));
@@ -1514,6 +1526,7 @@ impl Agent {
     async fn handle_approved_and_denied_tools(
         &self,
         permission_check_result: &PermissionCheckResult,
+        inspection_results: &[crate::tool_inspection::InspectionResult],
         request_to_response_map: &mut HashMap<String, Message>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         session: &Session,
@@ -1554,21 +1567,34 @@ impl Agent {
             }
         }
 
-        Self::handle_denied_tools(permission_check_result, request_to_response_map);
+        Self::handle_denied_tools(
+            permission_check_result,
+            inspection_results,
+            request_to_response_map,
+        );
         Ok(tool_futures)
     }
 
     fn handle_denied_tools(
         permission_check_result: &PermissionCheckResult,
+        inspection_results: &[crate::tool_inspection::InspectionResult],
         request_to_response_map: &mut HashMap<String, Message>,
     ) {
         for request in &permission_check_result.denied {
             if let Some(response) = request_to_response_map.get_mut(&request.id) {
-                response.add_tool_response_with_metadata(
-                    request.id.clone(),
-                    Ok(CallToolResult::error(vec![
+                let result = match sandbox_refusal_of(&request.id, inspection_results) {
+                    Some(refusal) => Err(ErrorData::new(
+                        ErrorCode::INVALID_REQUEST,
+                        refusal.to_string(),
+                        None,
+                    )),
+                    None => Ok(CallToolResult::error(vec![
                         rmcp::model::ContentBlock::text(DECLINED_RESPONSE),
                     ])),
+                };
+                response.add_tool_response_with_metadata(
+                    request.id.clone(),
+                    result,
                     request.metadata.as_ref(),
                 );
             }
@@ -3917,6 +3943,7 @@ impl Agent {
 
                                     let mut tool_futures = self.handle_approved_and_denied_tools(
                                         &permission_check_result,
+                                        &inspection_results,
                                         &mut request_to_response_map,
                                         cancel_token.clone(),
                                         &session,

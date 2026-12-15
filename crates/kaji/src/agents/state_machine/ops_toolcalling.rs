@@ -13,7 +13,9 @@ use crate::agents::state_machine::operation::{
     applied, messages_since_kickoff, not_applicable, yielded_with, Emitter, Operation,
     OperationResult, SlashCommand, StateEffect,
 };
-use crate::agents::state_machine::ops_tool_approval::request_executable;
+use crate::agents::state_machine::ops_tool_approval::{
+    request_executable, request_sandbox_refusal,
+};
 use crate::agents::tool_execution::{
     interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult, ToolStreamItem,
     CHAT_MODE_TOOL_SKIPPED_RESPONSE, DECLINED_RESPONSE,
@@ -633,6 +635,9 @@ pub(super) fn pending_tool_requests(messages: &[Message]) -> Vec<(ToolRequest, T
                             ToolDisposition::ParseError(parse_error.to_string()),
                         ));
                     }
+                    if let Some(refusal) = request_sandbox_refusal(req) {
+                        return Some((req.clone(), ToolDisposition::Refuse(refusal)));
+                    }
                     match request_executable(req).unwrap_or(true) {
                         true => Some((req.clone(), ToolDisposition::Execute)),
                         false => {
@@ -656,6 +661,8 @@ pub(super) fn pending_tool_requests(messages: &[Message]) -> Vec<(ToolRequest, T
 pub(super) enum ToolDisposition {
     Execute,
     Decline,
+    /// Refused by the workspace sandbox before anyone was asked to approve it.
+    Refuse(String),
     ParseError(String),
 }
 
@@ -934,6 +941,11 @@ impl Operation for ToolExecutionOperation<'_> {
                 ToolDisposition::Decline => Ok(CallToolResult::error(vec![ContentBlock::text(
                     DECLINED_RESPONSE,
                 )])),
+                ToolDisposition::Refuse(refusal) => Err(rmcp::model::ErrorData::new(
+                    rmcp::model::ErrorCode::INVALID_REQUEST,
+                    refusal.clone(),
+                    None,
+                )),
                 ToolDisposition::ParseError(parse_error) => {
                     Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                         "The tool call could not be parsed: {parse_error}. \

@@ -349,6 +349,9 @@ impl Operation for SkillOperation {
                 ToolDisposition::Decline => {
                     CallToolResult::error(vec![ContentBlock::text(DECLINED_RESPONSE)])
                 }
+                ToolDisposition::Refuse(refusal) => {
+                    CallToolResult::error(vec![ContentBlock::text(refusal)])
+                }
                 ToolDisposition::ParseError(error) => {
                     CallToolResult::error(vec![ContentBlock::text(format!(
                         "The tool call could not be parsed: {error}. Correct the arguments and try again."

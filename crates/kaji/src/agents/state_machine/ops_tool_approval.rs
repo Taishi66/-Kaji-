@@ -6,6 +6,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use rmcp::model::JsonObject;
 
+use crate::agents::platform_extensions::developer::sandbox::inspector::sandbox_refusal_of;
 use crate::agents::state_machine::operation::{
     applied, messages_since_kickoff, not_applicable, Emitter, Operation, OperationResult,
     StateEffect,
@@ -23,6 +24,8 @@ use crate::tool_inspection::{
 use tokio::sync::Mutex;
 
 pub const TOOL_EXECUTABLE_KEY: &str = "kaji.executable";
+/// The workspace sandbox's refusal of a request, returned as its result.
+pub const TOOL_SANDBOX_REFUSAL_KEY: &str = "kaji.sandbox_refusal";
 
 pub struct ToolApprovalOperation<'a> {
     kaji_mode: &'a Mutex<KajiMode>,
@@ -159,7 +162,16 @@ impl Operation for ToolApprovalOperation<'_> {
             }
 
             for request in permission_check_result.denied {
-                effects.push(mark_executable(&request.id, false));
+                effects.push(match sandbox_refusal_of(&request.id, &inspection_results) {
+                    Some(refusal) => StateEffect::PatchToolRequestMeta {
+                        tool_call_id: request.id.clone(),
+                        patch: serde_json::json!({
+                            TOOL_EXECUTABLE_KEY: false,
+                            TOOL_SANDBOX_REFUSAL_KEY: refusal,
+                        }),
+                    },
+                    None => mark_executable(&request.id, false),
+                });
             }
 
             for request in permission_check_result.needs_approval {
@@ -349,6 +361,15 @@ impl ApprovalState {
             })
             .collect()
     }
+}
+
+pub fn request_sandbox_refusal(request: &ToolRequest) -> Option<String> {
+    request
+        .tool_meta
+        .as_ref()
+        .and_then(|meta| meta.get(TOOL_SANDBOX_REFUSAL_KEY))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
 }
 
 pub fn request_executable(request: &ToolRequest) -> Option<bool> {

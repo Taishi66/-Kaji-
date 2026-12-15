@@ -13,7 +13,7 @@ use rmcp::transport::{
     ConfigureCommandExt, DynamicTransportError, StreamableHttpClientTransport, TokioChildProcess,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2001,6 +2001,24 @@ impl ExtensionManager {
                 Err(error)
             }
         }
+    }
+
+    /// The refusal [`Self::dispatch_tool_call`] would give this call under the
+    /// workspace sandbox, so it can be refused before anyone is asked to
+    /// approve it.
+    pub(crate) async fn sandbox_refusal(
+        &self,
+        session_id: &str,
+        tool_call: &CallToolRequestParams,
+        working_dir: Option<&Path>,
+    ) -> Option<String> {
+        let resolved = self.resolve_tool(session_id, &tool_call.name).await.ok()?;
+        crate::agents::platform_extensions::developer::sandbox::tool_call_refusal(
+            &resolved.extension_name,
+            &resolved.actual_tool_name,
+            tool_call.arguments.as_ref(),
+            working_dir,
+        )
     }
 
     async fn dispatch_tool_call_inner(
