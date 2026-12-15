@@ -25,7 +25,7 @@ use crate::workflow::events::{
 };
 use crate::workflow::executor::{PauseVerdict, WorkflowExecutor};
 use crate::workflow::gate::{GateDecision, GateVerdict, ReplayGates};
-use crate::workflow::runner::{AgentRunRequest, AgentRunner, ReplayRunner};
+use crate::workflow::runner::{AgentRunRequest, AgentRunner, ReplayRunner, SubagentRunner};
 use crate::workflow::state::{
     AgentState, BudgetLimit, FailureCause, StageState, WorkflowOutcome, WorkflowState,
 };
@@ -2371,4 +2371,41 @@ async fn a_replay_session_is_not_listed_as_a_run_of_its_own() {
             .is_some(),
         "le rejeu reste inspectable par son identifiant"
     );
+}
+
+/// A workflow agent runs under its parent's mode as it was when the agent
+/// was prepared; a parent that relaxes afterwards does not widen it. The
+/// mode reaches the agent itself, not only its session.
+#[tokio::test]
+async fn a_workflow_agent_is_configured_under_its_parent_mode() {
+    let fixture = Fixture::new().await;
+    fixture
+        .session_manager
+        .update(&fixture.session_id)
+        .kaji_mode(KajiMode::Approve)
+        .apply()
+        .await
+        .unwrap();
+    let runner = SubagentRunner::new(Arc::clone(&fixture.session_manager));
+    let request = AgentRunRequest {
+        stage: "revue".to_string(),
+        agent: "scan".to_string(),
+        source: AgentSource::Prompt("scanne".to_string()),
+        model: None,
+        inputs: BTreeMap::new(),
+        recipe: None,
+        parent_session_id: fixture.session_id.clone(),
+        working_dir: fixture.working_dir.clone(),
+    };
+    let child = runner.prepare(&request).await.unwrap();
+    fixture
+        .session_manager
+        .update(&fixture.session_id)
+        .kaji_mode(KajiMode::Auto)
+        .apply()
+        .await
+        .unwrap();
+
+    let config = runner.agent_config(&child).await.unwrap();
+    assert_eq!(config.kaji_mode, KajiMode::Approve);
 }

@@ -22,8 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::subagent_handler::{run_subagent_task, SubagentRunParams};
 use crate::agents::subagent_task_config::TaskConfig;
-use crate::agents::{AgentConfig, KajiPlatform};
-use crate::config::permission::PermissionManager;
+use crate::agents::AgentConfig;
 use crate::config::Config;
 use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
@@ -174,6 +173,23 @@ impl SubagentRunner {
     }
 }
 
+impl SubagentRunner {
+    /// The configuration of the agent `prepare` made a session for: under
+    /// that session's mode, its parent's when it was created.
+    pub(crate) async fn agent_config(&self, session_id: &str) -> Result<AgentConfig, String> {
+        let session = self
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(crate::agents::subagent_approval::delegate_agent_config(
+            Arc::clone(&self.session_manager),
+            &session,
+            self.use_login_shell_path,
+        ))
+    }
+}
+
 #[async_trait]
 impl AgentRunner for SubagentRunner {
     async fn prepare(&self, request: &AgentRunRequest) -> Result<String, String> {
@@ -260,21 +276,7 @@ impl AgentRunner for SubagentRunner {
             extensions,
         );
 
-        let mode = self
-            .session_manager
-            .get_session(session_id, false)
-            .await
-            .map_err(|error| error.to_string())?
-            .kaji_mode;
-        let agent_config = AgentConfig::new(
-            Arc::clone(&self.session_manager),
-            PermissionManager::instance(),
-            None,
-            mode,
-            true,
-            KajiPlatform::KajiCli,
-        )
-        .with_use_login_shell_path(self.use_login_shell_path);
+        let agent_config = self.agent_config(session_id).await?;
 
         run_subagent_task(SubagentRunParams {
             config: agent_config,

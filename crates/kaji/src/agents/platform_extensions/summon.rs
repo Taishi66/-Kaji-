@@ -5,7 +5,7 @@ use crate::agents::subagent_task_config::{TaskConfig, DEFAULT_SUBAGENT_MAX_TURNS
 use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::AgentConfig;
 use crate::config::paths::Paths;
-use crate::config::{Config, KajiMode};
+use crate::config::Config;
 use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::local_recipes::load_local_recipe_file;
@@ -537,18 +537,22 @@ impl SummonClient {
         Ok(session)
     }
 
-    /// A delegated agent asks, through its parent's front end, for every call
-    /// `mode` does not allow on its own (`subagent_approval`).
-    fn subagent_config(&self, mode: KajiMode) -> AgentConfig {
-        AgentConfig::new(
+    /// The delegated agent's session and the configuration of its `Agent`,
+    /// both under the mode of the session that started it. A delegated agent
+    /// asks, through its parent's front end, for every call that mode does
+    /// not allow on its own (`subagent_approval`).
+    async fn start_subagent(
+        &self,
+        task_config: &TaskConfig,
+        name: String,
+    ) -> Result<(crate::session::Session, AgentConfig), String> {
+        let session = self.create_subagent_session(task_config, name).await?;
+        let config = crate::agents::subagent_approval::delegate_agent_config(
             self.context.session_manager.clone(),
-            crate::config::permission::PermissionManager::instance(),
-            None,
-            mode,
-            true, // disable session naming for subagents
-            crate::agents::KajiPlatform::KajiCli,
-        )
-        .with_use_login_shell_path(self.context.use_login_shell_path)
+            &session,
+            self.context.use_login_shell_path,
+        );
+        Ok((session, config))
     }
 
     fn spawn_notification_bridge(
@@ -1302,10 +1306,9 @@ impl SummonClient {
             .await
             .map_err(|e| format!("Failed to build task config: {}", e))?;
 
-        let subagent_session = self
-            .create_subagent_session(&task_config, "Delegated task".to_string())
+        let (subagent_session, agent_config) = self
+            .start_subagent(&task_config, "Delegated task".to_string())
             .await?;
-        let agent_config = self.subagent_config(subagent_session.kaji_mode);
 
         let (notif_tx, notif_rx) = tokio::sync::mpsc::unbounded_channel::<ServerNotification>();
         Self::spawn_notification_bridge(
@@ -1846,10 +1849,9 @@ impl SummonClient {
 
         let description = safe_truncate(&Self::get_task_description(&params), TASK_LABEL_BUDGET);
 
-        let subagent_session = self
-            .create_subagent_session(&task_config, description.clone())
+        let (subagent_session, agent_config) = self
+            .start_subagent(&task_config, description.clone())
             .await?;
-        let agent_config = self.subagent_config(subagent_session.kaji_mode);
 
         let task_id = subagent_session.id.clone();
 
@@ -2135,6 +2137,7 @@ fn resolve_working_dir(parent_dir: &Path, requested: &str) -> Result<PathBuf, an
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::KajiMode;
     use serial_test::serial;
     use std::collections::{HashMap, HashSet};
     use std::fs;
@@ -2742,11 +2745,21 @@ You review code."#;
                 temp_dir.path(),
                 Vec::new(),
             );
-            let child = client
-                .create_subagent_session(&task_config, "Delegated task".to_string())
+            let (child, config) = client
+                .start_subagent(&task_config, "Delegated task".to_string())
                 .await
                 .unwrap();
             assert_eq!(child.kaji_mode, mode);
+            assert_eq!(
+                config.kaji_mode, mode,
+                "the delegated agent itself runs under its parent's mode, not only its session"
+            );
+            let stored = session_manager.get_session(&child.id, false).await.unwrap();
+            assert_eq!(
+                stored.parent_session_id.as_deref(),
+                Some(parent.id.as_str()),
+                "the delegated agent follows this parent's mode while it runs"
+            );
         }
     }
 
