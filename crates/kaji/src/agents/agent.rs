@@ -28,7 +28,7 @@ use crate::agents::prompt_manager::PromptManager;
 use crate::agents::reply_parts::named_by;
 use crate::agents::retry::{RetryManager, RetryResult};
 use crate::agents::state_machine::{
-    BangShellOperation, CompactionOperation, DoctorOperation, Emitter, ExitOnErrorOperation,
+    event_stream, BangShellOperation, CompactionOperation, DoctorOperation, ExitOnErrorOperation,
     InferenceRunner, MaxTurnsOperation, Operation, ProjectOperation, RecipeOperation,
     RetryOperation, SkillOperation, SlashCommandOperation, StateMachine, SteerOperation,
     SteerQueue, Step, StopHookOperation, ToolApprovalOperation, ToolExecutionOperation,
@@ -2453,27 +2453,12 @@ impl Agent {
         let reply_span = tracing::Span::current();
 
         Ok(Box::pin(
-            async_stream::try_stream! {
-                let (tx, mut rx) = mpsc::channel::<AgentEvent>(32);
-                let emit = Emitter::new(tx, cancel.clone(), self.idgen.clone());
-                let result = {
-                    let run = machine.run(session_manager.as_ref(), &session_id, &emit);
-                    tokio::pin!(run);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(event) = rx.recv() => yield event,
-                            result = &mut run => break result,
-                        }
-                    }
-                };
-                result?;
-                // Without this the drain below never ends: `run` only borrows the emitter.
-                drop(emit);
-                while let Some(event) = rx.recv().await {
-                    yield event;
-                }
-            }
+            event_stream(cancel, self.idgen.clone(), move |emit| async move {
+                machine
+                    .run(session_manager.as_ref(), &session_id, &emit)
+                    .await
+                    .map(drop)
+            })
             .instrument(reply_span),
         ))
     }

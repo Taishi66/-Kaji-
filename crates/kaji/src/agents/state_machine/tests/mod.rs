@@ -13,6 +13,7 @@ mod condense_lifecycle;
 #[cfg(feature = "connectors")]
 mod connector_write_lifecycle;
 mod dummy_api;
+mod event_stream;
 mod hooks_lifecycle;
 mod memory_lifecycle;
 mod pipeline;

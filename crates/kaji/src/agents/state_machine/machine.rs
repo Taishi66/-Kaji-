@@ -1,6 +1,8 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use futures::Stream;
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::operation::{
@@ -13,6 +15,44 @@ use crate::conversation::message::Message;
 use crate::hooks::HookManager;
 use crate::replay::idgen::{default_idgen, IdGen};
 use crate::session::{Session, SessionManager};
+
+/// Streams the events `run` emits, then its error if it fails.
+///
+/// The consumer of this stream drives `run`: while it handles an event, `run`
+/// stays wherever it was suspended. Each `emit` therefore waits until the
+/// stream has taken its event, so the consumer only ever sees one while `run`
+/// is parked at that `emit`, never midway through an effect. Otherwise a
+/// consumer that writes to the session store (the event-log envelope of
+/// `Agent::reply` does, for every event) can wait on the SQLite write lock of a
+/// transaction `run` left open, which only `run` can commit: the turn freezes
+/// for the store's busy timeout and the event never reaches the log.
+pub(crate) fn event_stream<'a, Run, Fut>(
+    cancel: CancellationToken,
+    idgen: Arc<dyn IdGen>,
+    run: Run,
+) -> impl Stream<Item = Result<AgentEvent>> + Send + 'a
+where
+    Run: FnOnce(Emitter) -> Fut + Send + 'a,
+    Fut: Future<Output = Result<()>> + Send + 'a,
+{
+    async_stream::try_stream! {
+        let (emit, mut rx) = Emitter::awaiting_receipt(cancel, idgen);
+        let mut run = Box::pin(run(emit));
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some(event) = rx.recv() => yield event,
+                result = &mut run => break result,
+            }
+        };
+        // An `emit` cancelled before its receipt can leave one event behind.
+        drop(run);
+        while let Some(event) = rx.recv().await {
+            yield event;
+        }
+        result?;
+    }
+}
 
 pub enum Step<'a> {
     Operation(Arc<dyn Operation + 'a>),

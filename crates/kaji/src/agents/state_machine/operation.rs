@@ -264,6 +264,7 @@ pub struct Emitter {
     tx: mpsc::Sender<AgentEvent>,
     cancel: CancellationToken,
     idgen: Arc<dyn IdGen>,
+    await_receipt: bool,
 }
 
 impl Emitter {
@@ -272,11 +273,32 @@ impl Emitter {
         cancel: CancellationToken,
         idgen: Arc<dyn IdGen>,
     ) -> Self {
-        Self { tx, cancel, idgen }
+        Self {
+            tx,
+            cancel,
+            idgen,
+            await_receipt: false,
+        }
+    }
+
+    /// An emitter whose `emit` returns only once the receiver has taken the
+    /// event: the channel holds a single event, so a free slot is the receipt.
+    pub(crate) fn awaiting_receipt(
+        cancel: CancellationToken,
+        idgen: Arc<dyn IdGen>,
+    ) -> (Self, mpsc::Receiver<AgentEvent>) {
+        let (tx, rx) = mpsc::channel(1);
+        let emitter = Self {
+            await_receipt: true,
+            ..Self::new(tx, cancel, idgen)
+        };
+        (emitter, rx)
     }
 
     pub async fn emit(&self, event: AgentEvent) {
-        let _ = self.tx.send(event).await;
+        if self.tx.send(event).await.is_ok() && self.await_receipt {
+            let _ = self.tx.reserve().await;
+        }
     }
 
     /// Nomme le message avec l'`IdGen` du tour, comme
