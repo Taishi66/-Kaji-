@@ -1,0 +1,492 @@
+//! The `/help` overlay: every command from the one command table, grouped,
+//! then the keys, text selection on Linux and macOS, and the status bar.
+
+use crate::tui::app::{find_command, App, CommandGroup, COMMANDS};
+use crate::tui::chrome;
+use crate::tui::{gitstatus, theme};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::Frame;
+use std::cell::Cell;
+
+pub const PAGE: isize = 10;
+const MAX_WIDTH: u16 = 110;
+const MIN_WIDTH: u16 = 30;
+/// Past this a key column would squeeze the descriptions; longer keys wrap.
+const KEY_COLUMN_MAX: usize = 22;
+
+#[derive(Debug, Default)]
+pub struct HelpView {
+    pub scroll: usize,
+    /// Written by the draw: how far the text can scroll at this size.
+    pub max_scroll: Cell<usize>,
+}
+
+impl HelpView {
+    pub fn scroll_by(&mut self, rows: isize) {
+        let max = self.max_scroll.get();
+        self.scroll = self.scroll.min(max).saturating_add_signed(rows).min(max);
+    }
+}
+
+pub struct Section {
+    pub title: &'static str,
+    pub rows: Vec<(String, String)>,
+}
+
+/// What the two status-bar rows show ([`crate::tui::statusbar`]).
+pub const STATUS_BAR_LEGEND: &[(&str, &str)] = &[
+    (
+        "top row",
+        "mode seal · project and Git branch · activity (agents, running tool)",
+    ),
+    ("model", "the model answering"),
+    (
+        "ctx",
+        "share of the context budget in use (… while refreshing)",
+    ),
+    ("$", "session cost · $? unknown · ≥$ some calls unpriced"),
+    ("last in/out", "tokens of the last model call (cache share)"),
+    ("ttfb", "time to the first token of the last call"),
+    (
+        "tool · agents · procs",
+        "the running tool, live agents, background processes",
+    ),
+];
+
+fn command_rows(group: CommandGroup) -> Vec<(String, String)> {
+    COMMANDS
+        .iter()
+        .filter(|command| command.group == group)
+        .map(|command| {
+            let desc = if command.aliases.is_empty() {
+                command.desc.to_string()
+            } else {
+                format!("{} · also {}", command.desc, command.aliases.join(", "))
+            };
+            (command.name.to_string(), desc)
+        })
+        .collect()
+}
+
+fn key_rows(mouse_enabled: bool) -> Vec<(String, String)> {
+    let mut rows: Vec<(&str, &str)> = vec![
+        (
+            "/",
+            "the command list — type to narrow it, ↑↓ and Enter to run",
+        ),
+        ("@", "attach a file to the message"),
+        ("Enter", "send · Esc interrupts the turn · Ctrl+C quits"),
+    ];
+    if mouse_enabled {
+        rows.extend([
+            ("wheel", "scrolls the chat (3 lines per notch)"),
+            ("↑/↓", "prompt history"),
+        ]);
+    } else {
+        rows.push(("↑/↓", "scroll the chat a line (mouse capture is off)"));
+    }
+    rows.extend([
+        (
+            "PageUp/PageDown",
+            "scroll by page · Home/End when the composer is empty",
+        ),
+        ("Ctrl+↑/↓", "jump to the previous/next turn"),
+        (
+            "←/→",
+            "move the caret · Home/End (or Ctrl+A) line start/end · Ctrl+W deletes a word",
+        ),
+        (
+            "Tab",
+            "complete the command name, then its argument (/workflow → the recipes in the folder)",
+        ),
+        ("Ctrl+P", "find a file (/files)"),
+        ("Ctrl+E", "file explorer (/explorer)"),
+        (
+            "Ctrl+F",
+            "forge pane (/forge) — who does what: subagents, status, running tool",
+        ),
+        (
+            "Ctrl+O",
+            "cycle panes (composer → explorer → reader → forge)",
+        ),
+        (
+            "q / Esc",
+            "q closes the focused reader; Esc/h/← returns to its explorer, or closes it",
+        ),
+        (
+            "e",
+            "edit the file ($EDITOR, host nvim, or a Zellij/tmux pane per KAJI_EDIT_MODE)",
+        ),
+        (
+            "Ctrl+S",
+            "steer: send the queued messages into the running turn",
+        ),
+        (
+            "Shift+Tab",
+            "cycle the mode (承 approve → 智 smart → 自 auto; chat is not in the cycle)",
+        ),
+        ("F2 / F3", "task plan (/spec) · model reasoning (/think)"),
+    ]);
+    if find_command("/mission").is_some() {
+        rows.push(("Ctrl+T", "mission control (/mission)"));
+    }
+    rows.into_iter()
+        .map(|(key, desc)| (key.to_string(), desc.to_string()))
+        .collect()
+}
+
+fn selection_rows(mouse_enabled: bool) -> Vec<(String, String)> {
+    let rows: Vec<(&str, &str)> = if mouse_enabled {
+        vec![
+            (
+                "Linux",
+                "Shift+drag selects; copy with the terminal's shortcut (Ctrl+Shift+C in most)",
+            ),
+            ("macOS", "Option+drag selects; Cmd+C copies"),
+            (
+                "either",
+                "start kaji with KAJI_MOUSE=0 to select with the plain mouse",
+            ),
+        ]
+    } else {
+        vec![
+            (
+                "mouse",
+                "capture is off (KAJI_MOUSE=0): select with the mouse as usual",
+            ),
+            (
+                "copy",
+                "Ctrl+Shift+C in most Linux terminals, Cmd+C on macOS",
+            ),
+        ]
+    };
+    rows.into_iter()
+        .map(|(key, desc)| (key.to_string(), desc.to_string()))
+        .collect()
+}
+
+pub fn sections(mouse_enabled: bool) -> Vec<Section> {
+    let mut sections: Vec<Section> = CommandGroup::ALL
+        .into_iter()
+        .map(|group| Section {
+            title: group.label(),
+            rows: command_rows(group),
+        })
+        .filter(|section| !section.rows.is_empty())
+        .collect();
+    sections.push(Section {
+        title: "Keys",
+        rows: key_rows(mouse_enabled),
+    });
+    sections.push(Section {
+        title: "Selecting and copying text",
+        rows: selection_rows(mouse_enabled),
+    });
+    sections.push(Section {
+        title: "Status bar",
+        rows: STATUS_BAR_LEGEND
+            .iter()
+            .map(|(key, desc)| (key.to_string(), desc.to_string()))
+            .collect(),
+    });
+    sections
+}
+
+fn key_column(section: &Section) -> usize {
+    section
+        .rows
+        .iter()
+        .map(|(key, _)| gitstatus::display_width(key))
+        .filter(|width| *width <= KEY_COLUMN_MAX)
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn lines(mouse_enabled: bool) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (index, section) in sections(mouse_enabled).into_iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(section.title, theme::title())));
+        let column = key_column(&section);
+        for (key, desc) in section.rows {
+            let pad = column.saturating_sub(gitstatus::display_width(&key));
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {key}{}   ", " ".repeat(pad)), theme::accent()),
+                Span::styled(desc, theme::text()),
+            ]));
+        }
+    }
+    lines
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let Some(view) = &app.help else {
+        return;
+    };
+    let full = frame.area();
+    let width = full.width.saturating_sub(4).min(MAX_WIDTH);
+    let height = full.height.saturating_sub(2);
+    if width < MIN_WIDTH || height < 5 {
+        chrome::draw_too_small(frame, "the help");
+        return;
+    }
+    let inner_width = width - 2;
+    let view_rows = usize::from(height - 2);
+    let text = Text::from(lines(app.mouse_enabled));
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(inner_width);
+    let max_scroll = rows.saturating_sub(view_rows);
+    view.max_scroll.set(max_scroll);
+    let first = view.scroll.min(max_scroll);
+    let last = (first + view_rows).min(rows);
+    let position = format!("{}–{last} of {rows}", first + 1);
+    let hints: Vec<chrome::Hint> = vec![
+        ("↑↓ PgUp PgDn", "scroll"),
+        ("", position.as_str()),
+        ("Esc", "close"),
+    ];
+    let block = chrome::frame_block("help · commands and keys", &hints, width);
+    let area = chrome::centered(full, width, height);
+    let inner = chrome::draw_frame(frame, block, area);
+    frame.render_widget(
+        paragraph.scroll((u16::try_from(first).unwrap_or(u16::MAX), 0)),
+        inner,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaji::agents::execute_commands::list_commands;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::collections::HashSet;
+
+    fn plain_text(mouse_enabled: bool) -> String {
+        lines(mouse_enabled)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn rendered(app: &App, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One table, so nothing can drift: every command has help text, shows
+    /// in the palette and in `/help`, and no two share a name or an alias.
+    #[test]
+    fn every_command_has_help_and_shows_in_the_palette_and_in_help() {
+        let mut seen = HashSet::new();
+        for command in COMMANDS {
+            for name in std::iter::once(command.name).chain(command.aliases.iter().copied()) {
+                assert!(name.starts_with('/'), "{name}");
+                assert!(seen.insert(name), "{name} is taken twice");
+            }
+            assert!(
+                !command.desc.trim().is_empty(),
+                "{} has no help",
+                command.name
+            );
+        }
+
+        let mut app = App::new(None);
+        app.set_input("/");
+        let palette: Vec<&str> = app.palette_matches().iter().map(|c| c.name).collect();
+        let help = plain_text(true);
+        for command in COMMANDS {
+            assert!(
+                palette.contains(&command.name),
+                "{} not in the palette",
+                command.name
+            );
+            assert!(
+                help.lines()
+                    .any(|row| row.trim_start().starts_with(command.name)
+                        && row.contains(command.desc)),
+                "{} not in /help",
+                command.name
+            );
+        }
+    }
+
+    /// The agent core's commands work when typed: each one is in the table,
+    /// under its own name or as an alias, so the palette offers it.
+    #[test]
+    fn every_agent_core_command_is_in_the_table() {
+        for core in list_commands() {
+            let name = format!("/{}", core.name);
+            assert!(
+                find_command(&name).is_some(),
+                "{name} is missing from COMMANDS"
+            );
+        }
+        assert!(find_command("/summarize").is_some_and(|c| c.name == "/compact"));
+    }
+
+    #[test]
+    fn every_argument_completion_names_a_command_of_the_table() {
+        for name in crate::tui::argcomplete::completed_commands() {
+            assert!(
+                find_command(name).is_some(),
+                "{name} completes but is not a command"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_an_alias_offers_its_command_first() {
+        let mut app = App::new(None);
+        app.set_input("/summarize");
+        assert_eq!(app.palette_matches()[0].name, "/compact");
+        app.set_input("/edit");
+        let names: Vec<&str> = app.palette_matches().iter().map(|c| c.name).collect();
+        assert_eq!(names, ["/edit", "/editor"]);
+    }
+
+    #[test]
+    fn help_groups_the_commands_and_explains_keys_and_selection() {
+        let text = plain_text(true);
+        let mut last = 0;
+        for title in [
+            "Session",
+            "Context & cost",
+            "Agents & processes",
+            "Files",
+            "Settings",
+            "Keys",
+            "Selecting and copying text",
+            "Status bar",
+        ] {
+            let at = text
+                .lines()
+                .position(|row| row == title)
+                .unwrap_or_else(|| panic!("{title} missing:\n{text}"));
+            assert!(at >= last, "{title} out of order");
+            last = at;
+        }
+        for needle in [
+            "Shift+drag selects",
+            "Option+drag selects",
+            "KAJI_MOUSE=0",
+            "Ctrl+F",
+            "/compact",
+            "also /summarize",
+            "≥$",
+            "ttfb",
+            "chat is not in the cycle",
+            "forge pane",
+            "/forge",
+            "→ forge",
+        ] {
+            assert!(text.contains(needle), "{needle} missing:\n{text}");
+        }
+        assert!(text.contains("wheel"), "{text}");
+        assert!(
+            !text.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)),
+            "plain text, readable on a terminal without the icon font"
+        );
+        let without_mouse = plain_text(false);
+        assert!(!without_mouse.contains("wheel"), "{without_mouse}");
+        assert!(without_mouse.contains("capture is off"), "{without_mouse}");
+    }
+
+    /// Mission control is added by another change: its lines appear exactly
+    /// when its command is in the table.
+    #[test]
+    fn mission_control_lines_follow_the_command_table() {
+        let text = plain_text(true);
+        let present = find_command("/mission").is_some();
+        assert_eq!(text.contains("Ctrl+T"), present, "{text}");
+        assert_eq!(text.contains("/mission"), present, "{text}");
+    }
+
+    #[test]
+    fn help_opens_as_an_overlay_that_scrolls_and_closes() {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        app.set_input("/help");
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            crate::tui::app::Action::Help
+        );
+        app.open_help();
+
+        for (width, height) in [(60u16, 20u16), (80, 24), (120, 40)] {
+            let screen = rendered(&app, width, height);
+            assert!(
+                screen.contains("help · commands and keys"),
+                "{width}x{height}\n{screen}"
+            );
+            assert!(screen.contains("Esc close"), "{width}x{height}\n{screen}");
+            assert!(screen.contains("Session"), "{width}x{height}\n{screen}");
+            assert!(screen.contains("/sdd"), "{width}x{height}\n{screen}");
+        }
+
+        let top = rendered(&app, 80, 24);
+        app.on_event(&key(KeyCode::End));
+        let bottom = rendered(&app, 80, 24);
+        assert_ne!(top, bottom);
+        assert!(bottom.contains("ttfb"), "{bottom}");
+        app.on_event(&Event::Paste("y".to_string()));
+        assert!(
+            app.input.is_empty(),
+            "a paste lands nowhere behind the help"
+        );
+
+        app.on_event(&key(KeyCode::Esc));
+        assert!(app.help.is_none());
+    }
+
+    #[test]
+    fn help_too_small_to_draw_says_so() {
+        let mut app = App::new(None);
+        app.open_help();
+        let screen = rendered(&app, 40, 4);
+        assert!(
+            screen.contains("Terminal too small · Esc close"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn help_rows_align_their_descriptions_within_a_section() {
+        let text = plain_text(true);
+        let column = |name: &str, desc: &str| {
+            let row = text
+                .lines()
+                .find(|row| row.trim_start().starts_with(name))
+                .unwrap_or_else(|| panic!("{name}"));
+            row.find(desc).unwrap_or_else(|| panic!("{desc} in {row}"))
+        };
+        assert_eq!(
+            column("/sdd", "start a task plan"),
+            column("/checkpoints", "list saved snapshots")
+        );
+    }
+}

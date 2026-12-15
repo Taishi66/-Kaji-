@@ -188,6 +188,11 @@ pub(crate) fn common_prefix(candidates: &[String]) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn completed_commands() -> impl Iterator<Item = &'static str> {
+    ARG_COMPLETIONS.iter().map(|spec| spec.command)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
