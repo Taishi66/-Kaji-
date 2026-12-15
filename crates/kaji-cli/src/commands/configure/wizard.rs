@@ -3,6 +3,9 @@
 //! answer is an [`Input`]; [`Wizard::next`] returns the next state and the
 //! [`Effect`]s the caller carries out. Nothing is saved before the final
 //! confirmation; what a live test wrote is rolled back on abandon.
+//!
+//! With a team file, the wizard opens on the team summary instead, skips
+//! every step the file answers and ends without a second summary.
 
 use anyhow::Context;
 use kaji::config::KajiMode;
@@ -12,11 +15,14 @@ use super::connectors::{self, ConnectorDraft, ConnectorKind, ConnectorStatus};
 use super::recovery::SecretTransaction;
 use super::rows::{label_width, layout, row, screen, Screen};
 use super::settings::{mode_consequence, mode_name, RECOMMENDED_MODE};
+use super::team::TeamPreset;
 
 pub const STEP_COUNT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// What the team file already set, before anything is asked.
+    Team,
     Provider,
     Model,
     Permission,
@@ -28,6 +34,7 @@ impl Step {
     /// "Step 2 of 4", or "Ready" for the summary.
     pub fn heading(self) -> String {
         let number = match self {
+            Step::Team => return "Team setup".to_string(),
             Step::Provider => 1,
             Step::Model => 2,
             Step::Permission => 3,
@@ -48,6 +55,8 @@ pub struct Draft {
     pub tested: bool,
     pub mode: KajiMode,
     pub connectors: Vec<ConnectorDraft>,
+    /// What the team file answers; these values are not written to the user's file.
+    pub preset: TeamPreset,
 }
 
 impl Default for Draft {
@@ -60,6 +69,7 @@ impl Default for Draft {
             tested: false,
             mode: RECOMMENDED_MODE,
             connectors: Vec::new(),
+            preset: TeamPreset::default(),
         }
     }
 }
@@ -121,12 +131,45 @@ impl Wizard {
         Wizard::default()
     }
 
+    /// Opens on the team summary, with the team's answers already in the draft.
+    pub fn with_team(preset: TeamPreset) -> Wizard {
+        let draft = Draft {
+            provider: preset.provider.clone(),
+            model: preset.model.clone(),
+            mode: preset.mode.unwrap_or(RECOMMENDED_MODE),
+            preset,
+            ..Draft::default()
+        };
+        Wizard {
+            step: Step::Team,
+            draft,
+        }
+    }
+
+    pub fn team_mode(&self) -> bool {
+        self.draft.preset != TeamPreset::default()
+    }
+
+    /// The step after the model: the permission step unless the team set the mode.
+    fn after_model(&self) -> Step {
+        if self.draft.preset.mode.is_some() {
+            Step::Integrations
+        } else {
+            Step::Permission
+        }
+    }
+
     pub fn next(mut self, input: Input) -> (Wizard, Vec<Effect>) {
         let mut effects = Vec::new();
         match (self.step, input) {
-            (_, Input::Abandon) | (Step::Provider, Input::Back) => {
+            (_, Input::Abandon) | (Step::Team, Input::Back) => {
                 effects.extend([Effect::RollBack, Effect::Exit]);
             }
+            (Step::Provider, Input::Back) if self.team_mode() => self.step = Step::Team,
+            (Step::Provider, Input::Back) => {
+                effects.extend([Effect::RollBack, Effect::Exit]);
+            }
+            (Step::Team, Input::Confirm) => self.step = Step::Provider,
             (Step::Provider, Input::ProviderChosen(provider)) => {
                 if self
                     .draft
@@ -156,10 +199,13 @@ impl Wizard {
             (Step::Model, Input::ChooseAnotherProvider) => {
                 effects.push(Effect::RollBack);
                 self.draft.provider = None;
-                self.draft.model = None;
+                self.draft.model = self.draft.preset.model.clone();
                 self.draft.effort = None;
                 self.draft.tested = false;
                 self.step = Step::Provider;
+            }
+            (Step::Model, Input::Back) if self.draft.preset.provider.is_some() => {
+                self.step = Step::Team
             }
             (Step::Model, Input::Back) => self.step = Step::Provider,
             (Step::Permission, Input::ModeChosen(mode)) => {
@@ -167,15 +213,19 @@ impl Wizard {
                 self.step = Step::Integrations;
             }
             (Step::Permission, Input::Back) => self.step = Step::Model,
+            (Step::Integrations, Input::IntegrationsDone(connectors)) if self.team_mode() => {
+                self.draft.connectors = connectors;
+                effects.extend([Effect::Save(self.draft.clone()), Effect::StartSession]);
+            }
             (Step::Integrations, Input::IntegrationsDone(connectors)) => {
                 self.draft.connectors = connectors;
                 self.step = Step::Ready;
             }
             (Step::Integrations, Input::IntegrationsBack(connectors)) => {
                 self.draft.connectors = connectors;
-                self.step = Step::Permission;
+                self.step = self.before_integrations();
             }
-            (Step::Integrations, Input::Back) => self.step = Step::Permission,
+            (Step::Integrations, Input::Back) => self.step = self.before_integrations(),
             (Step::Ready, Input::Confirm) => {
                 effects.extend([Effect::Save(self.draft.clone()), Effect::StartSession]);
             }
@@ -185,11 +235,19 @@ impl Wizard {
         (self, effects)
     }
 
+    fn before_integrations(&self) -> Step {
+        if self.draft.preset.mode.is_some() {
+            Step::Model
+        } else {
+            Step::Permission
+        }
+    }
+
     fn choose_model(&mut self, model: String, effort: Option<ThinkingEffort>, tested: bool) {
         self.draft.model = Some(model);
         self.draft.effort = effort;
         self.draft.tested = tested;
-        self.step = Step::Permission;
+        self.step = self.after_model();
     }
 }
 
@@ -202,11 +260,29 @@ pub fn save_draft(txn: &mut SecretTransaction<'_>, draft: &Draft) -> anyhow::Res
         .as_deref()
         .context("no provider was chosen")?;
     let model = draft.model.as_deref().context("no model was chosen")?;
-    kaji::config::set_active_provider(config, provider, model)?;
+    let preset = &draft.preset;
+    let team_provider = preset.provider.as_deref() == Some(provider);
+    match (team_provider, preset.model.as_deref() == Some(model)) {
+        (true, true) => {}
+        (true, false) => {
+            let mut entry = kaji::config::get_provider_entry(config, provider).unwrap_or(
+                kaji::config::ProviderEntry {
+                    enabled: true,
+                    model: String::new(),
+                    configured: true,
+                },
+            );
+            entry.model = model.to_string();
+            kaji::config::set_provider_entry(config, provider, &entry)?;
+        }
+        (false, _) => kaji::config::set_active_provider(config, provider, model)?,
+    }
     if let Some(effort) = draft.effort {
         config.set_kaji_thinking_effort(effort)?;
     }
-    config.set_kaji_mode(draft.mode)?;
+    if preset.mode.is_none() {
+        config.set_kaji_mode(draft.mode)?;
+    }
     for connector in &draft.connectors {
         connectors::save(txn, connector)?;
     }

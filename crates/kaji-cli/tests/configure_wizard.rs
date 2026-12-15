@@ -12,9 +12,9 @@ use kaji_cli::commands::configure::rows::{
     RECOMMENDED_PROVIDERS,
 };
 use kaji_cli::commands::configure::settings::{
-    hub_screen, network_screen, permission_screen, promote_capture_content, telemetry_status,
-    HubStatus, ModeChoice, NetworkChoice, NetworkStatus, TelemetryStatus, CAPTURE_CONTENT_ENV,
-    CAPTURE_CONTENT_KEY, OTLP_ENDPOINT_KEY,
+    hub_screen, network_screen, permission_screen, telemetry_status, HubStatus, ModeChoice,
+    NetworkChoice, NetworkStatus, TelemetryStatus, CAPTURE_CONTENT_ENV, CAPTURE_CONTENT_KEY,
+    OTLP_ENDPOINT_KEY,
 };
 use kaji_cli::commands::configure::wizard::{
     apply, integrations_screen, wizard_permission_screen, Applied, Draft, Effect, Input,
@@ -64,7 +64,7 @@ fn inputs_to(step: Step) -> Vec<Input> {
         Input::IntegrationsDone(Vec::new()),
     ];
     let count = match step {
-        Step::Provider => 0,
+        Step::Team | Step::Provider => 0,
         Step::Model => 1,
         Step::Permission => 2,
         Step::Integrations => 3,
@@ -361,6 +361,7 @@ fn the_settings_permission_screen_marks_the_mode_in_use() {
 fn hub_fixture() -> HubStatus {
     HubStatus {
         provider: Some("anthropic".to_string()),
+        provider_name: None,
         model: Some("claude-sonnet-4-5".to_string()),
         mode: KajiMode::SmartApprove,
         mode_saved: true,
@@ -379,6 +380,7 @@ fn hub_fixture() -> HubStatus {
         extensions_enabled: 3,
         extensions_total: 5,
         custom_providers: 0,
+        locks: Default::default(),
     }
 }
 
@@ -874,7 +876,7 @@ fn a_saved_content_switch_reaches_the_exporter_only_when_the_variable_is_absent(
 
     for (variable, exported) in [(None, true), (Some("false"), false), (Some(""), false)] {
         let _env = env_lock::lock_env([(CAPTURE_CONTENT_ENV, variable)]);
-        promote_capture_content(&config);
+        kaji::telemetry_policy::apply_config(&config);
         assert_eq!(
             kaji::telemetry_policy::capture_message_content(),
             exported,

@@ -1,8 +1,11 @@
+pub mod check;
 pub mod connectors;
 pub mod detect;
 pub mod recovery;
 pub mod rows;
+pub mod scripted;
 pub mod settings;
+pub mod team;
 pub mod wizard;
 
 use crate::recipes::github_recipe::KAJI_RECIPE_GITHUB_REPO_CONFIG_KEY;
@@ -55,6 +58,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
+use team::{TeamChoice, TeamPreset};
 use wizard::{Applied, Input, IntegrationChoice, ReadyChoice, Step, Wizard};
 
 // useful for light themes where there is no discernible colour contrast between
@@ -178,6 +182,134 @@ pub async fn handle_configure() -> anyhow::Result<()> {
     }
 }
 
+/// `kaji configure set | get | unset | secret …`: no terminal needed.
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum ConfigureAction {
+    /// Save a setting in your config file, checked like the settings screens
+    Set { key: String, value: String },
+    /// Print the effective value of a setting (exit code 1 when it has none)
+    Get { key: String },
+    /// Remove a setting from your config file
+    Unset { key: String },
+    /// Store, list or remove secrets (API keys, tokens)
+    #[command(subcommand)]
+    Secret(SecretAction),
+}
+
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum SecretAction {
+    /// Store a secret read from stdin, never from the command line:
+    /// `kaji configure secret set NAME < file` or `printf '%s' "$VALUE" | kaji configure secret set NAME`
+    Set { name: String },
+    /// List the secrets kaji reads, as set or not set (values are never shown)
+    List,
+    /// Remove a stored secret
+    Unset { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigureRequest {
+    pub check: bool,
+    pub offline: bool,
+    pub print_effective: bool,
+    pub format: scripted::Format,
+    pub action: Option<ConfigureAction>,
+}
+
+/// Secret names kaji reads: the active provider's, then the connectors'.
+async fn known_secret_names(config: &Config) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(provider) = config.get_kaji_provider() {
+        if let Some((metadata, _)) = providers()
+            .await
+            .into_iter()
+            .find(|(metadata, _)| metadata.name == provider)
+        {
+            names.extend(
+                metadata
+                    .config_keys
+                    .iter()
+                    .filter(|key| key.secret)
+                    .map(|key| key.name.clone()),
+            );
+        }
+    }
+    names.extend(
+        connectors::ConnectorKind::ALL
+            .into_iter()
+            .map(|kind| kind.secret_key().to_string()),
+    );
+    names
+}
+
+fn read_secret_input(name: &str) -> anyhow::Result<String> {
+    if std::io::stdin().is_terminal() {
+        let value: String = cliclack::password(format!("Value of {name}"))
+            .mask('▪')
+            .interact()?;
+        return Ok(value);
+    }
+    let mut value = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
+    Ok(value)
+}
+
+/// Runs a non-interactive `kaji configure` request and returns its exit code.
+pub async fn handle_configure_command(request: ConfigureRequest) -> anyhow::Result<i32> {
+    let config = Config::global();
+    let format = request.format;
+    let outcome = if request.check {
+        let report = check::run_check(
+            config,
+            check::CheckOptions {
+                offline: request.offline,
+            },
+        )
+        .await;
+        scripted::Outcome {
+            code: report.exit_code(),
+            stdout: match format {
+                scripted::Format::Text => report.render_text(),
+                scripted::Format::Json => report.to_json().to_string(),
+            },
+            stderr: String::new(),
+        }
+    } else if request.print_effective {
+        scripted::print_effective(config, &known_secret_names(config).await, format)
+    } else {
+        match request.action {
+            Some(ConfigureAction::Get { key }) => scripted::get(config, &key, format),
+            Some(ConfigureAction::Set { key, value }) => {
+                let known: Vec<String> = providers()
+                    .await
+                    .into_iter()
+                    .map(|(metadata, _)| metadata.name)
+                    .collect();
+                scripted::set(config, &key, &value, &known, format)
+            }
+            Some(ConfigureAction::Unset { key }) => scripted::unset(config, &key, format),
+            Some(ConfigureAction::Secret(SecretAction::Set { name })) => {
+                let input = read_secret_input(&name)?;
+                scripted::secret_set(config, &name, &input, format)
+            }
+            Some(ConfigureAction::Secret(SecretAction::List)) => {
+                scripted::secret_list(config, &known_secret_names(config).await, format)
+            }
+            Some(ConfigureAction::Secret(SecretAction::Unset { name })) => {
+                scripted::secret_unset(config, &name, format)
+            }
+            None => anyhow::bail!("nothing to do: give --check, --print-effective or a subcommand"),
+        }
+    };
+    if !outcome.stdout.is_empty() {
+        println!("{}", outcome.stdout);
+    }
+    if !outcome.stderr.is_empty() {
+        eprintln!("{}", outcome.stderr);
+    }
+    Ok(outcome.code)
+}
+
 #[cfg(feature = "telemetry")]
 pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
     let config = Config::global();
@@ -242,10 +374,12 @@ pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
 
 async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     println!();
-    println!(
-        "{}",
-        style("Welcome to kaji! Four short steps and you are ready.").dim()
-    );
+    let welcome = if config.team().is_some() {
+        "Welcome to kaji! Your team already set most of it up."
+    } else {
+        "Welcome to kaji! Four short steps and you are ready."
+    };
+    println!("{}", style(welcome).dim());
     println!(
         "{}",
         style("  arrows to move, Enter to choose, Esc to quit without saving anything").dim()
@@ -287,7 +421,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
-    if config.exists() {
+    if config.exists() || team_setup_complete(config).await {
         return Ok(FirstRun::NotNeeded);
     }
     setup().await?;
@@ -296,6 +430,22 @@ where
     } else {
         FirstRun::Stop
     })
+}
+
+/// The team file and the developer's secrets already give everything the
+/// provider needs: no wizard, even before the user's own file exists.
+async fn team_setup_complete(config: &Config) -> bool {
+    if config.team().is_none() || !setup_complete(config) {
+        return false;
+    }
+    let Ok(provider) = config.get_kaji_provider() else {
+        return false;
+    };
+    providers()
+        .await
+        .iter()
+        .find(|(metadata, _)| metadata.name == provider)
+        .is_some_and(|(metadata, _)| check::missing_provider_keys(config, metadata).is_empty())
 }
 
 fn print_manual_config_error(e: &anyhow::Error) {
@@ -403,6 +553,10 @@ async fn handle_existing_config() -> anyhow::Result<()> {
             Err(error) => return Err(error.into()),
         };
         last = choice;
+        if let Some(reason) = settings::hub_lock_reason(&status, choice) {
+            let _ = cliclack::log::warning(reason);
+            continue;
+        }
         let result = match choice {
             HubChoice::Provider => configure_provider_dialog().await.map(|_| ()),
             HubChoice::Permission => configure_kaji_mode_dialog(),
@@ -437,8 +591,18 @@ async fn hub_status(config: &Config) -> settings::HubStatus {
         0
     };
     let saved_mode = config.get_param_from_files::<KajiMode>("KAJI_MODE").ok();
+    let provider = config.get_kaji_provider().ok();
+    let provider_name = match &provider {
+        Some(id) => providers()
+            .await
+            .into_iter()
+            .find(|(metadata, _)| &metadata.name == id)
+            .map(|(metadata, _)| metadata.display_name),
+        None => None,
+    };
     settings::HubStatus {
-        provider: config.get_kaji_provider().ok(),
+        provider,
+        provider_name,
         model: config.get_kaji_model().ok(),
         mode: config.get_kaji_mode().unwrap_or_default(),
         mode_saved: saved_mode.is_some(),
@@ -448,6 +612,7 @@ async fn hub_status(config: &Config) -> settings::HubStatus {
         extensions_enabled: extensions.iter().filter(|entry| entry.enabled).count(),
         extensions_total: extensions.len(),
         custom_providers,
+        locks: team::HubLocks::read(config),
     }
 }
 
@@ -499,8 +664,16 @@ async fn connectors_dialog() -> anyhow::Result<()> {
                 }
             },
             ConnectorAction::Edit => {
+                let locked = team::HubLocks::read(config).connectors.contains(&kind);
+                if locked {
+                    let _ = cliclack::log::info(format!(
+                        "The {} address is set by the team file; only your {} can be changed here",
+                        kind.label(),
+                        kind.token_name()
+                    ));
+                }
                 if let Some(draft) =
-                    back_returns_none(edit_connector(config, status, None, columns).await)?
+                    back_returns_none(edit_connector(config, status, None, columns, locked).await)?
                 {
                     let mut txn = SecretTransaction::new(config);
                     connectors::save(&mut txn, &draft)?;
@@ -778,6 +951,7 @@ async fn choose_provider(
     visible: usize,
     heading: &str,
     earlier: Option<&str>,
+    txn: Option<&mut SecretTransaction<'_>>,
 ) -> anyhow::Result<String> {
     loop {
         let screen = preselect(
@@ -788,6 +962,13 @@ async fn choose_provider(
             ProviderChoice::Provider(name) => return Ok(name),
             ProviderChoice::CustomEndpoint => {
                 let name = add_custom_provider().await?;
+                if let Some(txn) = txn {
+                    txn.created_provider(
+                        kaji::config::declarative_providers::custom_providers_dir()
+                            .join(format!("{name}.json")),
+                        &kaji::config::declarative_providers::generate_api_key_name(&name),
+                    );
+                }
                 kaji::providers::refresh_custom_providers().await?;
                 *inventory = load_inventory().await;
                 return Ok(name);
@@ -1090,6 +1271,7 @@ async fn configure_provider_keys(
     detection: &rows::Detection,
     reenter: bool,
     columns: usize,
+    only_missing: bool,
 ) -> anyhow::Result<()> {
     let context = KeyContext {
         provider_name: &metadata.name,
@@ -1130,6 +1312,18 @@ async fn configure_provider_keys(
                 let _ = cliclack::log::error(format!("Browser sign-in failed: {error}"));
             }
         }
+    }
+
+    if only_missing {
+        let missing = metadata.config_keys.iter().filter(|key| {
+            let personal = key.secret || key.oauth_flow;
+            (personal || key.primary || key.required)
+                && key_needs_input(config, key, reenter && personal)
+        });
+        for key in missing {
+            configure_single_key(config, txn, &context, key, reenter).await?;
+        }
+        return Ok(());
     }
 
     for key in &primary {
@@ -1238,14 +1432,31 @@ fn model_catalog(
     let current_model = (config.get_kaji_provider().ok().as_deref() == Some(provider_name))
         .then(|| config.get_kaji_model().ok())
         .flatten();
+    let known_models: Vec<String> = metadata
+        .known_models
+        .iter()
+        .map(|known| known.name.clone())
+        .collect();
+    // The team's list comes before what the provider recommends.
+    let team_models: Vec<String> = config
+        .get_param::<Vec<String>>(kaji::config::team::RECOMMENDED_MODELS_KEY)
+        .unwrap_or_default();
+    let (default_model, fast_model, known_models) = match team_models.first() {
+        Some(first) => (
+            first.clone(),
+            None,
+            team_models.iter().cloned().chain(known_models).collect(),
+        ),
+        None => (
+            metadata.default_model.clone(),
+            metadata.fast_model.clone(),
+            known_models,
+        ),
+    };
     ModelCatalog {
-        default_model: metadata.default_model.clone(),
-        fast_model: metadata.fast_model.clone(),
-        known_models: metadata
-            .known_models
-            .iter()
-            .map(|known| known.name.clone())
-            .collect(),
+        default_model,
+        fast_model,
+        known_models,
         current_model,
         local,
         models: models
@@ -1480,7 +1691,7 @@ pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
 
     loop {
         let provider_name =
-            choose_provider(&mut inventory, &detection, columns, visible, "", None).await?;
+            choose_provider(&mut inventory, &detection, columns, visible, "", None, None).await?;
         match setup_provider(
             config,
             &inventory,
@@ -1512,7 +1723,10 @@ async fn setup_provider(
     let mut reenter = false;
     let view = StepView::plain(columns, visible);
     loop {
-        configure_provider_keys(config, &mut txn, metadata, detection, reenter, columns).await?;
+        configure_provider_keys(
+            config, &mut txn, metadata, detection, reenter, columns, false,
+        )
+        .await?;
         match choose_and_test_model(config, &mut txn, inventory, provider_name, &view).await? {
             ModelOutcome::Chosen { model, effort, .. } => {
                 save_provider(config, provider_name, &model, effort)?;
@@ -1681,7 +1895,10 @@ async fn run_first_run_wizard(config: &Config) -> anyhow::Result<WizardEnd> {
     let detection = detect_providers(config, &inventory).await;
     spin.stop(detection_summary(&inventory, &detection));
 
-    let mut state = Wizard::new();
+    let mut state = match config.team() {
+        Some(team) => Wizard::with_team(TeamPreset::from_team(team)),
+        None => Wizard::new(),
+    };
     loop {
         let answer = wizard_screen(
             &mut txn,
@@ -1734,9 +1951,29 @@ async fn wizard_screen(
     let draft = &state.draft;
     let heading = state.step.heading();
     match state.step {
+        Step::Team => {
+            let team = config
+                .team()
+                .ok_or_else(|| anyhow::anyhow!("the team file is gone"))?;
+            let missing = team_missing_items(config, inventory, &draft.preset);
+            let rows = team::summary_rows(team, &|id| {
+                inventory
+                    .info(id)
+                    .map_or(id.to_string(), |info| info.display_name.clone())
+            });
+            cliclack::note(
+                team::summary_title(team),
+                team::summary_body(&rows, &missing, columns),
+            )?;
+            Ok(match pick(&team::summary_screen(missing.len()))? {
+                TeamChoice::Continue => Input::Confirm,
+                TeamChoice::Quit => Input::Abandon,
+            })
+        }
         Step::Provider => {
-            let provider = match (&draft.provider, draft.reenter_key) {
-                (Some(provider), true) => provider.clone(),
+            let provider = match (&draft.provider, draft.reenter_key, &draft.preset.provider) {
+                (Some(provider), true, _) => provider.clone(),
+                (_, _, Some(team_provider)) => team_provider.clone(),
                 _ => {
                     choose_provider(
                         inventory,
@@ -1745,6 +1982,7 @@ async fn wizard_screen(
                         visible,
                         &heading,
                         draft.provider.as_deref(),
+                        Some(&mut *txn),
                     )
                     .await?
                 }
@@ -1752,9 +1990,25 @@ async fn wizard_screen(
             let metadata = inventory
                 .metadata(&provider)
                 .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider}"))?;
-            configure_provider_keys(config, txn, metadata, detection, draft.reenter_key, columns)
-                .await?;
+            configure_provider_keys(
+                config,
+                txn,
+                metadata,
+                detection,
+                draft.reenter_key,
+                columns,
+                state.team_mode(),
+            )
+            .await?;
             Ok(Input::ProviderChosen(provider))
+        }
+        Step::Model if draft.preset.model.is_some() => {
+            let provider = draft
+                .provider
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no provider was chosen"))?;
+            let model = draft.preset.model.clone().unwrap_or_default();
+            verify_team_model(txn, inventory, &provider, &model).await
         }
         Step::Model => {
             let provider = draft
@@ -1789,6 +2043,9 @@ async fn wizard_screen(
                 ModeChoice::Back => Input::Back,
             },
         ),
+        Step::Integrations if state.team_mode() => {
+            team_tokens_step(config, &draft.preset.connectors, &draft.connectors, columns).await
+        }
         Step::Integrations => integrations_step(config, &draft.connectors, columns).await,
         Step::Ready => {
             let provider = draft.provider.as_deref().unwrap_or_default();
@@ -1808,6 +2065,138 @@ async fn wizard_screen(
     }
 }
 
+/// What the developer still has to give when the team file sets the rest.
+fn team_missing_items(
+    config: &Config,
+    inventory: &ProviderInventory,
+    preset: &TeamPreset,
+) -> Vec<String> {
+    let provider = preset
+        .provider
+        .as_deref()
+        .and_then(|provider| inventory.metadata(provider))
+        .map(|metadata| {
+            (
+                metadata.display_name.clone(),
+                check::missing_provider_keys(config, metadata),
+            )
+        });
+    let tokens: Vec<connectors::ConnectorKind> = connectors::current_statuses(config)
+        .into_iter()
+        .filter(|status| preset.connectors.contains(&status.kind) && !status.token.is_set())
+        .map(|status| status.kind)
+        .collect();
+    team::missing_items(preset, provider.as_ref(), &tokens)
+}
+
+/// The team chose the model: one read-only call (the model list) checks
+/// the developer's key before anything is saved.
+async fn verify_team_model(
+    txn: &mut SecretTransaction<'_>,
+    inventory: &ProviderInventory,
+    provider_name: &str,
+    model: &str,
+) -> anyhow::Result<Input> {
+    let metadata = inventory
+        .metadata(provider_name)
+        .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider_name}"))?;
+    let display_name = metadata.display_name.as_str();
+    loop {
+        let spin = spinner();
+        spin.start(format!("Checking your access to {display_name}..."));
+        let listed = match create(provider_name, Vec::new()).await {
+            Ok(provider) => provider
+                .fetch_supported_models()
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string())),
+            Err(error) => Err(error),
+        };
+        let error = match listed {
+            Ok(models) if models.is_empty() => {
+                spin.stop(format!(
+                    "{display_name} does not list its models: your key is checked at the first request"
+                ));
+                return Ok(Input::ModelUntested {
+                    model: model.to_string(),
+                    effort: None,
+                });
+            }
+            Ok(models) => {
+                spin.stop(format!("{display_name} accepted your key"));
+                if !models.iter().any(|listed| listed == model) {
+                    let _ = cliclack::log::warning(format!(
+                        "{model}, chosen by your team, is not in the models {display_name} lists"
+                    ));
+                }
+                return Ok(Input::ModelTested {
+                    model: model.to_string(),
+                    effort: None,
+                });
+            }
+            Err(error) => error,
+        };
+        spin.error(format!("{display_name} did not accept the request"));
+        let (kind, choice) = report_failure(
+            FailureStage::ModelList,
+            &error.to_string(),
+            display_name,
+            metadata,
+        )?;
+        if kind == SetupErrorKind::Authentication {
+            for key in reenterable_secret_keys(metadata) {
+                txn.mark_rejected(&key.name);
+            }
+        }
+        match choice {
+            Recovery::ReEnterKey => return Ok(Input::ReEnterKey),
+            Recovery::TryAgain => {}
+            Recovery::ChooseAnotherProvider => return Ok(Input::ChooseAnotherProvider),
+            Recovery::EnterModelManually | Recovery::PickAnotherModel | Recovery::SaveAnyway => {
+                return Ok(Input::ModelUntested {
+                    model: model.to_string(),
+                    effort: None,
+                })
+            }
+        }
+    }
+}
+
+/// With a team file: only the tokens of the connectors it sets, each
+/// checked read-only before saving.
+#[cfg(feature = "connectors")]
+async fn team_tokens_step(
+    config: &Config,
+    kinds: &[ConnectorKind],
+    entered: &[ConnectorDraft],
+    columns: usize,
+) -> anyhow::Result<Input> {
+    let statuses = connectors::current_statuses(config);
+    let mut drafts = entered.to_vec();
+    for status in statuses
+        .iter()
+        .filter(|status| kinds.contains(&status.kind) && !status.token.is_set())
+    {
+        if drafts.iter().any(|draft| draft.kind == status.kind) {
+            continue;
+        }
+        match back_returns_none(edit_connector(config, status, None, columns, true).await)? {
+            Some(draft) => drafts.push(draft),
+            None => return Ok(Input::IntegrationsBack(drafts)),
+        }
+    }
+    Ok(Input::IntegrationsDone(drafts))
+}
+
+#[cfg(not(feature = "connectors"))]
+async fn team_tokens_step(
+    _config: &Config,
+    _kinds: &[connectors::ConnectorKind],
+    entered: &[ConnectorDraft],
+    _columns: usize,
+) -> anyhow::Result<Input> {
+    Ok(Input::IntegrationsDone(entered.to_vec()))
+}
+
 #[cfg(feature = "connectors")]
 async fn integrations_step(
     config: &Config,
@@ -1825,9 +2214,9 @@ async fn integrations_step(
                     continue;
                 };
                 let earlier = drafts.iter().find(|draft| draft.kind == kind).cloned();
-                if let Some(draft) =
-                    back_returns_none(edit_connector(config, status, earlier, columns).await)?
-                {
+                if let Some(draft) = back_returns_none(
+                    edit_connector(config, status, earlier, columns, false).await,
+                )? {
                     drafts.retain(|existing| existing.kind != kind);
                     drafts.push(draft);
                     drafts.sort_by_key(|draft| draft.kind);
@@ -1860,13 +2249,15 @@ fn back_returns_none<T>(result: anyhow::Result<Option<T>>) -> anyhow::Result<Opt
 }
 
 /// Asks for a connector's address, token (and OKD namespaces), then checks
-/// the connection. Returns what to save; nothing is written here.
+/// the connection. Returns what to save; nothing is written here. With
+/// `token_only` (the team file sets the address) only the token is asked.
 #[cfg(feature = "connectors")]
 async fn edit_connector(
     config: &Config,
     status: &ConnectorStatus,
     earlier: Option<ConnectorDraft>,
     columns: usize,
+    token_only: bool,
 ) -> anyhow::Result<Option<ConnectorDraft>> {
     let kind = status.kind;
     let mut instance = earlier
@@ -1874,13 +2265,15 @@ async fn edit_connector(
         .map_or_else(|| status.instance.clone(), |draft| draft.instance.clone());
     let mut token = earlier.and_then(|draft| draft.token);
     loop {
-        instance.url = Some(ask_connector_address(
-            kind,
-            instance.url.as_deref(),
-            columns,
-        )?);
-        if kind == ConnectorKind::Okd {
-            instance.namespaces = ask_okd_namespaces(&instance.namespaces)?;
+        if !token_only {
+            instance.url = Some(ask_connector_address(
+                kind,
+                instance.url.as_deref(),
+                columns,
+            )?);
+            if kind == ConnectorKind::Okd {
+                instance.namespaces = ask_okd_namespaces(&instance.namespaces)?;
+            }
         }
         let current = if token.is_some() {
             TokenStatus::Saved
@@ -2228,10 +2621,21 @@ fn collect_env_vars() -> anyhow::Result<(HashMap<String, String>, Vec<String>)> 
         return Ok((envs, env_keys));
     }
 
+    let (_, columns) = terminal_size();
+    let in_environment: Vec<String> = std::env::vars().map(|(name, _)| name).collect();
     loop {
-        let key: String = cliclack::input("Environment variable name:")
-            .placeholder("API_KEY")
-            .interact()?;
+        let screen = rows::value_screen(
+            "Environment variable name",
+            &settings::env_name_suggestions(
+                &configured_extension_values().env_keys,
+                &in_environment,
+            ),
+            "Type another name",
+            columns,
+        );
+        let key = pick_value(&screen, || {
+            prompt_text("Environment variable name", "API_KEY")
+        })?;
 
         let value: String = cliclack::password("Environment variable value:")
             .mask('▪')
@@ -2338,19 +2742,84 @@ fn configure_builtin_extension() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the configured extensions already use, each with the extension's name.
+#[derive(Default)]
+struct ConfiguredValues {
+    commands: Vec<(String, String)>,
+    uris: Vec<(String, String)>,
+    env_keys: Vec<(String, String)>,
+}
+
+fn configured_extension_values() -> ConfiguredValues {
+    let mut values = ConfiguredValues::default();
+    for entry in get_all_extensions() {
+        match entry.config {
+            ExtensionConfig::Stdio {
+                name,
+                cmd,
+                args,
+                env_keys,
+                ..
+            } => {
+                let command = std::iter::once(cmd)
+                    .chain(args)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                values.commands.push((command, name.clone()));
+                values
+                    .env_keys
+                    .extend(env_keys.into_iter().map(|key| (key, name.clone())));
+            }
+            ExtensionConfig::StreamableHttp {
+                name,
+                uri,
+                env_keys,
+                ..
+            } => {
+                values.uris.push((uri, name.clone()));
+                values
+                    .env_keys
+                    .extend(env_keys.into_iter().map(|key| (key, name.clone())));
+            }
+            _ => {}
+        }
+    }
+    values
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
 fn configure_stdio_extension() -> anyhow::Result<()> {
     let name = prompt_extension_name("my-extension")?;
 
-    let command_str: String = cliclack::input("What command should be run?")
-        .placeholder("npx -y @block/gdrive")
-        .validate(|input: &String| {
-            if input.is_empty() {
-                Err("Please enter a command")
-            } else {
-                Ok(())
-            }
-        })
-        .interact()?;
+    let (_, columns) = terminal_size();
+    let screen = rows::value_screen(
+        "What command should be run?",
+        &settings::command_suggestions(&configured_extension_values().commands, &on_path),
+        "Type another command",
+        columns,
+    );
+    let command_str = pick_value(&screen, || {
+        prompt_text("What command should be run?", "npx -y @block/gdrive")
+    })?;
+    let command_str = if settings::is_command_start(&command_str) {
+        let completed: String = cliclack::input("Complete the command")
+            .default_input(&command_str)
+            .validate(|input: &String| {
+                if settings::is_command_start(input) {
+                    Err("Add the package or image to run")
+                } else {
+                    Ok(())
+                }
+            })
+            .interact()?;
+        completed.trim().to_string()
+    } else {
+        command_str
+    };
 
     let timeout = prompt_extension_timeout()?;
 
@@ -2388,18 +2857,23 @@ fn configure_stdio_extension() -> anyhow::Result<()> {
 fn configure_streamable_http_extension() -> anyhow::Result<()> {
     let name = prompt_extension_name("my-remote-extension")?;
 
-    let uri: String = cliclack::input("What is the Streaming HTTP endpoint URI?")
-        .placeholder("http://localhost:8000/messages")
-        .validate(|input: &String| {
-            if input.is_empty() {
-                Err("Please enter a URI")
-            } else if !(input.starts_with("http://") || input.starts_with("https://")) {
-                Err("URI should start with http:// or https://")
-            } else {
-                Ok(())
-            }
-        })
-        .interact()?;
+    let (_, columns) = terminal_size();
+    let screen = rows::value_screen(
+        "What is the Streaming HTTP endpoint URI?",
+        &settings::uri_suggestions(&configured_extension_values().uris),
+        "Type another URI",
+        columns,
+    );
+    let uri = pick_value(&screen, || loop {
+        let value = prompt_text(
+            "What is the Streaming HTTP endpoint URI?",
+            "http://localhost:8000/messages",
+        )?;
+        if settings::is_endpoint(&value) {
+            return Ok(value);
+        }
+        let _ = cliclack::log::error("The URI must start with http:// or https://");
+    })?;
 
     let timeout = prompt_extension_timeout()?;
     let description = prompt_extension_description()?;

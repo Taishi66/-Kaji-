@@ -1,0 +1,509 @@
+//! The first run and the settings hub with a team file: what the wizard
+//! skips, the one-screen summary, the locked hub rows, and the leftovers of
+//! the earlier slices (custom endpoint rollback, provider name in the hub,
+//! listed choices before manual entry).
+
+kaji_test_support::isolated_home!();
+
+use std::path::Path;
+
+use kaji::config::team::TeamConfig;
+use kaji::config::{Config, KajiMode};
+use kaji_cli::commands::configure::check::{ca_item, telemetry_item, Status};
+use kaji_cli::commands::configure::connectors::{
+    self, ConnectorDraft, ConnectorKind, InstanceConfig,
+};
+use kaji_cli::commands::configure::recovery::SecretTransaction;
+use kaji_cli::commands::configure::rows::render_plain;
+use kaji_cli::commands::configure::settings::{
+    command_suggestions, env_name_suggestions, hub_lock_reason, hub_screen, is_command_start,
+    uri_suggestions, HubChoice, HubStatus, NetworkStatus, TelemetryStatus,
+};
+use kaji_cli::commands::configure::team::{
+    missing_items, render_summary, summary_body, summary_rows, summary_screen, summary_title,
+    HubLocks, TeamPreset,
+};
+use kaji_cli::commands::configure::wizard::{apply, Applied, Effect, Input, Step, Wizard};
+
+const TEAM_FILE: &str = "\
+locked:
+  KAJI_PROVIDER: litellm
+  LITELLM_HOST: https://gateway.example.test
+  KAJI_MODE: smart_approve
+  never_allow:
+    - shell(rm -rf *)
+    - shell(git push --force *)
+defaults:
+  KAJI_MODEL: team-model
+  KAJI_RECOMMENDED_MODELS: [team-model, team-fast]
+  KAJI_SHELL_SANDBOX: workspace
+  connectors:
+    gitlab:
+      url: https://gitlab.example.test
+  KAJI_TEAM_LABEL: platform
+";
+
+fn team() -> TeamConfig {
+    TeamConfig::parse(Path::new("/etc/kaji/team.yaml"), TEAM_FILE).unwrap()
+}
+
+fn file_config_with_team() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap()
+    .with_team(team());
+    (dir, config)
+}
+
+fn display_name(id: &str) -> String {
+    match id {
+        "litellm" => "LiteLLM".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[test]
+fn the_preset_holds_what_the_team_file_answers() {
+    assert_eq!(
+        TeamPreset::from_team(&team()),
+        TeamPreset {
+            provider: Some("litellm".to_string()),
+            model: Some("team-model".to_string()),
+            mode: Some(KajiMode::SmartApprove),
+            connectors: vec![ConnectorKind::GitLab],
+        }
+    );
+}
+
+#[test]
+fn the_first_run_summary_at_80_columns() {
+    let team = team();
+    let preset = TeamPreset::from_team(&team);
+    let missing = missing_items(
+        &preset,
+        Some(&("LiteLLM".to_string(), vec!["LITELLM_API_KEY".to_string()])),
+        &[ConnectorKind::GitLab],
+    );
+    let rows = summary_rows(&team, &display_name);
+    let rendered = render_summary(
+        &summary_title(&team),
+        &summary_body(&rows, &missing, 80),
+        &summary_screen(missing.len()),
+    );
+    assert_eq!(
+        rendered,
+        "\
+◇  Team settings (platform) from /etc/kaji/team.yaml
+│
+│  Provider        LiteLLM                                            locked
+│  Model           team-model                                         default
+│  Model list      team-model, team-fast                              default
+│  LITELLM_HOST    https://gateway.example.test                       locked
+│  Permission      Smart approve                                      locked
+│  Never allow     2 rules                                            locked
+│  Shell sandbox   workspace                                          default
+│  Connectors      GitLab                                             default
+│  Team label      platform                                           default
+│
+│  Still needed from you:
+│    LiteLLM key (LITELLM_API_KEY)
+│    GitLab personal access token (KAJI_GITLAB_TOKEN)
+│
+◆  Team setup · Your team already set these up
+│  ● Continue: enter the 2 items above
+│  ○ Quit without saving anything
+└"
+    );
+    assert!(rendered.lines().all(|line| line.chars().count() <= 80));
+}
+
+#[test]
+fn the_summary_says_when_nothing_is_left_to_ask() {
+    let team = team();
+    let preset = TeamPreset::from_team(&team);
+    let missing = missing_items(&preset, Some(&("LiteLLM".to_string(), Vec::new())), &[]);
+    assert!(missing.is_empty());
+    let body = summary_body(&summary_rows(&team, &display_name), &missing, 80);
+    assert!(body.ends_with("Nothing else is needed from you."), "{body}");
+    assert_eq!(summary_screen(0).labels()[0], "Save and start kaji");
+}
+
+#[test]
+fn without_a_team_provider_the_summary_asks_for_the_open_steps() {
+    let preset = TeamPreset::default();
+    assert_eq!(
+        missing_items(&preset, None, &[]),
+        vec![
+            "Provider: choose one",
+            "Model: choose one",
+            "Permission mode: choose one"
+        ]
+    );
+}
+
+fn team_wizard() -> Wizard {
+    Wizard::with_team(TeamPreset::from_team(&team()))
+}
+
+#[test]
+fn the_team_wizard_opens_on_the_summary_and_skips_the_answered_steps() {
+    let state = team_wizard();
+    assert_eq!(state.step, Step::Team);
+    assert_eq!(state.draft.provider.as_deref(), Some("litellm"));
+    assert_eq!(state.draft.model.as_deref(), Some("team-model"));
+
+    let (state, effects) = state.next(Input::Confirm);
+    assert_eq!(state.step, Step::Provider);
+    assert!(effects.is_empty());
+
+    let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
+    assert_eq!(state.step, Step::Model);
+    let (state, _) = state.next(Input::ModelTested {
+        model: "team-model".to_string(),
+        effort: None,
+    });
+    assert_eq!(
+        state.step,
+        Step::Integrations,
+        "the team sets the mode: no permission step"
+    );
+
+    let token = ConnectorDraft {
+        kind: ConnectorKind::GitLab,
+        instance: InstanceConfig {
+            url: Some("https://gitlab.example.test".to_string()),
+            ..InstanceConfig::default()
+        },
+        token: Some("glpat-fixture".to_string()),
+        check: Some("signed in as dev".to_string()),
+    };
+    let (_, effects) = state.next(Input::IntegrationsDone(vec![token.clone()]));
+    let [Effect::Save(draft), Effect::StartSession] = effects.as_slice() else {
+        panic!("no second summary: save and start, got {effects:?}");
+    };
+    assert_eq!(draft.connectors, vec![token]);
+}
+
+#[test]
+fn back_and_quit_from_the_team_summary() {
+    let (state, effects) = team_wizard().next(Input::Back);
+    assert_eq!(state.step, Step::Team);
+    assert_eq!(effects, vec![Effect::RollBack, Effect::Exit]);
+
+    let (state, _) = team_wizard().next(Input::Confirm);
+    let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
+    let (state, _) = state.next(Input::Back);
+    assert_eq!(state.step, Step::Team, "the team chose the provider");
+
+    let (state, _) = team_wizard().next(Input::Confirm);
+    let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
+    let (state, _) = state.next(Input::ModelTested {
+        model: "team-model".to_string(),
+        effort: None,
+    });
+    let (state, _) = state.next(Input::Back);
+    assert_eq!(state.step, Step::Model, "no permission step to go back to");
+}
+
+#[test]
+fn saving_the_team_draft_writes_only_what_the_team_did_not_set() {
+    let (dir, config) = file_config_with_team();
+    let (state, _) = team_wizard().next(Input::Confirm);
+    let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
+    let (state, _) = state.next(Input::ModelTested {
+        model: "team-model".to_string(),
+        effort: None,
+    });
+    let token = ConnectorDraft {
+        kind: ConnectorKind::GitLab,
+        instance: connectors::instance(&connectors::read_section(&config), ConnectorKind::GitLab),
+        token: Some("glpat-fixture".to_string()),
+        check: None,
+    };
+    let (_, effects) = state.next(Input::IntegrationsDone(vec![token]));
+
+    let mut txn = SecretTransaction::new(&config);
+    for effect in &effects {
+        if apply(&mut txn, effect).unwrap() == Applied::Started {
+            txn.commit();
+            break;
+        }
+    }
+
+    let user = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap_or_default();
+    for key in [
+        "active_provider",
+        "KAJI_MODE",
+        "KAJI_PROVIDER",
+        "connectors",
+        "team-model",
+    ] {
+        assert!(
+            !user.contains(key),
+            "{key} copied into the user file:\n{user}"
+        );
+    }
+    let secrets = std::fs::read_to_string(dir.path().join("secrets.yaml")).unwrap();
+    assert!(secrets.contains("KAJI_GITLAB_TOKEN"), "{secrets}");
+    assert_eq!(config.get_kaji_provider().unwrap(), "litellm");
+    assert_eq!(config.get_kaji_model().unwrap(), "team-model");
+}
+
+#[test]
+fn a_model_changed_in_the_wizard_does_not_pin_the_team_provider() {
+    let (dir, config) = file_config_with_team();
+    let (state, _) = team_wizard().next(Input::Confirm);
+    let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
+    let (state, _) = state.next(Input::ModelUntested {
+        model: "team-fast".to_string(),
+        effort: None,
+    });
+    let (_, effects) = state.next(Input::IntegrationsDone(Vec::new()));
+    let mut txn = SecretTransaction::new(&config);
+    apply(&mut txn, &effects[0]).unwrap();
+    txn.commit();
+
+    let user = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(!user.contains("active_provider"), "{user}");
+    assert_eq!(config.get_kaji_model().unwrap(), "team-fast");
+}
+
+fn hub_fixture() -> HubStatus {
+    HubStatus {
+        provider: Some("litellm".to_string()),
+        provider_name: Some("LiteLLM".to_string()),
+        model: Some("team-model".to_string()),
+        mode: KajiMode::SmartApprove,
+        mode_saved: false,
+        connectors: Some((1, 4)),
+        telemetry: TelemetryStatus {
+            endpoint: None,
+            endpoint_from_env: false,
+            capture: false,
+            capture_from_env: false,
+            disabled_by_env: false,
+        },
+        network: NetworkStatus {
+            ca_cert: None,
+            from_env: false,
+        },
+        extensions_enabled: 3,
+        extensions_total: 5,
+        custom_providers: 0,
+        locks: HubLocks::default(),
+    }
+}
+
+#[test]
+fn the_hub_names_the_provider_by_its_display_name() {
+    assert!(hub_screen(&hub_fixture(), 80).labels()[0].ends_with("LiteLLM · team-model"));
+}
+
+#[test]
+fn the_hub_marks_locked_rows_and_refuses_to_open_them() {
+    let (_dir, config) = file_config_with_team();
+    let mut status = hub_fixture();
+    status.locks = HubLocks::read(&config);
+    assert_eq!(
+        status.locks,
+        HubLocks {
+            team_file: Some("/etc/kaji/team.yaml".to_string()),
+            provider: true,
+            mode: true,
+            network: false,
+            telemetry: false,
+            connectors: Vec::new(),
+        }
+    );
+    assert_eq!(
+        render_plain(&hub_screen(&status, 80)),
+        "\
+◆  kaji settings
+│  ● Provider & model     LiteLLM · team-model · locked
+│  ○ Permission mode      Smart approve · locked
+│  ○ Connectors           1 of 4 set
+│  ○ Telemetry            OTLP off · no content
+│  ○ Network (custom CA)  system certificates only
+│  ○ Extensions           3 of 5 enabled
+│  ○ Custom providers     none
+│  ○ More settings        tool output, max turns, secrets
+│  ○ Done
+└"
+    );
+
+    assert_eq!(
+        hub_lock_reason(&status, HubChoice::Permission).as_deref(),
+        Some(
+            "The permission mode is locked by the team file /etc/kaji/team.yaml; \
+             ask your administrator to change it"
+        )
+    );
+    assert!(hub_lock_reason(&status, HubChoice::Network).is_none());
+    assert!(hub_lock_reason(&hub_fixture(), HubChoice::Provider).is_none());
+}
+
+#[test]
+fn a_team_connector_gets_only_its_token_saved() {
+    let (dir, config) = file_config_with_team();
+    let draft = ConnectorDraft {
+        kind: ConnectorKind::GitLab,
+        instance: connectors::instance(&connectors::read_section(&config), ConnectorKind::GitLab),
+        token: Some("glpat-fixture".to_string()),
+        check: None,
+    };
+    let mut txn = SecretTransaction::new(&config);
+    connectors::save(&mut txn, &draft).unwrap();
+    txn.commit();
+    assert!(!dir.path().join("config.yaml").exists());
+    assert_eq!(
+        config.get_secret::<String>("KAJI_GITLAB_TOKEN").unwrap(),
+        "glpat-fixture"
+    );
+
+    let error = connectors::remove(&config, ConnectorKind::GitLab).unwrap_err();
+    assert!(error.to_string().contains("team file"), "{error}");
+}
+
+#[test]
+fn an_abandoned_custom_endpoint_leaves_no_definition_file_and_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+    let definition = dir
+        .path()
+        .join("custom_providers")
+        .join("custom_gateway.json");
+    {
+        let mut txn = SecretTransaction::new(&config);
+        std::fs::create_dir_all(definition.parent().unwrap()).unwrap();
+        std::fs::write(&definition, "{}").unwrap();
+        config
+            .set_secret("CUSTOM_GATEWAY_API_KEY", &"fixture-key")
+            .unwrap();
+        txn.created_provider(definition.clone(), "CUSTOM_GATEWAY_API_KEY");
+    }
+    assert!(!definition.exists());
+    assert!(config
+        .get_secret::<String>("CUSTOM_GATEWAY_API_KEY")
+        .is_err());
+}
+
+#[test]
+fn a_kept_custom_endpoint_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+    let definition = dir.path().join("custom_gateway.json");
+    let mut txn = SecretTransaction::new(&config);
+    std::fs::write(&definition, "{}").unwrap();
+    txn.created_provider(definition.clone(), "CUSTOM_GATEWAY_API_KEY");
+    txn.commit();
+    assert!(definition.exists());
+}
+
+#[test]
+fn stdio_commands_offer_configured_ones_then_runners_found_on_path() {
+    let configured = vec![(
+        "npx -y @modelcontextprotocol/server-github".to_string(),
+        "github".to_string(),
+    )];
+    let suggestions = command_suggestions(&configured, &|program| program != "docker");
+    let values: Vec<(&str, &str)> = suggestions
+        .iter()
+        .map(|suggestion| (suggestion.value.as_str(), suggestion.source.as_str()))
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            (
+                "npx -y @modelcontextprotocol/server-github",
+                "used by github"
+            ),
+            ("npx -y", "then type the package to run"),
+            ("uvx", "then type the package to run"),
+        ]
+    );
+    assert!(is_command_start("uvx"));
+    assert!(!is_command_start("uvx mcp-server-git"));
+}
+
+#[test]
+fn http_uris_and_variable_names_are_listed_before_manual_entry() {
+    let uris = uri_suggestions(&[(
+        "https://mcp.example.test/mcp".to_string(),
+        "docs".to_string(),
+    )]);
+    assert_eq!(uris[0].value, "https://mcp.example.test/mcp");
+    assert_eq!(uris[1].value, "http://localhost:8000/mcp");
+
+    let names = env_name_suggestions(
+        &[("GITHUB_TOKEN".to_string(), "github".to_string())],
+        &[
+            "PATH".to_string(),
+            "JIRA_API_TOKEN".to_string(),
+            "HOME".to_string(),
+            "AWS_SECRET_ACCESS_KEY".to_string(),
+        ],
+    );
+    let values: Vec<&str> = names.iter().map(|name| name.value.as_str()).collect();
+    assert_eq!(
+        values,
+        vec!["GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "JIRA_API_TOKEN"]
+    );
+}
+
+#[test]
+fn the_check_fails_an_unreadable_ca_and_a_bad_telemetry_endpoint() {
+    let _env = env_lock::lock_env([
+        ("KAJI_CA_CERT_PATH", None::<&str>),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", None),
+        ("OTEL_SDK_DISABLED", None),
+        ("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", None),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.pem");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "KAJI_CA_CERT_PATH: {}\notel_exporter_otlp_endpoint: collector:4318\n",
+            missing.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+
+    let ca = ca_item(&config);
+    assert_eq!(ca.status, Status::Fail);
+    assert!(ca.fix.as_deref().unwrap().contains("KAJI_CA_CERT_PATH"));
+
+    let telemetry = telemetry_item(&config);
+    assert_eq!(telemetry.status, Status::Fail);
+    assert_eq!(
+        telemetry.detail,
+        "collector:4318 is not an http:// or https:// address"
+    );
+
+    let pem = dir.path().join("company.pem");
+    std::fs::write(
+        &pem,
+        "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    config
+        .set_param("KAJI_CA_CERT_PATH", pem.display().to_string())
+        .unwrap();
+    assert_eq!(ca_item(&config).status, Status::Ok);
+}

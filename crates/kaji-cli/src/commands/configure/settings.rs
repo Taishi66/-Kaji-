@@ -8,6 +8,7 @@ use std::path::Path;
 use kaji::config::{Config, KajiMode};
 
 use super::rows::{label_width, layout, row, screen, Screen, Suggestion, WIDE_LAYOUT_MIN_COLUMNS};
+use super::team::HubLocks;
 
 pub const PERMISSION_MODES: [KajiMode; 4] = [
     KajiMode::SmartApprove,
@@ -86,11 +87,10 @@ pub fn permission_screen(current: Option<KajiMode>, columns: usize) -> Screen<Mo
     )
 }
 
-pub const OTLP_ENDPOINT_KEY: &str = "otel_exporter_otlp_endpoint";
-/// Added for the hub: read like every config key, so the environment
-/// variable of the same name in upper case wins over the file.
-pub const CAPTURE_CONTENT_KEY: &str = "otel_instrumentation_genai_capture_message_content";
-pub use kaji::telemetry_policy::CAPTURE_MESSAGE_CONTENT_ENV as CAPTURE_CONTENT_ENV;
+pub use kaji::telemetry_policy::{
+    CAPTURE_MESSAGE_CONTENT_ENV as CAPTURE_CONTENT_ENV,
+    CAPTURE_MESSAGE_CONTENT_KEY as CAPTURE_CONTENT_KEY, OTLP_ENDPOINT_KEY,
+};
 pub const LOCAL_COLLECTOR_ENDPOINT: &str = "http://localhost:4318";
 pub const CA_CERT_KEY: &str = "KAJI_CA_CERT_PATH";
 
@@ -129,20 +129,6 @@ pub fn telemetry_status(config: &Config, env: &dyn Fn(&str) -> Option<String>) -
         },
         disabled_by_env: set("OTEL_SDK_DISABLED")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
-    }
-}
-
-/// Makes the saved content-capture choice visible to the telemetry code,
-/// which reads the environment variable; a value already in the environment wins.
-pub fn promote_capture_content(config: &Config) {
-    if std::env::var_os(CAPTURE_CONTENT_ENV).is_some() {
-        return;
-    }
-    if config
-        .get_param_from_files::<bool>(CAPTURE_CONTENT_KEY)
-        .unwrap_or(false)
-    {
-        std::env::set_var(CAPTURE_CONTENT_ENV, "true");
     }
 }
 
@@ -231,10 +217,7 @@ pub fn endpoint_suggestions(status: &TelemetryStatus) -> Vec<Suggestion> {
     suggestions
 }
 
-pub fn is_endpoint(value: &str) -> bool {
-    url::Url::parse(value.trim())
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
+pub use kaji::config::team::is_endpoint;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkStatus {
@@ -332,6 +315,8 @@ pub fn network_screen(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubStatus {
     pub provider: Option<String>,
+    /// The provider's display name, shown instead of its id.
+    pub provider_name: Option<String>,
     pub model: Option<String>,
     pub mode: KajiMode,
     pub mode_saved: bool,
@@ -342,6 +327,7 @@ pub struct HubStatus {
     pub extensions_enabled: usize,
     pub extensions_total: usize,
     pub custom_providers: usize,
+    pub locks: HubLocks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -357,22 +343,51 @@ pub enum HubChoice {
     Done,
 }
 
+/// The reason a hub row cannot be opened, when the team file locks it.
+pub fn hub_lock_reason(status: &HubStatus, choice: HubChoice) -> Option<String> {
+    let locks = &status.locks;
+    let what = match choice {
+        HubChoice::Provider if locks.provider => "The provider and model",
+        HubChoice::Permission if locks.mode => "The permission mode",
+        HubChoice::Network if locks.network => "The company CA",
+        HubChoice::Telemetry if locks.telemetry => "Telemetry",
+        _ => return None,
+    };
+    Some(locks.reason(what))
+}
+
 pub fn hub_screen(status: &HubStatus, columns: usize) -> Screen<HubChoice> {
     let total = label_width(columns);
     let cell = |name: &str, value: &str| layout(&[(name, 20), (value, 0)], total);
-    let provider = match (&status.provider, &status.model) {
+    let locked = |value: String, locked: bool| {
+        if locked {
+            format!("{value} · locked")
+        } else {
+            value
+        }
+    };
+    let provider = match (
+        status.provider_name.as_ref().or(status.provider.as_ref()),
+        &status.model,
+    ) {
         (Some(provider), Some(model)) => format!("{provider} · {model}"),
         (Some(provider), None) => format!("{provider} · no model"),
         _ => "not set".to_string(),
     };
-    let mode = if status.mode_saved {
+    let mode = if status.mode_saved || status.locks.mode {
         mode_name(status.mode).to_string()
     } else {
         format!("{} (default)", mode_name(status.mode))
     };
     let mut rows = vec![
-        row(HubChoice::Provider, cell("Provider & model", &provider)),
-        row(HubChoice::Permission, cell("Permission mode", &mode)),
+        row(
+            HubChoice::Provider,
+            cell("Provider & model", &locked(provider, status.locks.provider)),
+        ),
+        row(
+            HubChoice::Permission,
+            cell("Permission mode", &locked(mode, status.locks.mode)),
+        ),
     ];
     if let Some((set, total_connectors)) = status.connectors {
         let text = match set {
@@ -384,11 +399,17 @@ pub fn hub_screen(status: &HubStatus, columns: usize) -> Screen<HubChoice> {
     rows.extend([
         row(
             HubChoice::Telemetry,
-            cell("Telemetry", &telemetry_summary(&status.telemetry)),
+            cell(
+                "Telemetry",
+                &locked(telemetry_summary(&status.telemetry), status.locks.telemetry),
+            ),
         ),
         row(
             HubChoice::Network,
-            cell("Network (custom CA)", &network_summary(&status.network)),
+            cell(
+                "Network (custom CA)",
+                &locked(network_summary(&status.network), status.locks.network),
+            ),
         ),
         row(
             HubChoice::Extensions,
@@ -417,4 +438,67 @@ pub fn hub_screen(status: &HubStatus, columns: usize) -> Screen<HubChoice> {
         row(HubChoice::Done, "Done".to_string()),
     ]);
     screen("kaji settings", rows, HubChoice::Provider, usize::MAX)
+}
+
+/// Programs that start most stdio MCP servers, with the start of their command.
+pub const COMMAND_RUNNERS: [(&str, &str); 3] = [
+    ("npx", "npx -y"),
+    ("uvx", "uvx"),
+    ("docker", "docker run -i --rm"),
+];
+
+/// A runner alone: the package or image still has to be typed.
+pub fn is_command_start(command: &str) -> bool {
+    let command = command.trim();
+    COMMAND_RUNNERS.iter().any(|(_, start)| *start == command)
+}
+
+/// Commands for a new stdio extension: those other extensions already run,
+/// then the runners found on this machine.
+pub fn command_suggestions(
+    configured: &[(String, String)],
+    on_path: &dyn Fn(&str) -> bool,
+) -> Vec<Suggestion> {
+    let mut suggestions: Vec<Suggestion> = configured
+        .iter()
+        .map(|(command, name)| Suggestion::new(command.clone(), format!("used by {name}")))
+        .collect();
+    suggestions.extend(
+        COMMAND_RUNNERS
+            .iter()
+            .filter(|(program, _)| on_path(program))
+            .map(|(_, start)| Suggestion::new(*start, "then type the package to run")),
+    );
+    suggestions
+}
+
+pub const LOCAL_MCP_URI: &str = "http://localhost:8000/mcp";
+
+pub fn uri_suggestions(configured: &[(String, String)]) -> Vec<Suggestion> {
+    let mut suggestions: Vec<Suggestion> = configured
+        .iter()
+        .map(|(uri, name)| Suggestion::new(uri.clone(), format!("used by {name}")))
+        .collect();
+    suggestions.push(Suggestion::new(LOCAL_MCP_URI, "server on this machine"));
+    suggestions
+}
+
+/// Variable names for an extension: those other extensions use, then the
+/// variables of this environment that look like keys or tokens.
+pub fn env_name_suggestions(used: &[(String, String)], environment: &[String]) -> Vec<Suggestion> {
+    let mut suggestions: Vec<Suggestion> = used
+        .iter()
+        .map(|(key, name)| Suggestion::new(key.clone(), format!("used by {name}")))
+        .collect();
+    let mut found: Vec<&String> = environment
+        .iter()
+        .filter(|name| kaji::config::team::looks_secret(name))
+        .collect();
+    found.sort();
+    suggestions.extend(
+        found
+            .into_iter()
+            .map(|name| Suggestion::new(name.clone(), "set in your environment")),
+    );
+    suggestions
 }
