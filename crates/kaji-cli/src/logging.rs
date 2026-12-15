@@ -34,19 +34,31 @@ mod tests {
     use std::env;
     use tempfile::TempDir;
 
-    fn setup_temp_home() -> TempDir {
+    const LANGFUSE_VARS: [&str; 5] = [
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_URL",
+        "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
+        "LANGFUSE_INIT_PROJECT_SECRET_KEY",
+    ];
+
+    /// A throwaway home, with `KAJI_PATH_ROOT` and `cleared` unset, held under
+    /// the env lock so no other test moves the kaji directories meanwhile.
+    fn setup_temp_home(cleared: &[&'static str]) -> (TempDir, env_lock::EnvGuard<'static>) {
         let temp_dir = TempDir::new().unwrap();
-        if cfg!(windows) {
-            env::set_var("USERPROFILE", temp_dir.path());
-        } else {
-            env::set_var("HOME", temp_dir.path());
-        }
-        temp_dir
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let mut variables: Vec<(&'static str, Option<String>)> = vec![
+            (home, Some(temp_dir.path().to_string_lossy().into_owned())),
+            ("KAJI_PATH_ROOT", None),
+        ];
+        variables.extend(cleared.iter().map(|name| (*name, None)));
+        let guard = env_lock::lock_env(variables);
+        (temp_dir, guard)
     }
 
     #[test]
     fn test_log_directory_creation() {
-        let _temp_dir = setup_temp_home();
+        let (_temp_dir, _env) = setup_temp_home(&[]);
         let log_dir = kaji::logging::prepare_log_directory("cli", true).unwrap();
         assert!(log_dir.exists());
         assert!(log_dir.is_dir());
@@ -59,25 +71,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_langfuse_layer_creation() {
-        let _temp_dir = setup_temp_home();
-
-        let original_vars = [
-            ("LANGFUSE_PUBLIC_KEY", env::var("LANGFUSE_PUBLIC_KEY").ok()),
-            ("LANGFUSE_SECRET_KEY", env::var("LANGFUSE_SECRET_KEY").ok()),
-            ("LANGFUSE_URL", env::var("LANGFUSE_URL").ok()),
-            (
-                "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
-                env::var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY").ok(),
-            ),
-            (
-                "LANGFUSE_INIT_PROJECT_SECRET_KEY",
-                env::var("LANGFUSE_INIT_PROJECT_SECRET_KEY").ok(),
-            ),
-        ];
-
-        for (var, _) in &original_vars {
-            env::remove_var(var);
-        }
+        let (_temp_dir, _env) = setup_temp_home(&LANGFUSE_VARS);
 
         assert!(langfuse_layer::create_langfuse_observer().is_none());
 
@@ -93,20 +87,13 @@ mod tests {
 
         env::remove_var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY");
         assert!(langfuse_layer::create_langfuse_observer().is_none());
-
-        for (var, value) in original_vars {
-            match value {
-                Some(val) => env::set_var(var, val),
-                None => env::remove_var(var),
-            }
-        }
     }
 
     #[tokio::test]
     async fn test_default_filter_avoids_debug_by_default() {
         // The shared helper honours RUST_LOG; without it the defaults apply.
         // We just smoke-check that building the subscriber doesn't panic.
-        let _temp_dir = setup_temp_home();
+        let (_temp_dir, _env) = setup_temp_home(&[]);
         let config = kaji::logging::LoggingConfig {
             component: "cli-test",
             name: None,
