@@ -135,24 +135,34 @@ reaches Prometheus as `kaji_team`.
 
 **Guarantees, and how they are checked.**
 
-- The label allowlist (`LABEL_ALLOWLIST` in
-  `crates/kaji/src/telemetry_metrics.rs`) is the only source of label keys;
-  `otel_metrics_test` fails if a point carries any other key, in either loop.
-- The same test puts a sentinel string in the prompt, the MCP tool
-  arguments and output, and a background command, with the content switch
-  off and on, and fails if it reaches any metric name, description, unit,
-  label or label value.
-- `otel_metrics_test` also runs one scripted turn through each loop and
-  fails if the two loops differ in instruments or label keys.
+- kaji enforces the label allowlist (`LABEL_ALLOWLIST` in
+  `crates/kaji/src/telemetry_metrics.rs`) itself: the meter provider it
+  installs has a view that drops every other label key from every metric,
+  including counters recorded through `tracing` events and the `message`
+  field of those events. A collector of your own receives no other key.
+- `otel_metrics_test` records `tracing` metrics with arbitrary fields and
+  sentinel strings through that provider and fails if any key outside the
+  allowlist, or any sentinel, comes out.
+- The same test runs scripted turns through both loops, with a sentinel
+  string in the prompt, the MCP tool arguments and output, and a background
+  command, the content switch off and on. It fails if any label key is off
+  the allowlist, if a sentinel reaches a metric name, description, unit,
+  label or value, or if the two loops differ in instruments or label keys.
+  `otel_span_parity_test` does the same for every metric of a turn that
+  raises a prompt-injection finding (sentinel in the command).
 - The collector in `deploy/telemetry/` keeps only these labels again
-  (`keep_keys`), and drops every resource attribute except `service.name`
-  and `service.namespace`.
+  (`keep_keys`), as defence in depth, and drops every resource attribute
+  except `service.name` and `service.namespace`.
 
-Older counters emitted through `tracing` (`kaji.session_starts`,
-`kaji.tool_calls`, `kaji.recipe_runs`, `kaji.prompt_injection_*`, …) are still
-exported. They carry their own labels (session type, recipe or command name,
-security action, and the event's static message), which the allowlist above
-does not cover; the kit's collector reduces them to the allowlist.
+Older counters recorded through `tracing` are still exported, reduced to
+the allowlist, so most of them carry no label at all:
+`kaji.session_starts`, `kaji.session_completions`, `kaji.session_duration_ms`
+(CLI and scheduled sessions), `kaji.recipe_runs`, `kaji.cli_commands`,
+`kaji.prompt_injection_*` and `kaji.security_*_classifier_enabled`.
+`kaji.prompt_injection_user_decisions` carries `kaji.permission.decision`
+(`allowed`, `denied`). `kaji.tool_calls`, `kaji.tool_completions` and
+`kaji.session_tokens` were removed: `gen_ai.execute_tool.duration` and the
+`gen_ai.client.inference.usage.*` counters count the same thing.
 
 **Settings hub.** The Telemetry row of `kaji configure` shows and sets the
 OTLP endpoint (`otel_exporter_otlp_endpoint`) and the content switch
