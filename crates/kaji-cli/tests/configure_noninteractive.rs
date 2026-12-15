@@ -431,6 +431,121 @@ fn secret_set_refuses_an_empty_stdin_and_a_setting_name() {
     assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
 }
 
+fn squeezed_line(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix} line in\n{text}"))
+}
+
+const USER_TELEMETRY_ENV: [(&str, &str); 3] = [
+    (
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "http://env-collector.example.test:4318",
+    ),
+    ("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true"),
+    ("KAJI_TELEMETRY_TEAM", "env-team"),
+];
+
+#[test]
+fn check_and_print_effective_report_the_locked_telemetry_the_exporter_uses() {
+    let machine = Machine::new(fake_server());
+    let team = std::fs::read_to_string(&machine.team_file)
+        .unwrap()
+        .replace("  KAJI_TELEMETRY_TEAM: platform\n", "")
+        .replace(
+            "locked:\n",
+            "locked:\n  otel_exporter_otlp_endpoint: http://locked-collector.example.test:4318\n  otel_instrumentation_genai_capture_message_content: false\n  KAJI_TELEMETRY_TEAM: locked-team\n",
+        );
+    std::fs::write(&machine.team_file, team).unwrap();
+    let output = machine.run(&["configure", "set", "KAJI_TELEMETRY_TEAM", "user-team"]);
+    assert_eq!(output.status.code(), Some(3), "{}", describe(&output));
+
+    let output = machine
+        .command(&["configure", "--check", "--offline"])
+        .envs(USER_TELEMETRY_ENV)
+        .output()
+        .unwrap();
+    assert_eq!(
+        squeezed_line(&stdout(&output), "ok Telemetry"),
+        "ok Telemetry OTLP to http://locked-collector.example.test:4318, no content, team locked-team",
+        "{}",
+        describe(&output)
+    );
+
+    let output = machine
+        .command(&["configure", "--print-effective"])
+        .envs(USER_TELEMETRY_ENV)
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    assert_eq!(
+        squeezed_line(&text, "otel_exporter_otlp_endpoint "),
+        "otel_exporter_otlp_endpoint http://locked-collector.example.test:4318 team (locked)"
+    );
+    assert_eq!(
+        squeezed_line(&text, "otel_instrumentation_genai_capture_message_content "),
+        "otel_instrumentation_genai_capture_message_content false team (locked)"
+    );
+    assert_eq!(
+        squeezed_line(&text, "KAJI_TELEMETRY_TEAM "),
+        "KAJI_TELEMETRY_TEAM locked-team team (locked)"
+    );
+}
+
+#[test]
+fn check_and_print_effective_tell_saved_telemetry_from_the_environment() {
+    let machine = Machine::new(fake_server());
+    let output = machine.run(&[
+        "configure",
+        "set",
+        "otel_exporter_otlp_endpoint",
+        "http://user-collector.example.test:4318",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+
+    let output = machine.run(&["configure", "--check", "--offline"]);
+    assert_eq!(
+        squeezed_line(&stdout(&output), "ok Telemetry"),
+        "ok Telemetry OTLP to http://user-collector.example.test:4318, no content, team platform",
+        "{}",
+        describe(&output)
+    );
+    let text = stdout(&machine.run(&["configure", "--print-effective"]));
+    assert_eq!(
+        squeezed_line(&text, "otel_exporter_otlp_endpoint "),
+        "otel_exporter_otlp_endpoint http://user-collector.example.test:4318 user"
+    );
+    assert_eq!(
+        squeezed_line(&text, "KAJI_TELEMETRY_TEAM "),
+        "KAJI_TELEMETRY_TEAM platform team (default)"
+    );
+
+    let output = machine
+        .command(&["configure", "--check", "--offline"])
+        .envs(USER_TELEMETRY_ENV)
+        .output()
+        .unwrap();
+    assert_eq!(
+        squeezed_line(&stdout(&output), "ok Telemetry"),
+        "ok Telemetry OTLP to http://env-collector.example.test:4318, content exported, team env-team",
+        "{}",
+        describe(&output)
+    );
+
+    let output = machine
+        .command(&["configure", "--check", "--offline"])
+        .env("KAJI_TELEMETRY_TEAM", "a,b=c")
+        .output()
+        .unwrap();
+    let line = squeezed_line(&stdout(&output), "warn Telemetry");
+    assert!(
+        line.contains("\"a,b=c\" is not exported"),
+        "{}",
+        describe(&output)
+    );
+}
+
 #[test]
 fn print_effective_names_where_each_value_comes_from() {
     let machine = Machine::new(fake_server());

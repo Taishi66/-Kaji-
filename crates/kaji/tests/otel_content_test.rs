@@ -256,6 +256,17 @@ async fn export_turn(
     capture: Option<&str>,
     scenario: Scenario,
 ) -> Exported {
+    export_turn_with_team(state_machine, capture, scenario, None).await
+}
+
+/// The turn as kaji runs it when `team_file` is the team file: the entry
+/// point applies the telemetry settings before the agent starts.
+async fn export_turn_with_team(
+    state_machine: Option<&str>,
+    capture: Option<&str>,
+    scenario: Scenario,
+    team_file: Option<&str>,
+) -> Exported {
     let tmp = tempfile::tempdir().unwrap();
     let memory_dir = tmp.path().join("memory");
     std::fs::create_dir_all(&memory_dir).unwrap();
@@ -269,6 +280,17 @@ async fn export_turn(
         ("KAJI_SHELL_SANDBOX", None),
         ("KAJI_MAX_BACKGROUND_PROCESSES", None),
     ]);
+    if let Some(team_file) = team_file {
+        let team = kaji::config::team::TeamConfig::parse(&tmp.path().join("team.yaml"), team_file)
+            .unwrap();
+        let config = kaji::config::Config::new_with_file_secrets(
+            tmp.path().join("config.yaml"),
+            tmp.path().join("secrets.yaml"),
+        )
+        .unwrap()
+        .with_team(team);
+        kaji::telemetry_policy::apply_config(&config);
+    }
 
     let span_exporter = InMemorySpanExporter::default();
     let tracer_provider = SdkTracerProvider::builder()
@@ -469,6 +491,32 @@ async fn content_switch_exports_content_in_gen_ai_fields() {
                 .is_some_and(|result| result.contains(RESULT_SENTINEL)),
             "{state_machine:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_team_file_locking_the_switch_off_wins_over_the_variable() {
+    let team_file = "locked:\n  otel_instrumentation_genai_capture_message_content: false\n";
+    for state_machine in LOOPS {
+        let exported = export_turn_with_team(
+            state_machine,
+            Some("true"),
+            Scenario::McpTool,
+            Some(team_file),
+        )
+        .await;
+        assert!(
+            exported.spans.len() > 2,
+            "{state_machine:?}: the turn exported {} spans",
+            exported.spans.len()
+        );
+        for sentinel in SENTINELS {
+            assert!(
+                leaks(&exported, sentinel).is_empty(),
+                "{state_machine:?}: {sentinel} exported in {:?}",
+                leaks(&exported, sentinel)
+            );
+        }
     }
 }
 
