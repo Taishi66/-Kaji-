@@ -812,6 +812,51 @@ fn a_sandbox_that_cannot_start_says_why_and_what_an_administrator_can_do() {
 }
 
 #[test]
+fn the_check_names_an_enabled_extension_the_workspace_sandbox_refuses() {
+    use kaji_cli::commands::configure::check::sandbox_extensions_item;
+    let dir = tempfile::tempdir().unwrap();
+    let config_with = |extensions: &str| {
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, extensions).unwrap();
+        Config::new_with_file_secrets(path, dir.path().join("secrets.yaml")).unwrap()
+    };
+
+    let enabled = config_with(
+        "\
+extensions:
+  computercontroller:
+    enabled: true
+    type: builtin
+    name: computercontroller
+    display_name: Computer Controller
+    timeout: 300
+",
+    );
+    let item = sandbox_extensions_item(&enabled).expect("an enabled computercontroller is named");
+    assert_eq!(item.status, Status::Ok);
+    for expected in [
+        "computercontroller",
+        "automation_script",
+        "computer_control",
+    ] {
+        assert!(item.detail.contains(expected), "{expected}: {item:?}");
+    }
+
+    let disabled = config_with(
+        "\
+extensions:
+  computercontroller:
+    enabled: false
+    type: builtin
+    name: computercontroller
+    display_name: Computer Controller
+    timeout: 300
+",
+    );
+    assert_eq!(sandbox_extensions_item(&disabled), None);
+}
+
+#[test]
 fn locked_telemetry_and_connector_rows_say_so_before_they_are_opened() {
     use kaji_cli::commands::configure::settings::{
         capture_state, telemetry_screen, telemetry_status,

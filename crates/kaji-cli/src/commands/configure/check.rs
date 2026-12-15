@@ -143,6 +143,12 @@ pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
     items.push(sandbox_item(config).await);
+    if matches!(
+        kaji::agents::platform_extensions::developer::sandbox::configured_mode(),
+        Ok(kaji::agents::platform_extensions::developer::sandbox::ShellSandbox::Workspace)
+    ) {
+        items.extend(sandbox_extensions_item(config));
+    }
     items.push(telemetry_item(config));
     CheckReport { items }
 }
@@ -491,6 +497,23 @@ pub fn sandbox_unavailable_item(
         turn_off.to_string()
     };
     CheckItem::new("sandbox", "Shell sandbox", Status::Fail, detail).fix(fix)
+}
+
+/// Under the workspace sandbox, names the enabled extension whose tools it
+/// refuses, so the user learns it here rather than from a refused call.
+pub fn sandbox_extensions_item(config: &Config) -> Option<CheckItem> {
+    use kaji::config::extensions::{get_enabled_extensions_with_config, name_to_key};
+    get_enabled_extensions_with_config(config)
+        .iter()
+        .any(|extension| name_to_key(&extension.name()) == "computercontroller")
+        .then(|| {
+            CheckItem::new(
+                "sandbox-extensions",
+                "Sandbox scope",
+                Status::Ok,
+                "computercontroller is enabled: the workspace shell sandbox refuses its automation_script and computer_control tools, and its document and cache writes outside the project",
+            )
+        })
 }
 
 pub fn ca_item(config: &Config) -> CheckItem {
