@@ -1108,6 +1108,10 @@ pub struct App {
     /// Keys arriving this soon after an approval opens, or after the last
     /// key, are ignored.
     pub approval_guard: Duration,
+    /// The guard of the y/n question on screen other than a tool approval
+    /// (SPEC gate, restore, workflow gate), renewed each time one comes up.
+    pub modal_guard: approval::KeyGuard,
+    guarded_modal: Option<Modal>,
     /// `e` on the approval: the reason being typed. The denial waits for it.
     pub denial_reason: Option<String>,
     /// Approvals that arrived while another was on screen, in arrival order.
@@ -1362,6 +1366,8 @@ impl App {
             approval_detail: None,
             approval_ui: approval::ApprovalUi::default(),
             approval_guard: approval::TYPE_THROUGH_GUARD,
+            modal_guard: approval::KeyGuard::default(),
+            guarded_modal: None,
             denial_reason: None,
             approval_queue: std::collections::VecDeque::new(),
             last_key_at: None,
@@ -3773,6 +3779,7 @@ impl App {
         self.denial_reason = None;
         let waited = self
             .approval_ui
+            .guard
             .opened
             .map(|opened| opened.elapsed())
             .unwrap_or_default();
@@ -3804,19 +3811,25 @@ impl App {
     /// screen. The call's text is built here, once, which keeps the `write`
     /// file read off the per-frame draw path.
     ///
-    /// A dialog never takes keys typed for something else: letters answer it
-    /// only once the keyboard has been quiet for `approval_guard` since it
-    /// opened and since the last key, and never when the composer held unsent
-    /// text as it opened (↑↓ and Enter still answer, Esc denies).
+    /// A dialog never takes keys typed for something else
+    /// ([`approval::KeyGuard`]): a key answers it only once the keyboard has
+    /// been quiet for `approval_guard` since it opened and since the last key,
+    /// and, when the composer held unsent text as it opened, only after the
+    /// user gave it the keyboard with F4 (Esc still denies).
     pub fn open_tool_approval(&mut self, request: ToolApprovalRequest) {
         if self.tool_approval.is_some() {
             self.approval_queue.push_back(request);
             return;
         }
-        self.approval_detail = Some(request.detail_text(&self.working_dir));
-        self.approval_ui = approval::ApprovalUi::opened_now();
-        self.approval_ui.last_key = self.last_key_at;
-        self.approval_ui.letters_off = !self.input.trim().is_empty();
+        let working_dir = request
+            .delegated
+            .as_ref()
+            .map_or(self.working_dir.as_path(), |call| {
+                call.working_dir.as_path()
+            });
+        self.approval_detail = Some(request.detail_text(working_dir));
+        self.approval_ui =
+            approval::ApprovalUi::opened_now(self.last_key_at, !self.input.trim().is_empty());
         self.tool_approval = Some(request);
     }
 
@@ -3887,17 +3900,12 @@ impl App {
         {
             return Action::None;
         }
-        if self.approval_ui.within_guard(self.approval_guard) {
-            self.approval_ui.hold_key();
+        if !self.approval_ui.guard.admit(key, self.approval_guard) {
             return Action::None;
         }
         let Some(request) = self.tool_approval.as_ref() else {
             return Action::None;
         };
-        if self.approval_ui.letters_off && matches!(key.code, KeyCode::Char(_)) {
-            self.approval_ui.hold_key();
-            return Action::None;
-        }
         let offered = approval::choices(request);
         let picked = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(approval::Choice::Once),
@@ -4076,6 +4084,25 @@ impl App {
             .find(|modal| self.modal_is_open(*modal))
     }
 
+    /// Renews [`Self::modal_guard`] when a SPEC gate, restore or workflow
+    /// gate question comes up, including when the tool approval that hid it
+    /// closes: a key meant for that approval never answers the question
+    /// beneath. Called before each draw and on each event.
+    pub fn sync_modal_guard(&mut self) {
+        let active = self.active_modal();
+        if active == self.guarded_modal {
+            return;
+        }
+        self.guarded_modal = active;
+        if matches!(
+            active,
+            Some(Modal::Gate | Modal::Restore | Modal::WorkflowGate)
+        ) {
+            self.modal_guard =
+                approval::KeyGuard::opened_now(self.last_key_at, !self.input.trim().is_empty());
+        }
+    }
+
     fn modal_is_open(&self, modal: Modal) -> bool {
         match modal {
             Modal::ToolApproval => self.tool_approval.is_some(),
@@ -4137,6 +4164,7 @@ impl App {
     }
 
     pub fn on_event(&mut self, ev: &Event) -> Action {
+        self.sync_modal_guard();
         if let Event::Mouse(mouse) = ev {
             // The finder and the pickers are overlays: the wheel under them
             // would scroll a chat the overlay is covering.
@@ -4182,7 +4210,7 @@ impl App {
                     Some(reason) => {
                         reason.extend(flatten_newlines(text).chars().filter(|c| !c.is_control()))
                     }
-                    None => self.approval_ui.hold_key(),
+                    None => self.approval_ui.guard.hold_key(),
                 }
                 return Action::None;
             }
@@ -4393,7 +4421,15 @@ impl App {
         // la même que le rendu dessine. Deux chaînes séparées avaient divergé :
         // le `y` d'une question d'annulation affichée accordait la permission
         // d'outil restée dessous.
-        match self.active_modal() {
+        let active = self.active_modal();
+        if matches!(
+            active,
+            Some(Modal::Gate | Modal::Restore | Modal::WorkflowGate)
+        ) && !self.modal_guard.admit(key, self.approval_guard)
+        {
+            return Action::None;
+        }
+        match active {
             Some(Modal::ToolApproval)
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.code == KeyCode::Char('t') =>
@@ -7022,6 +7058,7 @@ mod tests {
     #[test]
     fn a_modal_still_owns_the_keyboard_over_the_viewer() {
         let (mut app, _dir) = app_with_open_viewer();
+        app.approval_guard = Duration::ZERO;
         app.gate_open = true;
         assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::GateApprove);
     }
@@ -7692,6 +7729,7 @@ mod tests {
     #[test]
     fn a_modal_still_owns_the_keyboard_over_the_explorer() {
         let (mut app, _dir) = app_with_open_explorer();
+        app.approval_guard = Duration::ZERO;
         app.gate_open = true;
         assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::GateApprove);
     }
@@ -7809,6 +7847,7 @@ mod tests {
     #[test]
     fn gate_mode_maps_y_and_n() {
         let mut app = App::new(None);
+        app.approval_guard = Duration::ZERO;
         app.gate_open = true;
         assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::GateApprove);
         app.gate_open = true;
@@ -9262,8 +9301,8 @@ mod tests {
     }
 
     fn approval_typed_after(app: &mut App, delay: Duration, code: KeyCode) -> Action {
-        app.approval_ui.opened = Instant::now().checked_sub(delay);
-        app.approval_ui.last_key = app.approval_ui.opened;
+        app.approval_ui.guard.opened = Instant::now().checked_sub(delay);
+        app.approval_ui.guard.last_key = app.approval_ui.guard.opened;
         app.on_event(&key(code))
     }
 
@@ -9505,7 +9544,7 @@ mod tests {
             );
             let mut answers = play(&mut app, &[KeyCode::Char('e')]);
             approval_request(&mut app, "call-tree", "tree", object!({ "path": "." }));
-            app.approval_ui.opened = Instant::now().checked_sub(Duration::from_secs(1));
+            app.approval_ui.guard.opened = Instant::now().checked_sub(Duration::from_secs(1));
             assert_eq!(
                 app.tool_approval
                     .as_ref()
@@ -9553,7 +9592,9 @@ mod tests {
     }
 
     /// Typing "yes always" into the composer as a dialog pops up approves
-    /// nothing, however long the dialog has been on screen.
+    /// nothing, however long the dialog has been on screen: with text in the
+    /// composer, no key (letters, arrows, Enter) answers until F4 gives the
+    /// dialog the keyboard, and the composer keeps its text.
     #[test]
     fn typing_into_the_composer_as_a_dialog_opens_approves_nothing() {
         let mut app = App::new(None);
@@ -9565,19 +9606,192 @@ mod tests {
             "shell",
             object!({ "command": "rm -r build" }),
         );
-        app.approval_ui.opened = Instant::now().checked_sub(Duration::from_secs(2));
-        app.approval_ui.last_key = None;
+        let settle = |app: &mut App| {
+            app.approval_ui.guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+            app.approval_ui.guard.last_key = None;
+        };
+        settle(&mut app);
         let answers = play(&mut app, &typed("s always"));
         assert_eq!(allows(&answers), 0, "{answers:?}");
         assert!(app.tool_approval.is_some(), "the dialog is still waiting");
         assert!(app.approval_ui.note().is_some(), "the dialog says why");
-        app.approval_ui.last_key = None;
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+            settle(&mut app);
+            assert_eq!(
+                app.on_event(&key(code)),
+                Action::None,
+                "{code:?} answers nothing before F4"
+            );
+        }
+        settle(&mut app);
+        assert_eq!(app.on_event(&key(approval::FOCUS_KEY)), Action::None);
+        settle(&mut app);
         app.on_event(&key(KeyCode::Down));
+        settle(&mut app);
         assert_eq!(
             app.on_event(&key(KeyCode::Enter)),
             Action::ToolAnswer(Permission::AllowOnce),
-            "↑↓ and Enter still answer"
+            "once given the keyboard, ↑↓ and Enter answer"
         );
+        assert_eq!(app.input, "ye", "the composer keeps its text");
+    }
+
+    /// The scenario of the review: a draft in the composer, the dialog on
+    /// screen for a while, then ↓ and Enter meant for the composer.
+    #[test]
+    fn down_then_enter_with_a_draft_in_the_composer_approves_nothing() {
+        let mut app = App::new(None);
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+        play(&mut app, &typed("draft"));
+        approval_request(&mut app, "call-1", "shell", object!({ "command": "ls" }));
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            app.approval_ui.guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+            app.approval_ui.guard.last_key = None;
+            assert_eq!(app.on_event(&key(code)), Action::None, "{code:?}");
+        }
+        assert!(app.tool_approval.is_some());
+        app.approval_ui.guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+        app.approval_ui.guard.last_key = None;
+        assert_eq!(
+            app.on_event(&key(KeyCode::Esc)),
+            Action::ToolAnswer(Permission::DenyOnce),
+            "Esc still denies without F4"
+        );
+        assert_eq!(app.input, "draft");
+    }
+
+    /// A key meant for a tool dialog never answers the y/n question it hid:
+    /// the question beneath ignores keys for the guard once it shows again.
+    #[test]
+    fn a_key_meant_for_the_tool_dialog_never_answers_the_question_beneath() {
+        type Open = fn(&mut App);
+        let questions: [(&str, Open); 3] = [
+            ("restore", |app| {
+                app.pending_restore = Some("7a19".to_string())
+            }),
+            ("gate", |app| app.gate_open = true),
+            ("workflow gate", |app| {
+                app.pending_workflow_gate = Some("deploie".to_string())
+            }),
+        ];
+        for (name, open) in questions {
+            let mut app = App::new(None);
+            app.approval_guard = approval::TYPE_THROUGH_GUARD;
+            open(&mut app);
+            app.on_event(&Event::FocusGained);
+            approval_request(&mut app, "call-1", "shell", object!({ "command": "ls" }));
+            app.approval_ui.guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+            app.approval_ui.guard.last_key = None;
+            let answers = play(&mut app, &[KeyCode::Char('y')]);
+            assert_eq!(
+                allows(&answers),
+                1,
+                "{name}: the tool dialog took the first y"
+            );
+            assert_eq!(
+                app.on_event(&key(KeyCode::Char('y'))),
+                Action::None,
+                "{name}: the second y never answers the question beneath"
+            );
+        }
+    }
+
+    /// Once the guard has passed, the question beneath answers as before.
+    #[test]
+    fn the_question_beneath_answers_once_the_guard_has_passed() {
+        let mut app = App::new(None);
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+        app.pending_restore = Some("7a19".to_string());
+        app.sync_modal_guard();
+        assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::None);
+        app.modal_guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+        app.modal_guard.last_key = None;
+        assert_eq!(
+            app.on_event(&key(KeyCode::Char('y'))),
+            Action::RestoreConfirm
+        );
+    }
+
+    /// With text in the composer, the SPEC gate, restore and workflow gate
+    /// wait for F4 too; Esc keeps its meaning.
+    #[test]
+    fn a_question_opened_over_a_draft_waits_for_the_focus_key() {
+        let mut app = App::new(None);
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+        play(&mut app, &typed("draft"));
+        app.gate_open = true;
+        app.sync_modal_guard();
+        let settle = |app: &mut App| {
+            app.modal_guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+            app.modal_guard.last_key = None;
+        };
+        settle(&mut app);
+        assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::None);
+        settle(&mut app);
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+        settle(&mut app);
+        assert_eq!(app.on_event(&key(approval::FOCUS_KEY)), Action::None);
+        settle(&mut app);
+        assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::GateApprove);
+        assert_eq!(app.input, "draft");
+
+        let mut app = App::new(None);
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+        play(&mut app, &typed("draft"));
+        app.pending_workflow_gate = Some("deploie".to_string());
+        app.sync_modal_guard();
+        app.modal_guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+        app.modal_guard.last_key = None;
+        assert_eq!(app.on_event(&key(KeyCode::Esc)), Action::None);
+        assert!(
+            app.pending_workflow_gate.is_none(),
+            "Esc leaves the gate open, as without a draft"
+        );
+    }
+
+    /// A delegated agent's `write` into its own folder is previewed against
+    /// the file there, with the agent's mode, not the TUI's.
+    #[test]
+    fn a_delegated_write_is_described_from_the_agent_directory_and_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("Cargo.toml"), "[package]\nname = \"old\"\n").unwrap();
+        let mut app = App::new(None);
+        app.set_working_dir(root.path().to_path_buf());
+        app.kaji_mode = KajiMode::Approve;
+        app.open_tool_approval(ToolApprovalRequest {
+            id: "child:call-1".to_string(),
+            tool_name: "write".to_string(),
+            arguments: object!({ "path": "Cargo.toml", "content": "[package]\nname = \"new\"\n" }),
+            prompt: None,
+            origin: Some("review-api".to_string()),
+            delegated: Some(DelegatedCall {
+                working_dir: sub.clone(),
+                kaji_mode: KajiMode::Auto,
+                reason_reaches_model: true,
+            }),
+        });
+        let detail = app.approval_detail.clone().unwrap();
+        assert!(
+            !detail.starts_with("new file"),
+            "the call overwrites sub/Cargo.toml: {detail}"
+        );
+        let request = app.tool_approval.clone().unwrap();
+        let lines = approval::context_lines(&app, &request, &detail).join("\n");
+        assert!(lines.contains("+1 −1 lines"), "{lines}");
+        assert!(
+            lines.contains(&format!("mode {}", kaji_mode_badge(KajiMode::Auto))),
+            "{lines}"
+        );
+
+        let shell = ToolApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments: object!({ "command": "ls" }),
+            ..request
+        };
+        let lines = approval::context_lines(&app, &shell, "ls").join("\n");
+        assert!(lines.contains(&sub.display().to_string()), "{lines}");
     }
 
     /// Keys typed in a burst as the dialog appears keep it from answering
@@ -9587,13 +9801,24 @@ mod tests {
         let mut app = App::new(None);
         app.approval_guard = approval::TYPE_THROUGH_GUARD;
         approval_request(&mut app, "call-1", "shell", object!({ "command": "ls" }));
-        app.approval_ui.opened = Instant::now().checked_sub(Duration::from_millis(300));
+        app.approval_ui.guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
         let mut answers = Vec::new();
         for code in typed("say yes") {
+            let before = Instant::now().checked_sub(Duration::from_millis(150));
+            app.approval_ui.guard.last_key = before;
             answers.extend(play(&mut app, &[code]));
-            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                app.approval_ui.guard.last_key > before,
+                "{code:?} set aside restarts the guard"
+            );
         }
         assert_eq!(allows(&answers), 0, "{answers:?}");
+        app.approval_ui.guard.last_key = Instant::now().checked_sub(Duration::from_secs(1));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Char('y'))),
+            Action::ToolAnswer(Permission::AllowOnce),
+            "a key after a quiet guard answers"
+        );
     }
 
     #[test]
@@ -11484,6 +11709,7 @@ mod tests {
     #[test]
     fn enter_decides_a_waiting_gate() {
         let mut app = App::new(None);
+        app.approval_guard = Duration::ZERO;
         piloted(&mut app, kaji::workflow::StageState::Waiting);
         assert_eq!(mission_selected(&app), Some(stage_target("deploie")));
 
@@ -11706,6 +11932,7 @@ mod tests {
 
         for (rank, modal) in MODAL_PRECEDENCE.iter().copied().enumerate() {
             let mut app = App::new(None);
+            app.approval_guard = Duration::ZERO;
             for lower in &MODAL_PRECEDENCE[rank..] {
                 open_modal(&mut app, *lower);
             }

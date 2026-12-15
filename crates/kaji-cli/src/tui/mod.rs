@@ -1420,6 +1420,7 @@ async fn event_loop(
             usage_pending = Some(usage_read(session_id));
             usage_refresh.started(status_generation, tokio::time::Instant::now());
         }
+        app.sync_modal_guard();
         terminal.draw(|frame| ui::draw(frame, &app))?;
         // Honored after the `select!` returns, never inside it: suspending
         // the terminal while an arm could still redraw would paint the TUI

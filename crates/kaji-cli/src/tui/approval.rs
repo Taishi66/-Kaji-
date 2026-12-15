@@ -8,6 +8,7 @@ use crate::tui::app::{App, ToolApprovalRequest};
 use crate::tui::chrome::{self, Hint};
 use crate::tui::ui::{sanitize_for_display, truncate_for_modal};
 use crate::tui::{app, gitstatus, procs, theme};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use kaji::permission::grants::is_shell_tool;
 use kaji::permission::Permission;
 use ratatui::layout::Rect;
@@ -20,6 +21,84 @@ use std::time::{Duration, Instant};
 /// Keys arriving this soon after the dialog appears were typed for the
 /// composer, not read as an answer.
 pub const TYPE_THROUGH_GUARD: Duration = Duration::from_millis(400);
+
+/// Gives a question the keyboard when the composer held unsent text as it
+/// opened. Tab is taken (completion in the composer, raw arguments in the
+/// dialog), and a key the composer uses could be pressed for it.
+pub const FOCUS_KEY: KeyCode = KeyCode::F(4);
+pub const FOCUS_KEY_LABEL: &str = "F4";
+
+/// What every y/n question on screen (tool approval, SPEC gate, restore,
+/// workflow gate) shares: no key typed for something else answers it. A key
+/// answers only once the keyboard has been quiet for the guard since the
+/// question appeared and since the last key; and when the composer held
+/// unsent text as it appeared, no key answers it until the user gives it the
+/// keyboard with [`FOCUS_KEY`]. Esc keeps its meaning throughout.
+#[derive(Debug, Clone, Default)]
+pub struct KeyGuard {
+    pub opened: Option<Instant>,
+    /// The last key press, here or elsewhere: the guard runs from it too.
+    pub last_key: Option<Instant>,
+    /// The composer held unsent text when the question appeared.
+    pub needs_focus: bool,
+    /// A key was set aside: say so.
+    pub held: bool,
+}
+
+impl KeyGuard {
+    pub fn opened_now(last_key: Option<Instant>, composer_has_text: bool) -> Self {
+        Self {
+            opened: Some(Instant::now()),
+            last_key,
+            needs_focus: composer_has_text,
+            held: false,
+        }
+    }
+
+    pub fn within(&self, guard: Duration) -> bool {
+        self.opened.is_some_and(|at| at.elapsed() < guard)
+            || self.last_key.is_some_and(|at| at.elapsed() < guard)
+    }
+
+    pub fn hold_key(&mut self) {
+        self.last_key = Some(Instant::now());
+        self.held = true;
+    }
+
+    /// Whether `key` may answer the question. A key set aside restarts the
+    /// guard; [`FOCUS_KEY`] gives the question the keyboard and answers
+    /// nothing itself.
+    pub fn admit(&mut self, key: &KeyEvent, guard: Duration) -> bool {
+        if self.within(guard) {
+            self.hold_key();
+            return false;
+        }
+        if self.needs_focus {
+            if key.code == KeyCode::Esc {
+                return true;
+            }
+            if key.code == FOCUS_KEY {
+                self.needs_focus = false;
+                self.held = false;
+                self.last_key = Some(Instant::now());
+            } else {
+                self.hold_key();
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn note(&self) -> Option<&'static str> {
+        if self.needs_focus {
+            Some("The composer holds unsent text: no key answers this until you press F4. Your text is kept.")
+        } else if self.held {
+            Some("Keys typed as this opened were ignored. Read it, then answer.")
+        } else {
+            None
+        }
+    }
+}
 
 const MAX_WIDTH: u16 = 100;
 /// Smallest dialog that still shows a line of the call above the answers.
@@ -118,19 +197,12 @@ pub struct ApprovalUi {
     /// before a choice is highlighted.
     pub choice: Option<usize>,
     pub scroll: usize,
-    pub opened: Option<Instant>,
     /// Written by the draw: how far the body can scroll.
     pub max_scroll: Cell<usize>,
     /// Written by the draw: false when the terminal was too small to show the
     /// call, which then cannot be approved.
     pub shown_in_full: Cell<bool>,
-    /// The last key press, here or elsewhere: the guard runs from it too.
-    pub last_key: Option<Instant>,
-    /// The composer held unsent text when the dialog opened: letters typed
-    /// now were meant for it, so only ↑↓, Enter and Esc answer.
-    pub letters_off: bool,
-    /// A key was set aside by the guard or by `letters_off`: say so.
-    pub held: bool,
+    pub guard: KeyGuard,
     /// Enter came with no answer highlighted: say how to pick one.
     pub enter_without_choice: bool,
 }
@@ -141,49 +213,29 @@ impl Default for ApprovalUi {
             raw: false,
             choice: None,
             scroll: 0,
-            opened: None,
             max_scroll: Cell::new(0),
             shown_in_full: Cell::new(true),
-            last_key: None,
-            letters_off: false,
-            held: false,
+            guard: KeyGuard::default(),
             enter_without_choice: false,
         }
     }
 }
 
 impl ApprovalUi {
-    pub fn opened_now() -> Self {
+    pub fn opened_now(last_key: Option<Instant>, composer_has_text: bool) -> Self {
         Self {
-            opened: Some(Instant::now()),
+            guard: KeyGuard::opened_now(last_key, composer_has_text),
             ..Self::default()
         }
-    }
-
-    /// Keys answer nothing until `guard` has passed since the dialog opened
-    /// and since the last key: a burst of typing keeps restarting it.
-    pub fn within_guard(&self, guard: Duration) -> bool {
-        self.opened.is_some_and(|at| at.elapsed() < guard)
-            || self.last_key.is_some_and(|at| at.elapsed() < guard)
-    }
-
-    pub fn hold_key(&mut self) {
-        self.last_key = Some(Instant::now());
-        self.held = true;
     }
 
     /// One line under the answers when a key did not do what it may have
     /// been meant to.
     pub fn note(&self) -> Option<&'static str> {
-        if self.letters_off && self.held {
-            Some("Letter keys are off: the composer held unsent text when this opened. Use ↑↓ and Enter, or Esc to deny.")
-        } else if self.held {
-            Some("Keys typed as this opened were ignored. Read the call, then answer.")
-        } else if self.enter_without_choice {
-            Some("Pick an answer: its letter, or ↑↓ then Enter.")
-        } else {
-            None
-        }
+        self.guard.note().or_else(|| {
+            self.enter_without_choice
+                .then_some("Pick an answer: its letter, or ↑↓ then Enter.")
+        })
     }
 
     pub fn move_choice(&mut self, count: usize, down: bool) {
@@ -338,6 +390,9 @@ pub fn body_text(app: &App, request: &ToolApprovalRequest, detail: &str) -> Stri
 fn hints(app: &App, raw: bool, scrollable: bool) -> Vec<Hint<'static>> {
     if app.denial_reason.is_some() {
         return vec![("Enter", "send"), ("Esc", "deny without a reason")];
+    }
+    if app.approval_ui.guard.needs_focus {
+        return vec![(FOCUS_KEY_LABEL, "answer this"), ("Esc", "deny")];
     }
     let mut hints = vec![("↑↓", "select"), ("Enter", "confirm")];
     if scrollable {
@@ -604,10 +659,40 @@ mod tests {
 
     #[test]
     fn the_guard_holds_for_its_whole_window_only() {
-        let mut ui = ApprovalUi::opened_now();
-        assert!(ui.within_guard(TYPE_THROUGH_GUARD));
-        ui.opened = Instant::now().checked_sub(TYPE_THROUGH_GUARD);
-        assert!(!ui.within_guard(TYPE_THROUGH_GUARD));
-        assert!(!ApprovalUi::default().within_guard(TYPE_THROUGH_GUARD));
+        let mut guard = KeyGuard::opened_now(None, false);
+        assert!(guard.within(TYPE_THROUGH_GUARD));
+        guard.opened = Instant::now().checked_sub(TYPE_THROUGH_GUARD);
+        assert!(!guard.within(TYPE_THROUGH_GUARD));
+        assert!(!KeyGuard::default().within(TYPE_THROUGH_GUARD));
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, ratatui::crossterm::event::KeyModifiers::NONE)
+    }
+
+    /// With text in the composer, only Esc passes; F4 gives the keyboard and
+    /// answers nothing itself, and the next key waits out the guard again.
+    #[test]
+    fn a_question_over_a_draft_takes_keys_only_after_the_focus_key() {
+        let mut guard = KeyGuard::opened_now(None, true);
+        guard.opened = None;
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Tab,
+        ] {
+            assert!(!guard.admit(&press(code), TYPE_THROUGH_GUARD), "{code:?}");
+            guard.last_key = None;
+        }
+        assert!(guard.admit(&press(KeyCode::Esc), TYPE_THROUGH_GUARD));
+        assert!(!guard.admit(&press(FOCUS_KEY), TYPE_THROUGH_GUARD));
+        assert!(!guard.needs_focus);
+        assert!(
+            !guard.admit(&press(KeyCode::Enter), TYPE_THROUGH_GUARD),
+            "the guard restarts from the focus key"
+        );
+        guard.last_key = None;
+        assert!(guard.admit(&press(KeyCode::Enter), TYPE_THROUGH_GUARD));
     }
 }

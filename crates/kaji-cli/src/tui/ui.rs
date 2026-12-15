@@ -172,8 +172,10 @@ fn draw_overlays(frame: &mut Frame, app: &App) {
                 approval::draw(frame, app, request);
             }
         }
-        Some(Modal::Gate) => draw_gate_modal(frame),
-        Some(Modal::Restore) => draw_restore_confirm_modal(frame, app.pending_restore_files_only),
+        Some(Modal::Gate) => draw_gate_modal(frame, &app.modal_guard),
+        Some(Modal::Restore) => {
+            draw_restore_confirm_modal(frame, app.pending_restore_files_only, &app.modal_guard)
+        }
         // Le plein écran cache le chat, où la question était jusqu'ici la
         // seule trace : sans cette modale, `x` sur une lame libre ouvrirait
         // une confirmation invisible qui avale la touche suivante.
@@ -195,7 +197,7 @@ fn draw_overlays(frame: &mut Frame, app: &App) {
         }
         Some(Modal::WorkflowGate) => {
             if let Some(stage) = app.pending_workflow_gate.as_deref() {
-                draw_workflow_gate_modal(frame, stage);
+                draw_workflow_gate_modal(frame, stage, &app.modal_guard);
             }
         }
         None => {}
@@ -1642,7 +1644,16 @@ const QUESTION_MAX_WIDTH: u16 = 64;
 /// A question that owns the keyboard: the question as the title, what each
 /// answer does in the body, the answers as hints in the bottom border — which
 /// never wraps away, however short the terminal.
-fn draw_question_modal(frame: &mut Frame, title: &str, body: &str, hints: &[chrome::Hint]) {
+fn draw_question_modal(
+    frame: &mut Frame,
+    title: &str,
+    body: &str,
+    hints: &[chrome::Hint],
+    guard: Option<&approval::KeyGuard>,
+) {
+    let (body, hints) = guarded_question(body, hints, guard);
+    let body = body.as_str();
+    let hints = hints.as_slice();
     let full = frame.area();
     if full.width < 20 || full.height < 3 {
         chrome::draw_too_small(frame, "this question");
@@ -1659,11 +1670,33 @@ fn draw_question_modal(frame: &mut Frame, title: &str, body: &str, hints: &[chro
     );
 }
 
+/// A question that waits for the keyboard says so: only the focus key and
+/// Esc are offered, and the body says why.
+fn guarded_question<'a>(
+    body: &str,
+    hints: &[chrome::Hint<'a>],
+    guard: Option<&approval::KeyGuard>,
+) -> (String, Vec<chrome::Hint<'a>>) {
+    let Some(guard) = guard else {
+        return (body.to_string(), hints.to_vec());
+    };
+    let body = match guard.note() {
+        Some(note) => format!("{body}\n{note}"),
+        None => body.to_string(),
+    };
+    if !guard.needs_focus {
+        return (body, hints.to_vec());
+    }
+    let mut focused = vec![(approval::FOCUS_KEY_LABEL, "answer this")];
+    focused.extend(hints.iter().filter(|(key, _)| key.contains("Esc")).copied());
+    (body, focused)
+}
+
 /// The `/restore` y/n confirmation. When the target is a pre-restore
 /// safety net (`files_only`), the modal must say so: the tree is rewound
 /// but the conversation is left untouched, and announcing anything else
 /// would be a lie.
-fn draw_restore_confirm_modal(frame: &mut Frame, files_only: bool) {
+fn draw_restore_confirm_modal(frame: &mut Frame, files_only: bool, guard: &approval::KeyGuard) {
     let (title, body) = if files_only {
         (
             format!("{} Restore the pre-restore safety net?", theme::GATE_GLYPH),
@@ -1680,12 +1713,13 @@ fn draw_restore_confirm_modal(frame: &mut Frame, files_only: bool) {
         &title,
         body,
         &[("y", "restore"), ("n/Esc", "cancel")],
+        Some(guard),
     );
 }
 
 /// A workflow stage's gate. Three outcomes, because they differ: `n` decides
 /// a denial, which is logged and so replayed, while Esc leaves the gate open.
-fn draw_workflow_gate_modal(frame: &mut Frame, stage: &str) {
+fn draw_workflow_gate_modal(frame: &mut Frame, stage: &str, guard: &approval::KeyGuard) {
     draw_question_modal(
         frame,
         &format!(
@@ -1695,6 +1729,7 @@ fn draw_workflow_gate_modal(frame: &mut Frame, stage: &str) {
         ),
         "Deny cancels this stage and every stage after it. Esc leaves the gate open to decide later.",
         &[("y", "approve"), ("n", "deny"), ("Esc", "leave open")],
+        Some(guard),
     );
 }
 
@@ -1709,15 +1744,17 @@ fn draw_cancel_confirm_modal(frame: &mut Frame, label: &str) {
             sanitize_for_display(&label.replace('\n', "␊"))
         ),
         &[("y", "stop"), ("Esc", "keep running")],
+        None,
     );
 }
 
-fn draw_gate_modal(frame: &mut Frame) {
+fn draw_gate_modal(frame: &mut Frame, guard: &approval::KeyGuard) {
     draw_question_modal(
         frame,
         &format!("{} Gate — approve the SPEC?", theme::GATE_GLYPH),
         "Approving sends the SPEC to the agent to carry out.",
         &[("y", "approve"), ("n/Esc", "deny")],
+        Some(guard),
     );
 }
 
