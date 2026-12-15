@@ -1021,6 +1021,7 @@ async fn agent_usage(
                 missioncontrol::AgentUsage {
                     input: row.input_tokens,
                     output: row.output_tokens,
+                    cache_read: row.cache_read_tokens,
                     cost: row.cost,
                 },
             )
@@ -1404,7 +1405,7 @@ async fn event_loop(
             }
             _ = tick.tick(), if app.turn_active || app.turn_pending || app.seal_unfolded() => {}
             _ = git_tick.tick() => app.request_git_refresh(),
-            _ = forge_tick.tick(), if app.turn_active || !app.forge.tasks.is_empty() || app.forge.visible() || app.mission.open || workflow.is_some() || app.procs.watching() => {
+            _ = forge_tick.tick(), if missioncontrol::wants_beat(&app, workflow.is_some()) => {
                 app.forge.apply_snapshot(agent.subagent_snapshot().await);
                 refresh_procs(&mut app, agent, session_id).await;
                 // L'exécuteur n'a pas de canal d'événements : la vue le sonde,
@@ -1430,6 +1431,18 @@ async fn event_loop(
                 // agent, et l'agrégat coûte une requête par battement.
                 if app.mission.open {
                     app.apply_agent_usage(agent_usage(&session_manager).await);
+                    let (thread, process) = missioncontrol::detail_sources(&app);
+                    app.mission.thread = match thread {
+                        Some(id) => forge_thread(&session_manager, &id).await,
+                        None => None,
+                    };
+                    app.mission.output = match process {
+                        Some(id) => agent
+                            .process_output(session_id, &id, 0, missioncontrol::OUTPUT_LINES)
+                            .await
+                            .map(|output| (id, output.lines)),
+                        None => None,
+                    };
                 }
             }
             ev = input_rx.recv() => {

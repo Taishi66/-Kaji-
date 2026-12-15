@@ -8,17 +8,29 @@ use crate::tui::{
 };
 use kaji_core::sdd::StageStatus;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    // Le mission-control prend l'écran entier : il remplace la mise en page à
-    // quatre colonnes, il ne s'y ajoute pas. Les modales gardent le dessus —
-    // une approbation d'outil doit rester lisible et répondable de là.
+    // Mission control replaces the column layout; the status bar stays under
+    // it and the modals stay on top, so an approval is answered from there.
     if app.mission.open {
-        missioncontrol::draw(frame, app);
+        let area = frame.area();
+        let bar = match area.height {
+            0..=2 => 0,
+            3..=7 => 1,
+            _ => 2,
+        };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(bar)])
+            .split(area);
+        missioncontrol::draw(frame, app, rows[0]);
+        if bar > 0 {
+            draw_status_bar(frame, app, rows[1]);
+        }
         draw_overlays(frame, app);
         return;
     }
@@ -1246,8 +1258,8 @@ const FORGE_FOOTER: &str = " ⏎ sheet · x stop · f full ";
 /// sélectionnable.
 const FORGE_ROWS_PER_BLADE: usize = 2;
 
-/// Cellules qu'un `{glyphe} 遣 ` prend avant la description.
-const FORGE_BLADE_INDENT: u16 = 5;
+/// Cells a `{cursor}{glyph} 遣 ` takes before the description.
+const FORGE_BLADE_INDENT: u16 = 6;
 
 /// Volet droit des lames déléguées (炉). Comme l'explorateur, il ne garde pas
 /// de décalage à lui : la fenêtre glisse pour tenir la sélection visible.
@@ -1284,30 +1296,28 @@ fn forge_lines(app: &App, width: u16, rows: usize) -> Vec<Line<'static>> {
             ),
             Span::styled(format!(" {}", theme::KAJI_GLYPH), theme::title()),
         ]),
-        Line::from(Span::styled(
-            format!("   {}", forge_phase(running_tool)),
-            if app.turn_active {
-                theme::accent()
-            } else {
-                theme::dim()
-            },
-        )),
+        Line::from(if app.turn_active {
+            Span::styled(format!("   {}", forge_phase(running_tool)), theme::accent())
+        } else {
+            Span::styled("   idle", theme::dim())
+        }),
     ];
 
     let slots = rows.saturating_sub(FORGE_ROWS_PER_BLADE) / FORGE_ROWS_PER_BLADE;
     let first = app.forge.selected.saturating_sub(slots.saturating_sub(1));
     let ordered = app.forge.ordered();
     let shared = forge_shared_prefix(&ordered);
+    let cursor = if app.mission.ascii { ">" } else { "▸" };
     for (rank, task) in ordered.into_iter().enumerate().skip(first).take(slots) {
         let (mark, mut style) = forge_mark(task);
-        // Deux lames vives partagent l'accent : sans le fond, celle que `x`
-        // annulerait ne se distinguerait pas de ses voisines.
+        let mut marker = " ";
         if rank == app.forge.selected {
-            style = theme::accent().bg(theme::user_bg_color());
+            style = style.add_modifier(Modifier::REVERSED);
+            marker = cursor;
         }
         lines.push(Line::from(Span::styled(
             format!(
-                "{mark} {} {}",
+                "{marker}{mark} {} {}",
                 theme::SUBAGENT_GLYPH,
                 forge_description(&task.description, width, shared)
             ),
@@ -1340,7 +1350,7 @@ fn forge_mark(task: &ForgeTask) -> (String, Style) {
         ),
         ForgeStatus::Done => ("✓".to_string(), theme::dim()),
         ForgeStatus::Failed => ("✗".to_string(), theme::accent()),
-        ForgeStatus::Cancelled => ("✗".to_string(), theme::dim()),
+        ForgeStatus::Cancelled => ("⊘".to_string(), theme::dim()),
     }
 }
 
@@ -1358,7 +1368,7 @@ fn forge_verdict(task: &ForgeTask) -> String {
 fn forge_phase(tool: Option<&str>) -> String {
     match tool {
         Some(tool) => format!("{} {tool}", theme::FIRE_GLYPH),
-        None => theme::THINKING_GLYPH.to_string(),
+        None => format!("{} thinking", theme::THINKING_GLYPH),
     }
 }
 
@@ -4142,13 +4152,62 @@ mod tests {
         app.forge.view = crate::tui::forge::ForgeView::ForcedOpen;
 
         let idle = forge_lines(&app, 29, 18)[3].to_string();
-        assert!(idle.contains(theme::THINKING_GLYPH), "{idle:?}");
+        assert!(
+            idle.contains(&format!("{} thinking", theme::THINKING_GLYPH)),
+            "{idle:?}"
+        );
 
         app.forge.tasks.get_mut("t1").unwrap().current_tool = Some("developer__shell".to_string());
         let burning = forge_lines(&app, 29, 18)[3].to_string();
 
         assert!(burning.contains(theme::FIRE_GLYPH), "{burning:?}");
         assert!(burning.contains("developer__shell"), "{burning:?}");
+    }
+
+    /// The main agent's line says in a word whether it works: a kanji alone
+    /// is an accent, never the only carrier of the meaning.
+    #[test]
+    fn the_main_agent_line_names_its_state_in_english() {
+        let _theme = theme::test_guard();
+        let mut app =
+            app_at_the_forge(vec![blade("t1", "auditer les tests", ForgeStatus::Running)]);
+
+        assert_eq!(forge_lines(&app, 29, 18)[1].to_string().trim(), "idle");
+
+        app.turn_active = true;
+        assert_eq!(
+            forge_lines(&app, 29, 18)[1].to_string().trim(),
+            format!("{} thinking", theme::THINKING_GLYPH)
+        );
+    }
+
+    /// Mission control's words and glyphs: a cancelled blade is not drawn
+    /// with the failure cross.
+    #[test]
+    fn blade_verdicts_use_the_mission_control_words_and_glyphs() {
+        let _theme = theme::test_guard();
+        let app = app_at_the_forge(vec![
+            blade("t1", "auditer les tests", ForgeStatus::Failed),
+            blade("t2", "relire le diff", ForgeStatus::Cancelled),
+        ]);
+        let lines: Vec<String> = forge_lines(&app, 29, 18)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+
+        let failed = lines
+            .iter()
+            .position(|line| line.contains("auditer"))
+            .expect("t1");
+        let cancelled = lines
+            .iter()
+            .position(|line| line.contains("relire"))
+            .expect("t2");
+        assert!(lines[failed].contains('✗'), "{lines:?}");
+        assert!(lines[failed + 1].contains("failed"), "{lines:?}");
+        assert!(lines[cancelled].contains('⊘'), "{lines:?}");
+        assert!(!lines[cancelled].contains('✗'), "{lines:?}");
+        assert!(lines[cancelled + 1].contains("cancelled"), "{lines:?}");
     }
 
     /// Le pied du volet est un titre de bloc : ratatui le rogne en silence
@@ -4189,22 +4248,23 @@ mod tests {
         assert!(!content.contains("x coupe"), "got:\n{content}");
     }
 
-    /// La sélection reprend le style du curseur de l'explorateur, sur les deux
-    /// lignes de la tâche — un verdict inerte doit se distinguer de celui qu'on
-    /// s'apprête à ouvrir.
+    /// The selection is a `▸` and reverse video on both lines of the blade,
+    /// as in mission control: it reads without colour.
     #[test]
-    fn the_selected_blade_takes_the_explorer_cursor_style_on_both_its_lines() {
+    fn the_selected_blade_wears_the_marker_and_reverse_video_on_both_its_lines() {
         let _theme = theme::test_guard();
         let mut app = app_at_the_forge(vec![
             blade("t1", "auditer les tests", ForgeStatus::Done),
             blade("t2", "relire le diff", ForgeStatus::Done),
         ]);
         app.forge.view = crate::tui::forge::ForgeView::ForcedOpen;
-        let selected = theme::accent().bg(theme::user_bg_color());
+        let selected = theme::dim().add_modifier(Modifier::REVERSED);
 
         let lines = forge_lines(&app, 29, 18);
 
-        assert_eq!(lines.len(), 6, "deux lignes d'en-tête, deux par tâche");
+        assert_eq!(lines.len(), 6, "two header lines, two per blade");
+        assert!(lines[2].to_string().starts_with('▸'), "{:?}", lines[2]);
+        assert!(lines[4].to_string().starts_with(' '), "{:?}", lines[4]);
         assert_eq!(lines[2].spans[0].style, selected);
         assert_eq!(lines[3].spans[0].style, selected);
         assert_eq!(lines[4].spans[0].style, theme::dim());
@@ -4213,6 +4273,7 @@ mod tests {
         app.forge.selected = 1;
         let lines = forge_lines(&app, 29, 18);
 
+        assert!(lines[4].to_string().starts_with('▸'), "{:?}", lines[4]);
         assert_eq!(lines[2].spans[0].style, theme::dim());
         assert_eq!(lines[3].spans[0].style, theme::dim());
         assert_eq!(lines[4].spans[0].style, selected);
@@ -4236,10 +4297,10 @@ mod tests {
         assert_ne!(first, second, "la lame doit tourner : {first} / {second}");
     }
 
-    /// Deux lames vives portent la même couleur d'avant-plan : sans le fond de
-    /// la sélection, celle que `x` annulerait ne se distingue plus des autres.
+    /// Two live blades share a foreground: the marker and reverse video tell
+    /// apart the one `x` would cancel.
     #[test]
-    fn a_live_selected_blade_is_told_apart_by_its_background() {
+    fn a_live_selected_blade_is_told_apart_without_colour() {
         let _theme = theme::test_guard();
         let mut app = app_at_the_forge(vec![
             blade("t1", "auditer les tests", ForgeStatus::Running),
@@ -4249,13 +4310,19 @@ mod tests {
 
         let lines = forge_lines(&app, 29, 18);
 
-        assert_eq!(lines[2].spans[0].style.bg, Some(theme::user_bg_color()));
-        assert_eq!(lines[3].spans[0].style.bg, Some(theme::user_bg_color()));
-        assert_eq!(lines[4].spans[0].style.bg, None, "une lame non désignée");
-        assert_eq!(lines[5].spans[0].style.bg, None);
+        let reversed = |row: usize| {
+            lines[row].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        };
+        assert!(reversed(2) && reversed(3));
+        assert!(!reversed(4) && !reversed(5), "a blade not selected");
+        assert!(lines[2].to_string().starts_with('▸'));
+        assert!(!lines[4].to_string().contains('▸'));
         assert_eq!(
             lines[4].spans[0].style.fg, lines[2].spans[0].style.fg,
-            "le fond distingue, l'avant-plan dit toujours le statut"
+            "the foreground still tells the state"
         );
     }
 
@@ -4395,7 +4462,7 @@ mod tests {
             .lines()
             .find(|line| line.contains("écriture"))
             .expect("la tâche est nommée");
-        assert!(row.contains("écriture du rapport écr…"), "{row:?}");
+        assert!(row.contains("écriture du rapport éc…"), "{row:?}");
     }
 
     /// Un kanji vaut deux cellules : un budget compté en `chars()` laisse une

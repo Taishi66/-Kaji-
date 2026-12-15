@@ -699,6 +699,16 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "/mission",
+        aliases: &[],
+        group: CommandGroup::AgentsAndProcesses,
+        desc: "live view of agents, processes, approvals and cost (Ctrl+T)",
+        run: |app| {
+            app.open_mission_control();
+            Action::None
+        },
+    },
+    Command {
         name: "/ps",
         aliases: &[],
         group: CommandGroup::AgentsAndProcesses,
@@ -2748,6 +2758,7 @@ impl App {
     pub fn open_mission_control(&mut self) {
         self.mission.open = true;
         self.mission.notice = None;
+        self.mission.confirm = None;
         self.clamp_mission_selection();
     }
 
@@ -2757,12 +2768,22 @@ impl App {
     pub fn close_mission_control(&mut self) {
         self.mission.open = false;
         self.mission.notice = None;
+        self.mission.confirm = None;
+    }
+
+    /// `Ctrl+T` and `/mission`.
+    pub fn toggle_mission_control(&mut self) {
+        if self.mission.open {
+            self.close_mission_control();
+        } else {
+            self.open_mission_control();
+        }
     }
 
     /// Le snapshot du workflow que la session pilote — `None` quand elle n'en
-    /// pilote aucun, ce qui rend la vue à sa colonne « libre ».
+    /// pilote aucun.
     pub fn apply_workflow_snapshot(&mut self, state: Option<kaji::workflow::WorkflowState>) {
-        self.mission.workflow = state;
+        self.mission.set_workflow(state, Instant::now());
         self.clamp_mission_selection();
     }
 
@@ -2831,88 +2852,139 @@ impl App {
         self.mission.usage = usage;
     }
 
-    /// Toutes les touches du mission-control. `s` (steer) reste muette : la
-    /// file d'un sous-agent vit sur l'`Agent` que `subagent_handler` crée en
-    /// interne, et l'exposer touche le chemin de spawn partagé avec summon —
-    /// suivi hors T7. Une touche non branchée est avalée ici plutôt que
-    /// d'atterrir dans le composer derrière.
+    /// Every key while mission control is open. A key it does not use is
+    /// swallowed here rather than landing in the composer behind it.
     fn mission_key(&mut self, key: &KeyEvent) -> Action {
+        if let Some(confirm) = self.mission.confirm.take() {
+            let yes = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+                && !key.modifiers.contains(KeyModifiers::CONTROL);
+            return match (yes, confirm) {
+                (true, missioncontrol::Confirm::StopProcess(id)) => Action::ProcessStop(id),
+                (true, missioncontrol::Confirm::StopTurn) => Action::CancelTurn,
+                (false, _) => Action::None,
+            };
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('t') {
+                self.close_mission_control();
+            }
             return Action::None;
         }
         match key.code {
-            KeyCode::Char('h') | KeyCode::Left => self.mission_move_stage(-1),
-            KeyCode::Char('l') | KeyCode::Right => self.mission_move_stage(1),
-            KeyCode::Char('j') | KeyCode::Down => self.mission_move_card(1),
-            KeyCode::Char('k') | KeyCode::Up => self.mission_move_card(-1),
-            KeyCode::Enter => self.open_mission_sheet(),
-            KeyCode::Char('x') => self.ask_mission_cancel(),
+            KeyCode::Char('k') | KeyCode::Up => self.mission_move(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.mission_move(1),
+            KeyCode::Home => self.mission_move(isize::MIN),
+            KeyCode::End => self.mission_move(isize::MAX),
+            KeyCode::Enter => return self.mission_enter(),
+            KeyCode::Char('x') => self.mission_stop(),
             KeyCode::Char('p') => return self.mission_pause(),
-            KeyCode::Char('g') => self.ask_mission_gate(),
             KeyCode::Char('q') | KeyCode::Esc => self.close_mission_control(),
             _ => {}
         }
         Action::None
     }
 
-    /// La cible sous le curseur, construite sur le plateau que la vue rend :
-    /// l'App et le rendu ne peuvent pas désigner deux cartes différentes.
-    fn mission_target(&self) -> Option<missioncontrol::MissionTarget> {
-        missioncontrol::target(
-            &missioncontrol::board(self),
-            self.mission.stage,
-            self.mission.card,
-        )
+    fn mission_scene(&self) -> missioncontrol::Scene {
+        missioncontrol::scene(self, Instant::now())
     }
 
     fn mission_stage(&self, name: &str) -> Option<&kaji::workflow::StageStatus> {
         self.mission.workflow.as_ref()?.stage(name)
     }
 
-    /// ⏎ : la fiche de la carte désignée, dans le lecteur. Le plein écran cède
-    /// la place — le lecteur vit dans la mise en page à colonnes, l'afficher
-    /// sous le plateau reviendrait à ne rien afficher.
-    fn open_mission_sheet(&mut self) {
-        match self.mission_target() {
-            Some(missioncontrol::MissionTarget::Agent { stage, agent }) => {
+    fn mission_move(&mut self, delta: isize) {
+        self.mission.notice = None;
+        let scene = self.mission_scene();
+        let current = missioncontrol::selection(self, &scene) as isize;
+        let last = scene.len().saturating_sub(1) as isize;
+        let index = current.saturating_add(delta).clamp(0, last.max(0)) as usize;
+        let target = scene.item(index).map(|item| item.target.clone());
+        self.mission.select(index, target);
+    }
+
+    /// Enter acts on the selected row: decide a gate, read an agent's sheet,
+    /// follow a process's output, or go back to the chat from the main agent.
+    fn mission_enter(&mut self) -> Action {
+        let scene = self.mission_scene();
+        let Some(enter) = scene
+            .item(missioncontrol::selection(self, &scene))
+            .and_then(|item| item.enter.cloned())
+        else {
+            return Action::None;
+        };
+        match enter {
+            missioncontrol::Enter::Chat => self.close_mission_control(),
+            missioncontrol::Enter::Dialog => {}
+            missioncontrol::Enter::Decide { stage } => self.ask_mission_gate(stage),
+            missioncontrol::Enter::AgentSheet { stage, agent } => {
                 let Some(status) = self
                     .mission_stage(&stage)
-                    .and_then(|stage| stage.agents.iter().find(|status| status.name == agent))
+                    .and_then(|status| status.agents.iter().find(|status| status.name == agent))
                 else {
-                    return;
+                    return Action::None;
                 };
                 self.viewer = Some(workflow_agent_sheet(&stage, status));
                 self.forge_sheet_open = None;
                 self.close_mission_control();
                 self.focus = Focus::Viewer;
             }
-            Some(missioncontrol::MissionTarget::Blade { id }) => {
+            missioncontrol::Enter::BladeSheet { id } => {
                 let Some(sheet) = self
                     .forge
                     .tasks
                     .get(&id)
                     .map(|task| forge_sheet(task, self.forge_thread.as_ref(), 0))
                 else {
-                    return;
+                    return Action::None;
                 };
                 self.viewer = Some(sheet);
                 self.forge_sheet_open = Some(id);
                 self.close_mission_control();
                 self.focus = Focus::Viewer;
             }
-            None => {}
+            missioncontrol::Enter::Output { id } => {
+                let selected = self
+                    .procs
+                    .rows
+                    .iter()
+                    .position(|row| row.id == id)
+                    .unwrap_or(0);
+                self.procs.panel = Some(procs::ProcsPanel {
+                    selected,
+                    tail: Some(procs::Tail {
+                        id,
+                        ..procs::Tail::default()
+                    }),
+                    confirm_stop: None,
+                });
+                return Action::ProcessRefresh;
+            }
         }
+        Action::None
     }
 
-    /// `x` : un agent se coupe, il ne s'interrompt pas par accident — même
-    /// patron que le volet forge, la question est posée avant que quoi que ce
-    /// soit n'atteigne l'exécuteur.
-    fn ask_mission_cancel(&mut self) {
-        match self.mission_target() {
-            Some(missioncontrol::MissionTarget::Agent { stage, agent }) => {
+    /// `x`: nothing stops without a one-key confirmation, the same contract
+    /// as `/ps` and the agents pane.
+    fn mission_stop(&mut self) {
+        let scene = self.mission_scene();
+        let Some(stop) = scene
+            .item(missioncontrol::selection(self, &scene))
+            .and_then(|item| item.stop.cloned())
+        else {
+            return;
+        };
+        match stop {
+            missioncontrol::Stop::Turn => {
+                self.mission.confirm = Some(missioncontrol::Confirm::StopTurn);
+            }
+            missioncontrol::Stop::Process { id } => {
+                self.mission.confirm = Some(missioncontrol::Confirm::StopProcess(id));
+            }
+            missioncontrol::Stop::Blade { id } => self.ask_forge_cancel(&id),
+            missioncontrol::Stop::Agent { stage, agent } => {
                 let terminal = self
                     .mission_stage(&stage)
-                    .and_then(|stage| stage.agents.iter().find(|status| status.name == agent))
+                    .and_then(|status| status.agents.iter().find(|status| status.name == agent))
                     .is_some_and(|status| status.state.is_terminal());
                 if terminal {
                     self.push_mission_notice(&format!("{agent}: agent already finished"));
@@ -2920,16 +2992,17 @@ impl App {
                 }
                 self.pending_workflow_cancel = Some((stage, agent));
             }
-            Some(missioncontrol::MissionTarget::Blade { id }) => self.ask_forge_cancel(&id),
-            None => {}
         }
     }
 
-    /// `p` : suspend le stage de la carte désignée, ou le relâche s'il est déjà
-    /// suspendu. Le sens est décidé ici, sur le snapshot — l'event loop
-    /// n'aurait pas de raison de rejuger ce que la vue affiche.
+    /// `p`: pauses the selected stage, or resumes it when already paused.
+    /// The direction is decided here, on the snapshot the view shows.
     fn mission_pause(&mut self) -> Action {
-        let Some(missioncontrol::MissionTarget::Agent { stage, .. }) = self.mission_target() else {
+        let scene = self.mission_scene();
+        let Some(stage) = scene
+            .item(missioncontrol::selection(self, &scene))
+            .and_then(|item| item.pause.map(str::to_string))
+        else {
             self.push_mission_notice("pause: workflow stages only");
             return Action::None;
         };
@@ -2940,9 +3013,9 @@ impl App {
             self.push_mission_notice(&format!("stage \"{stage}\" already finished"));
             return Action::None;
         }
-        // Un stage pas encore démarré ne porte pas `Paused` : sa suspension ne
-        // vit que dans la table de l'exécuteur, et la lire est ce qui rend `p`
-        // réversible avant le premier point d'arrêt.
+        // A stage not yet started does not read `Paused`: its pause lives only
+        // in the executor's table, and reading it is what makes `p` reversible
+        // before the first stop point.
         let suspended = status.state == kaji::workflow::StageState::Paused
             || self.mission.paused.contains(&stage);
         Action::WorkflowPause {
@@ -2951,13 +3024,9 @@ impl App {
         }
     }
 
-    /// `g` : la décision d'une gate ouverte. Une porte qui n'attend rien ne
-    /// s'ouvre pas silencieusement — le pied de la vue dit pourquoi.
-    fn ask_mission_gate(&mut self) {
-        let Some(missioncontrol::MissionTarget::Agent { stage, .. }) = self.mission_target() else {
-            self.push_mission_notice("gate: workflow stages only");
-            return;
-        };
+    /// The decision of an open gate. A gate that waits for nothing does not
+    /// open silently — the view says why.
+    fn ask_mission_gate(&mut self, stage: String) {
         let waiting = self
             .mission_stage(&stage)
             .is_some_and(|status| status.state == kaji::workflow::StageState::Waiting);
@@ -2968,66 +3037,17 @@ impl App {
         self.pending_workflow_gate = Some(stage);
     }
 
-    /// Changer de stage remet l'œil en tête de colonne : la carte 3 d'un stage
-    /// n'a rien à voir avec la carte 3 du suivant.
-    fn mission_move_stage(&mut self, delta: isize) {
-        self.mission.notice = None;
-        let last = self.mission_columns().saturating_sub(1) as isize;
-        let target = self.mission.stage as isize + delta;
-        let stage = target.clamp(0, last.max(0)) as usize;
-        if stage != self.mission.stage {
-            self.mission.card = 0;
-        }
-        self.mission.stage = stage;
-    }
-
-    fn mission_move_card(&mut self, delta: isize) {
-        self.mission.notice = None;
-        let last = self.mission_cards(self.mission.stage).saturating_sub(1) as isize;
-        let target = self.mission.card as isize + delta;
-        self.mission.card = target.clamp(0, last.max(0)) as usize;
-    }
-
-    fn mission_columns(&self) -> usize {
-        missioncontrol::board(self).columns.len()
-    }
-
-    fn mission_cards(&self, stage: usize) -> usize {
-        missioncontrol::board(self)
-            .columns
-            .get(stage)
-            .map(|column| column.cards.len())
-            .unwrap_or(0)
-    }
-
-    /// Un workflow qui perd un stage, une vague de lames qui se range : la
-    /// sélection suit le plateau plutôt que de désigner une carte disparue.
-    /// Le plateau est construit **une** fois : les deux curseurs se bornent sur
-    /// la même vue, celle que le rendu montrera.
-    /// `pub(crate)` : le tick forge de `mod.rs` la rappelle après chaque
-    /// `forge.apply_snapshot`, la seule construction de plateau que l'App ne
-    /// pilote pas elle-même.
+    /// Rows come and go with the session: the cursor follows the actor it
+    /// was on, or stays in range when that actor is gone. A cursor that moves
+    /// by itself takes the notice with it.
     pub(crate) fn clamp_mission_selection(&mut self) {
-        let board = missioncontrol::board(self);
-        let stage = self
-            .mission
-            .stage
-            .min(board.columns.len().saturating_sub(1));
-        let cards = board
-            .columns
-            .get(stage)
-            .map(|column| column.cards.len())
-            .unwrap_or(0);
-        let card = self.mission.card.min(cards.saturating_sub(1));
-
-        // Le curseur qui bouge tout seul — une lame purgée, une colonne qui
-        // disparaît — laisserait la notice répondre au pied pour une carte
-        // qu'elle ne désigne plus. Un reclamp qui ne déplace rien la garde.
-        if (stage, card) != (self.mission.stage, self.mission.card) {
+        let scene = self.mission_scene();
+        let index = missioncontrol::selection(self, &scene);
+        let target = scene.item(index).map(|item| item.target.clone());
+        if target.as_ref() != self.mission.selected_key() {
             self.mission.notice = None;
         }
-        self.mission.stage = stage;
-        self.mission.card = card;
+        self.mission.select(index, target);
     }
 
     /// `Ctrl+O`: composer → explorer → viewer → forge → composer, skipping
@@ -3997,6 +4017,10 @@ impl App {
                     }
                     KeyCode::Char('o') => {
                         self.cycle_focus();
+                        return Action::None;
+                    }
+                    KeyCode::Char('t') => {
+                        self.toggle_mission_control();
                         return Action::None;
                     }
                     _ => {}
@@ -10220,6 +10244,37 @@ mod tests {
             .contains("usage: /forge [full]"));
     }
 
+    #[test]
+    fn ctrl_t_opens_and_closes_the_mission_control_from_any_pane() {
+        let mut app = app_at_the_forge(vec![blade(
+            "t1",
+            "auditer les tests",
+            forge::ForgeStatus::Running,
+        )]);
+        app.focus = Focus::Forge;
+
+        app.on_event(&ctrl_key(KeyCode::Char('t')));
+        assert!(app.mission.open);
+        assert!(app.input.is_empty());
+
+        app.on_event(&ctrl_key(KeyCode::Char('t')));
+        assert!(!app.mission.open);
+        assert_eq!(app.focus, Focus::Forge);
+    }
+
+    #[test]
+    fn slash_mission_opens_the_mission_control() {
+        let mut app = App::new(None);
+
+        for c in "/mission".chars() {
+            app.on_event(&key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+
+        assert!(app.mission.open);
+        assert!(app.input.is_empty());
+    }
+
     /// Plein écran veut dire plein écran : tant qu'il est ouvert, la vue prend
     /// la touche avant les accords de volets — `Ctrl+F` replierait une forge
     /// qu'on ne verrait plus — et une lettre n'atterrit jamais dans le
@@ -10244,66 +10299,86 @@ mod tests {
         assert!(app.input.is_empty());
     }
 
-    /// h/l changent de stage, j/k de carte, et changer de colonne repose l'œil
-    /// en tête : la carte 3 d'un stage n'a rien à voir avec celle du suivant.
-    #[test]
-    fn the_mission_control_navigates_stages_and_cards() {
-        use kaji::workflow::{AgentState, AgentStatus, StageState, StageStatus, WorkflowState};
-        use kaji_core::workflow::Gate;
-
-        let agents = |names: &[&str]| -> Vec<AgentStatus> {
-            names
-                .iter()
-                .map(|name| AgentStatus {
-                    name: name.to_string(),
-                    state: AgentState::Running,
-                    session_id: None,
-                    tokens: 0,
-                    duration_ms: 0,
-                })
-                .collect()
-        };
-        let mut app = App::new(None);
-        app.apply_workflow_snapshot(Some(WorkflowState {
-            workflow: "revue".to_string(),
-            stages: vec![
-                StageStatus {
-                    name: "collecte".to_string(),
-                    state: StageState::Running,
-                    gate: Gate::Auto,
-                    agents: agents(&["a", "b", "c"]),
-                },
-                StageStatus {
-                    name: "synthese".to_string(),
-                    state: StageState::Pending,
-                    gate: Gate::Auto,
-                    agents: agents(&["d"]),
-                },
-            ],
-        }));
-        app.open_mission_control();
-
-        app.on_event(&key(KeyCode::Char('j')));
-        app.on_event(&key(KeyCode::Char('j')));
-        assert_eq!(app.mission.card, 2);
-        app.on_event(&key(KeyCode::Char('j')));
-        assert_eq!(app.mission.card, 2, "jamais sous la dernière carte");
-
-        app.on_event(&key(KeyCode::Char('l')));
-        assert_eq!(app.mission.stage, 1);
-        assert_eq!(app.mission.card, 0, "changer de stage repose l'œil en tête");
-
-        app.on_event(&key(KeyCode::Char('l')));
-        assert_eq!(app.mission.stage, 1, "jamais au-delà du dernier stage");
-
-        app.on_event(&key(KeyCode::Char('h')));
-        assert_eq!(app.mission.stage, 0);
-        app.on_event(&key(KeyCode::Char('h')));
-        assert_eq!(app.mission.stage, 0, "jamais avant le premier");
+    /// Moves the mission-control cursor onto `wanted` with the keys a user
+    /// would press.
+    fn mission_select(app: &mut App, wanted: &missioncontrol::MissionTarget) {
+        app.on_event(&key(KeyCode::Home));
+        for _ in 0..32 {
+            let scene = missioncontrol::scene(app, Instant::now());
+            let current = scene
+                .item(missioncontrol::selection(app, &scene))
+                .map(|item| item.target.clone());
+            if current.as_ref() == Some(wanted) {
+                return;
+            }
+            app.on_event(&key(KeyCode::Down));
+        }
+        panic!("{wanted:?} is not on mission control");
     }
 
-    /// Un workflow qui rétrécit ne doit pas laisser la sélection désigner un
-    /// stage disparu — le prochain rendu lirait dans le vide.
+    fn mission_selected(app: &App) -> Option<missioncontrol::MissionTarget> {
+        let scene = missioncontrol::scene(app, Instant::now());
+        scene
+            .item(missioncontrol::selection(app, &scene))
+            .map(|item| item.target.clone())
+    }
+
+    fn agent_target(stage: &str, agent: &str) -> missioncontrol::MissionTarget {
+        missioncontrol::MissionTarget::Agent {
+            stage: stage.to_string(),
+            agent: agent.to_string(),
+        }
+    }
+
+    fn stage_target(stage: &str) -> missioncontrol::MissionTarget {
+        missioncontrol::MissionTarget::Stage {
+            stage: stage.to_string(),
+        }
+    }
+
+    /// One cursor runs down "Needs you" and on into the activity list, and
+    /// stops at both ends.
+    #[test]
+    fn the_mission_control_moves_one_selection_across_both_sections() {
+        let mut app = App::new(None);
+        piloted(&mut app, kaji::workflow::StageState::Waiting);
+
+        assert_eq!(mission_selected(&app), Some(stage_target("deploie")));
+        app.on_event(&key(KeyCode::Down));
+        assert_eq!(
+            mission_selected(&app),
+            Some(missioncontrol::MissionTarget::Main),
+            "the activity list follows the needs"
+        );
+        app.on_event(&key(KeyCode::Char('j')));
+        assert_eq!(mission_selected(&app), Some(stage_target("collecte")));
+        app.on_event(&key(KeyCode::End));
+        assert_eq!(mission_selected(&app), Some(stage_target("deploie")));
+        let last = app.mission.selected;
+        app.on_event(&key(KeyCode::Down));
+        assert_eq!(app.mission.selected, last, "never past the last row");
+        app.on_event(&key(KeyCode::Home));
+        app.on_event(&key(KeyCode::Char('k')));
+        assert_eq!(app.mission.selected, 0, "never above the first row");
+    }
+
+    /// The cursor follows the actor it is on when rows appear above it.
+    #[test]
+    fn a_row_appearing_above_keeps_the_cursor_on_its_actor() {
+        let mut app = app_at_the_forge(vec![blade("t1", "audit", forge::ForgeStatus::Running)]);
+        app.open_mission_control();
+        let blade = missioncontrol::MissionTarget::Blade {
+            id: "t1".to_string(),
+        };
+        mission_select(&mut app, &blade);
+
+        app.gate_open = true;
+        app.clamp_mission_selection();
+
+        assert_eq!(mission_selected(&app), Some(blade));
+    }
+
+    /// A workflow that shrinks never leaves the cursor past the last row.
     #[test]
     fn a_shrinking_workflow_clamps_the_mission_selection() {
         use kaji::workflow::{AgentState, AgentStatus, StageState, StageStatus, WorkflowState};
@@ -10329,22 +10404,20 @@ mod tests {
             stages: vec![stage("a", 3), stage("b", 3)],
         }));
         app.open_mission_control();
-        app.mission.stage = 1;
-        app.mission.card = 2;
+        app.on_event(&key(KeyCode::End));
 
         app.apply_workflow_snapshot(Some(WorkflowState {
             workflow: "revue".to_string(),
             stages: vec![stage("a", 1)],
         }));
 
-        assert_eq!(app.mission.stage, 0);
-        assert_eq!(app.mission.card, 0);
+        let scene = missioncontrol::scene(&app, Instant::now());
+        assert!(app.mission.selected < scene.len());
+        assert_eq!(mission_selected(&app), Some(agent_target("a", "a-0")));
     }
 
-    /// Le chemin libre (aucun workflow piloté) tire ses cartes de la forge —
-    /// et le tick forge purge les tâches terminées dès qu'une nouvelle lame
-    /// arrive (`ForgeState::insert` → `retire_finished`). Contrairement au
-    /// chemin workflow, rien ne reclampait la sélection derrière cette purge.
+    /// The forge tick retires finished blades when a new wave arrives: the
+    /// cursor must not point past the list afterwards.
     #[test]
     fn a_forge_purge_reclamps_the_mission_selection() {
         let mut app = app_at_the_forge(vec![
@@ -10353,7 +10426,7 @@ mod tests {
             blade("c", "documenter", forge::ForgeStatus::Running),
         ]);
         app.open_mission_control();
-        app.mission.card = 2;
+        app.on_event(&key(KeyCode::End));
 
         app.forge.apply_snapshot(vec![
             snapshot("a", "auditer", SubagentTaskStatus::Completed, 3),
@@ -10368,22 +10441,18 @@ mod tests {
         ]);
         app.clamp_mission_selection();
 
-        assert_eq!(
-            app.forge.tasks.len(),
-            2,
-            "a et b sont retirées par l'arrivée de d"
-        );
+        assert_eq!(app.forge.tasks.len(), 2, "a and b are retired by d");
+        let scene = missioncontrol::scene(&app, Instant::now());
         assert!(
-            app.mission.card < app.forge.tasks.len(),
-            "carte {} hors bornes sur {} tâches",
-            app.mission.card,
-            app.forge.tasks.len()
+            app.mission.selected < scene.len(),
+            "row {} out of {}",
+            app.mission.selected,
+            scene.len()
         );
     }
 
-    /// La notice répond à la carte sous le curseur. Le reclamp automatique
-    /// déplace ce curseur sans passer par la navigation : la réponse resterait
-    /// au pied face à une autre carte.
+    /// The notice answers the row under the cursor; when that row vanishes
+    /// the notice goes with it, and a reclamp that keeps the row keeps it.
     #[test]
     fn an_automatic_reclamp_that_moves_the_cursor_takes_the_notice_with_it() {
         let mut app = app_at_the_forge(vec![
@@ -10392,14 +10461,19 @@ mod tests {
             blade("c", "documenter", forge::ForgeStatus::Running),
         ]);
         app.open_mission_control();
-        app.mission.card = 2;
+        mission_select(
+            &mut app,
+            &missioncontrol::MissionTarget::Blade {
+                id: "a".to_string(),
+            },
+        );
 
-        app.push_mission_notice("forge.c — cancellation requested");
+        app.push_mission_notice("forge.a — cancellation requested");
         app.clamp_mission_selection();
         assert_eq!(
             app.mission.notice.as_deref(),
-            Some("forge.c — cancellation requested"),
-            "un reclamp qui ne bouge rien ne prend pas la notice"
+            Some("forge.a — cancellation requested"),
+            "a reclamp that moves nothing keeps the notice"
         );
 
         app.forge.apply_snapshot(vec![
@@ -10415,7 +10489,7 @@ mod tests {
 
         assert!(
             app.mission.notice.is_none(),
-            "la sélection a bougé sous la notice : {:?}",
+            "the row moved under the notice: {:?}",
             app.mission.notice
         );
     }
@@ -10532,19 +10606,19 @@ mod tests {
         );
     }
 
-    /// ⏎ ouvre la fiche dans le lecteur — qui vit dans la mise en page à
-    /// colonnes : le plein écran doit céder la place, sans quoi la fiche
-    /// s'ouvrirait derrière le plateau.
+    /// Enter opens the sheet in the reader, which lives in the column layout:
+    /// mission control gives way, or the sheet would open behind it.
     #[test]
     fn enter_opens_the_sheet_of_the_selected_workflow_agent() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Waiting);
+        mission_select(&mut app, &agent_target("collecte", "scanner"));
 
         app.on_event(&key(KeyCode::Enter));
 
-        assert!(!app.mission.open, "le lecteur reprend l'écran");
+        assert!(!app.mission.open, "the reader takes the screen");
         assert_eq!(app.focus, Focus::Viewer);
-        let viewer = app.viewer.as_ref().expect("une fiche");
+        let viewer = app.viewer.as_ref().expect("a sheet");
         assert!(
             viewer.path.contains("collecte.scanner"),
             "{:?}",
@@ -10560,19 +10634,118 @@ mod tests {
         );
     }
 
-    /// `x` sur un agent en vol pose la question avant d'atteindre l'exécuteur ;
-    /// `y` seul la valide.
+    /// Enter on the main agent goes back to the chat.
+    #[test]
+    fn enter_on_the_main_agent_goes_back_to_the_chat() {
+        let mut app = App::new(None);
+        app.open_mission_control();
+
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+
+        assert!(!app.mission.open);
+    }
+
+    /// Enter on a process opens the `/ps` tail of that process, over the view.
+    #[test]
+    fn enter_on_a_process_opens_its_output_tail() {
+        use kaji::agents::platform_extensions::developer::process::{
+            ProcessSnapshot, ProcessStatus,
+        };
+        let process = |id: &str| ProcessSnapshot {
+            id: id.to_string(),
+            command: format!("serve {id}"),
+            pid: 4242,
+            status: ProcessStatus::Running,
+            age: std::time::Duration::from_secs(30),
+            last_line: None,
+            exit_reported: false,
+        };
+        let mut app = App::new(None);
+        app.procs.apply_snapshot(vec![process("p1"), process("p2")]);
+        app.open_mission_control();
+        mission_select(
+            &mut app,
+            &missioncontrol::MissionTarget::Process {
+                id: "p2".to_string(),
+            },
+        );
+
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::ProcessRefresh);
+
+        let panel = app.procs.panel.as_ref().expect("the /ps panel");
+        assert_eq!(panel.selected, 1);
+        assert_eq!(panel.tail.as_ref().map(|tail| tail.id.as_str()), Some("p2"));
+        assert_eq!(app.procs.tail_request(), Some(("p2".to_string(), 0)));
+
+        app.on_event(&key(KeyCode::Esc));
+        app.on_event(&key(KeyCode::Esc));
+        assert!(app.procs.panel.is_none());
+        assert!(
+            app.mission.open,
+            "closing /ps comes back to mission control"
+        );
+    }
+
+    /// `x` on a running process asks first, like `/ps`; only `y` stops it.
+    #[test]
+    fn x_on_a_process_stops_it_after_a_plain_y() {
+        use kaji::agents::platform_extensions::developer::process::{
+            ProcessSnapshot, ProcessStatus,
+        };
+        let mut app = App::new(None);
+        app.procs.apply_snapshot(vec![ProcessSnapshot {
+            id: "p1".to_string(),
+            command: "npm run dev".to_string(),
+            pid: 4242,
+            status: ProcessStatus::Running,
+            age: std::time::Duration::from_secs(30),
+            last_line: None,
+            exit_reported: false,
+        }]);
+        app.open_mission_control();
+        mission_select(
+            &mut app,
+            &missioncontrol::MissionTarget::Process {
+                id: "p1".to_string(),
+            },
+        );
+
+        assert_eq!(app.on_event(&key(KeyCode::Char('x'))), Action::None);
+        assert_eq!(app.on_event(&key(KeyCode::Char('n'))), Action::None);
+        assert!(app.mission.confirm.is_none(), "any other key keeps it");
+
+        app.on_event(&key(KeyCode::Char('x')));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Char('y'))),
+            Action::ProcessStop("p1".to_string())
+        );
+    }
+
+    /// `x` on the main agent stops the running turn, after its `y`.
+    #[test]
+    fn x_on_the_main_agent_stops_the_turn_after_a_plain_y() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        app.open_mission_control();
+
+        app.on_event(&key(KeyCode::Char('x')));
+        assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::CancelTurn);
+    }
+
+    /// `x` on a running agent asks before reaching the executor; only `y`
+    /// confirms.
     #[test]
     fn x_asks_before_cancelling_a_workflow_agent() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Waiting);
+        mission_select(&mut app, &agent_target("collecte", "scanner"));
 
         assert_eq!(app.on_event(&key(KeyCode::Char('x'))), Action::None);
         assert_eq!(
             app.pending_workflow_cancel.as_ref(),
             Some(&("collecte".to_string(), "scanner".to_string()))
         );
-        assert!(app.modal_active(), "la question tient le clavier");
+        assert!(app.modal_active(), "the question holds the keyboard");
 
         assert_eq!(
             app.on_event(&key(KeyCode::Char('y'))),
@@ -10588,37 +10761,33 @@ mod tests {
     fn anything_but_a_plain_y_leaves_a_workflow_agent_running() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Waiting);
+        mission_select(&mut app, &agent_target("collecte", "scanner"));
         app.on_event(&key(KeyCode::Char('x')));
 
         assert_eq!(app.on_event(&key(KeyCode::Char('j'))), Action::None);
         assert!(app.pending_workflow_cancel.is_none());
-        assert!(app.mission.open, "la vue reste, la question tombe");
+        assert!(app.mission.open, "the view stays, the question goes");
     }
 
-    /// Un agent terminé ne s'annule pas : le pied de la vue le dit plutôt que
-    /// d'ouvrir une question dont la réponse serait refusée par l'exécuteur.
+    /// A failed agent has nothing left to stop: `x` asks nothing.
     #[test]
-    fn x_on_a_terminal_agent_says_so_instead_of_asking() {
+    fn x_asks_nothing_on_a_finished_agent() {
         let mut app = App::new(None);
-        piloted(&mut app, kaji::workflow::StageState::Done);
-        app.mission.workflow.as_mut().expect("un workflow").stages[0].agents[0].state =
-            kaji::workflow::AgentState::Done;
+        piloted(&mut app, kaji::workflow::StageState::Waiting);
+        app.mission.workflow.as_mut().expect("a workflow").stages[0].agents[0].state =
+            kaji::workflow::AgentState::Failed(kaji::workflow::FailureCause::Error(
+                "boom".to_string(),
+            ));
+        mission_select(&mut app, &agent_target("collecte", "scanner"));
 
         app.on_event(&key(KeyCode::Char('x')));
 
         assert!(app.pending_workflow_cancel.is_none());
-        assert!(
-            app.mission
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("already finished")),
-            "{:?}",
-            app.mission.notice
-        );
+        assert!(app.mission.confirm.is_none());
     }
 
-    /// `x` sur une lame libre passe par le summon, pas par le
-    /// `WorkflowHandle` : deux chemins d'annulation, deux propriétaires.
+    /// `x` on a delegated subagent goes through summon, not the workflow
+    /// handle: two cancellation paths, two owners.
     #[test]
     fn x_on_a_free_blade_goes_through_the_summon() {
         let mut app = app_at_the_forge(vec![blade(
@@ -10627,6 +10796,12 @@ mod tests {
             forge::ForgeStatus::Running,
         )]);
         app.open_mission_control();
+        mission_select(
+            &mut app,
+            &missioncontrol::MissionTarget::Blade {
+                id: "t1".to_string(),
+            },
+        );
 
         app.on_event(&key(KeyCode::Char('x')));
         assert_eq!(app.pending_forge_cancel.as_deref(), Some("t1"));
@@ -10635,12 +10810,12 @@ mod tests {
         assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::ForgeCancel);
     }
 
-    /// `p` bascule : le sens est décidé sur le snapshot, jamais rejugé plus
-    /// loin — un stage suspendu se relâche avec la même touche.
+    /// `p` toggles: the direction is decided on the snapshot.
     #[test]
-    fn p_pauses_then_resumes_the_stage_of_the_selected_card() {
+    fn p_pauses_then_resumes_the_stage_of_the_selected_row() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Waiting);
+        mission_select(&mut app, &agent_target("collecte", "scanner"));
 
         assert_eq!(
             app.on_event(&key(KeyCode::Char('p'))),
@@ -10650,7 +10825,7 @@ mod tests {
             }
         );
 
-        app.mission.workflow.as_mut().expect("un workflow").stages[0].state =
+        app.mission.workflow.as_mut().expect("a workflow").stages[0].state =
             kaji::workflow::StageState::Paused;
 
         assert_eq!(
@@ -10662,15 +10837,14 @@ mod tests {
         );
     }
 
-    /// Un stage qui n'a pas démarré n'atteint jamais son point d'arrêt : son
-    /// `StageState` reste `Pending` alors que la pause **est** posée. Sans la
-    /// table de l'exécuteur, `p` en reposerait une seconde et le stage
-    /// resterait suspendu sans moyen de le relâcher.
+    /// A stage that never started never reaches its stop point: its state
+    /// stays `Pending` while the pause is set. Without the executor's table,
+    /// `p` would set a second pause and leave no way to release it.
     #[test]
     fn p_resumes_a_stage_suspended_before_it_ever_started() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Pending);
-        app.on_event(&key(KeyCode::Char('l')));
+        mission_select(&mut app, &stage_target("deploie"));
         app.apply_workflow_pauses(std::collections::HashSet::from(["deploie".to_string()]));
 
         assert_eq!(
@@ -10680,49 +10854,39 @@ mod tests {
                 paused: false,
             }
         );
+        let scene = missioncontrol::scene(&app, Instant::now());
+        let row = scene
+            .activity
+            .iter()
+            .find(|row| row.target == stage_target("deploie"))
+            .expect("the stage row");
         assert_eq!(
-            missioncontrol::board(&app).columns[1].state,
-            "‖ paused",
-            "la vue dit qu'une pause attend son point d'arrêt"
+            row.state,
+            missioncontrol::State::Paused,
+            "the view says a pause waits for its stop point"
         );
     }
 
-    /// `g` n'ouvre que sur une porte réellement ouverte ; ailleurs il le dit.
-    /// `y`/`n` décident — les deux sont journalisées par l'exécuteur —, Esc
-    /// renonce et laisse la porte ouverte.
+    /// Enter on an open gate asks for the decision; `y`/`n` decide — both
+    /// are journaled — and Esc leaves the gate open.
     #[test]
-    fn g_decides_a_waiting_gate_and_says_so_when_there_is_none() {
+    fn enter_decides_a_waiting_gate() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Waiting);
+        assert_eq!(mission_selected(&app), Some(stage_target("deploie")));
 
-        app.on_event(&key(KeyCode::Char('g')));
-        assert!(
-            app.pending_workflow_gate.is_none(),
-            "le stage sélectionné n'a pas de gate ouverte"
-        );
-        assert!(
-            app.mission
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("no decision expected")),
-            "{:?}",
-            app.mission.notice
-        );
-
-        app.on_event(&key(KeyCode::Char('l')));
-        app.on_event(&key(KeyCode::Char('g')));
+        app.on_event(&key(KeyCode::Enter));
         assert_eq!(app.pending_workflow_gate.as_deref(), Some("deploie"));
-
         assert_eq!(
             app.on_event(&key(KeyCode::Char('n'))),
             Action::WorkflowGate {
                 stage: "deploie".to_string(),
                 approve: false,
             },
-            "un refus est une décision, il descend jusqu'au journal"
+            "a refusal is a decision, it reaches the journal"
         );
 
-        app.on_event(&key(KeyCode::Char('g')));
+        app.on_event(&key(KeyCode::Enter));
         assert_eq!(
             app.on_event(&key(KeyCode::Char('y'))),
             Action::WorkflowGate {
@@ -10731,10 +10895,23 @@ mod tests {
             }
         );
 
-        app.on_event(&key(KeyCode::Char('g')));
+        app.on_event(&key(KeyCode::Enter));
         assert_eq!(app.on_event(&key(KeyCode::Esc)), Action::None);
         assert!(app.pending_workflow_gate.is_none());
-        assert!(app.mission.open, "Esc referme la question, pas la vue");
+        assert!(app.mission.open, "Esc closes the question, not the view");
+    }
+
+    /// Enter on a stage without a gate or a failure does nothing.
+    #[test]
+    fn enter_on_a_quiet_stage_asks_nothing() {
+        let mut app = App::new(None);
+        piloted(&mut app, kaji::workflow::StageState::Waiting);
+        mission_select(&mut app, &stage_target("collecte"));
+
+        app.on_event(&key(KeyCode::Enter));
+
+        assert!(app.pending_workflow_gate.is_none());
+        assert!(app.mission.open);
     }
 
     fn open_modal(app: &mut App, modal: Modal) {
@@ -10841,8 +11018,8 @@ mod tests {
         for navigation in [
             KeyCode::Char('j'),
             KeyCode::Char('k'),
-            KeyCode::Char('h'),
-            KeyCode::Char('l'),
+            KeyCode::Home,
+            KeyCode::End,
         ] {
             app.push_mission_notice("stage \"deploie\" paused");
             app.on_event(&key(navigation));
@@ -10942,14 +11119,13 @@ mod tests {
     fn a_workflow_modal_owns_the_keyboard_over_the_mission_view() {
         let mut app = App::new(None);
         piloted(&mut app, kaji::workflow::StageState::Waiting);
-        app.on_event(&key(KeyCode::Char('l')));
-        app.on_event(&key(KeyCode::Char('g')));
-        let stage = app.mission.stage;
+        app.on_event(&key(KeyCode::Enter));
+        let selected = app.mission.selected;
 
-        assert_eq!(app.on_event(&key(KeyCode::Char('h'))), Action::None);
+        assert_eq!(app.on_event(&key(KeyCode::Char('j'))), Action::None);
         assert_eq!(app.on_event(&ctrl_key(KeyCode::Char('f'))), Action::None);
 
-        assert_eq!(app.mission.stage, stage, "le curseur n'a pas bougé");
+        assert_eq!(app.mission.selected, selected, "the cursor did not move");
         assert_eq!(app.pending_workflow_gate.as_deref(), Some("deploie"));
         assert!(app.input.is_empty());
         assert!(app.mission.open);
