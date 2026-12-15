@@ -218,6 +218,19 @@ the test host**; re-run `kaji configure --check --offline` afterwards:
 Until one of them works, keep `KAJI_SHELL_SANDBOX: off` (or leave the key out)
 on those machines.
 
+Beyond the shell, `workspace` also refuses the agent's writes outside the
+project or into its `.git`, `.kaji`, `.agents` and `.codex` directories
+(`write`, `edit`, computercontroller document and cache writes, a subagent's
+working directory), the computercontroller `automation_script` and
+`computer_control` tools, and creating or starting scheduled recipe runs.
+Recipe retry checks run inside the sandbox, and an ACP client's terminal is
+never used for the shell. These calls are refused before anyone is asked to
+approve them, and `kaji configure --check` names an enabled computercontroller.
+`workspace` does not confine the MCP servers, hooks and command-line agent
+providers you configure, nor reads; the complete list of what it covers and
+does not is in the README, under "What `workspace` mode covers beyond the
+shell".
+
 ## 6. Silent rollout (no question asked)
 
 Run as root (or from the MDM job) on each machine:

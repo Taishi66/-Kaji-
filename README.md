@@ -104,9 +104,10 @@ pre-existing data; an abruptly dropped job can leave empty guard directories.
 Metadata symbolic links are refused by this backend. On macOS, the backend uses
 the system's sandbox-exec. Other platforms refuse requested isolated execution.
 
-Unset `KAJI_SHELL_SANDBOX`, or set it to `off`, for host execution in a
-separately launched process. Files and secrets already inside the project remain
-readable. See the
+Unset `KAJI_SHELL_SANDBOX`, or set it to `off` (in the environment or with
+`kaji configure set KAJI_SHELL_SANDBOX off`), for host execution in a separately
+launched process; a team file that locks the key wins over both. Files and
+secrets already inside the project remain readable. See the
 [sandbox design](docs/superpowers/specs/2026-10-21-shell-sandbox-design.md) and
 [Linux backend design](docs/superpowers/specs/2026-10-21-linux-shell-sandbox-design.md)
 for scope and backend limitations.
@@ -118,7 +119,11 @@ client performs), computercontroller document and cache writes, and a
 subagent's working directory are refused outside the session's project or
 inside its `.git`, `.kaji`, `.agents` or `.codex` (symbolic links resolved);
 computercontroller `automation_script` and `computer_control`, and creating or
-starting scheduled recipe runs, are refused with a message naming the mode.
+starting scheduled recipe runs, are refused. A refused call is refused before
+any approval is asked, its message starts with "Refused by the shell sandbox
+(workspace)" and says how to turn the sandbox off, and the terminal shows it as
+`✗ <tool> (refused by the shell sandbox)`. `kaji configure --check` names an
+enabled computercontroller under `workspace`.
 What it does not cover: MCP servers, hooks and project hooks you configure,
 providers that delegate to another command-line agent, and ACP agents, keep
 your own access; reads by the read, tree, image and document tools
