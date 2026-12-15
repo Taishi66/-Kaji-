@@ -7,6 +7,7 @@ use crate::tui::report;
 use crate::tui::theme::SpanRole;
 use crate::tui::ui::sanitize_for_display;
 use crate::tui::{diff, forge, gitstatus, missioncontrol, procs, theme};
+use kaji::agents::platform_extensions::developer::sandbox::REFUSAL_PREFIX as SANDBOX_REFUSAL;
 use kaji::agents::{
     AgentEvent, DECLINED_RESPONSE, INTERRUPTED_RESPONSE, SUBAGENT_TOOL_REQUEST_TYPE,
 };
@@ -4891,6 +4892,9 @@ impl App {
                                 ToolOutcome::Completed => format!("✓ {name} ({elapsed:.1}s)"),
                                 ToolOutcome::Failed => format!("✗ {name} ({elapsed:.1}s)"),
                                 ToolOutcome::Denied => format!("✗ {name} (denied)"),
+                                ToolOutcome::Refused => {
+                                    format!("✗ {name} (refused by the shell sandbox)")
+                                }
                                 ToolOutcome::Interrupted => {
                                     format!("✗ {name} (interrupted after {elapsed:.1}s)")
                                 }
@@ -5017,15 +5021,19 @@ enum ToolOutcome {
     Completed,
     Failed,
     Denied,
+    /// Refused by the workspace shell sandbox, before it ran.
+    Refused,
     Interrupted,
 }
 
 impl ToolOutcome {
     // Tools report most failures as successful calls flagged as errors; both
     // engines also flag denials and interruptions that way, with a fixed marker.
-    fn of<E>(result: &Result<CallToolResult, E>) -> Self {
-        let Ok(result) = result else {
-            return Self::Failed;
+    fn of(result: &Result<CallToolResult, rmcp::model::ErrorData>) -> Self {
+        let result = match result {
+            Ok(result) => result,
+            Err(error) if error.message.starts_with(SANDBOX_REFUSAL) => return Self::Refused,
+            Err(_) => return Self::Failed,
         };
         if result.is_error != Some(true) {
             return Self::Completed;
@@ -5033,6 +5041,8 @@ impl ToolOutcome {
         let texts = || result.content.iter().filter_map(|c| c.as_text());
         if texts().any(|text| text.text == DECLINED_RESPONSE) {
             Self::Denied
+        } else if texts().any(|text| text.text.starts_with(SANDBOX_REFUSAL)) {
+            Self::Refused
         } else if texts().any(|text| text.text.ends_with(INTERRUPTED_RESPONSE)) {
             Self::Interrupted
         } else {
@@ -5092,6 +5102,7 @@ pub fn forge_thread(id: &str, conversation: &Conversation, tokens: i64) -> Forge
                         ToolOutcome::Completed => format!("✓ {name}"),
                         ToolOutcome::Failed => format!("✗ {name}"),
                         ToolOutcome::Denied => format!("✗ {name} (denied)"),
+                        ToolOutcome::Refused => format!("✗ {name} (refused by the shell sandbox)"),
                         ToolOutcome::Interrupted => format!("✗ {name} (interrupted)"),
                     };
                 }

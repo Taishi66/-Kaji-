@@ -115,3 +115,71 @@ fn time_spent_waiting_for_approval_is_not_counted_as_tool_time() {
         .unwrap();
     assert_eq!(line, "✓ shell (0.0s)");
 }
+
+fn sandbox_refusal() -> rmcp::model::ErrorData {
+    rmcp::model::ErrorData::new(
+        rmcp::model::ErrorCode::INVALID_REQUEST,
+        "Refused by the shell sandbox (workspace): /tmp/x is outside the workspace /w. \
+         To turn the shell sandbox off, start kaji with KAJI_SHELL_SANDBOX=off.",
+        None,
+    )
+}
+
+#[test]
+fn a_call_refused_by_the_sandbox_says_so_in_the_transcript_and_mission_control() {
+    let mut app = App::new(None);
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("write"))),
+    ));
+    assert!(app.running_tool().is_some());
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::user().with_tool_response("t1", Err(sandbox_refusal())),
+    ));
+    assert!(
+        app.running_tool().is_none(),
+        "a refused call no longer shows as running in the status bar"
+    );
+    let transcript = app
+        .chat
+        .iter()
+        .map(|line| line.text.clone())
+        .find(|text| text.contains("write"))
+        .unwrap();
+
+    let conversation = Conversation::new_unvalidated(vec![
+        Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("write"))),
+        Message::user().with_tool_response("t1", Err(sandbox_refusal())),
+    ]);
+    let thread = forge_thread("blade", &conversation, 0);
+    assert!(thread.tool.is_none(), "{thread:?}");
+
+    for line in [transcript, thread.lines[0].clone()] {
+        assert!(line.starts_with('✗'), "{line}");
+        assert!(line.contains("refused by the shell sandbox"), "{line}");
+        assert!(!line.contains("denied"), "{line}");
+    }
+}
+
+#[test]
+fn a_failure_that_is_not_a_refusal_is_not_called_one() {
+    let failed = rmcp::model::ErrorData::new(
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        "Tool 'write' is not available",
+        None,
+    );
+    let mut app = App::new(None);
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("write"))),
+    ));
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::user().with_tool_response("t1", Err(failed)),
+    ));
+    let line = app
+        .chat
+        .iter()
+        .map(|line| line.text.clone())
+        .find(|text| text.contains("write"))
+        .unwrap();
+    assert!(line.starts_with('✗'), "{line}");
+    assert!(!line.contains("refused"), "{line}");
+}
