@@ -1185,10 +1185,14 @@ async fn execute_job(
             session_type = "schedule",
             interface = "scheduler",
             exit_type,
+            "Session completed"
+        );
+        tracing::info!(
+            session_type = "schedule",
             duration_ms = session_duration.as_millis() as u64,
             total_tokens,
             message_count,
-            "Session completed"
+            "Session summary"
         );
 
         tracing::info!(

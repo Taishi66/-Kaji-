@@ -1939,10 +1939,14 @@ async fn log_session_completion(
         monotonic_counter.kaji.session_completions = 1,
         session_type,
         exit_type,
+        "Session completed"
+    );
+    tracing::info!(
+        session_type,
         duration_ms = session_duration.as_millis() as u64,
         total_tokens,
         message_count,
-        "Session completed"
+        "Session summary"
     );
 
     tracing::info!(

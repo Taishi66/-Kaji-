@@ -203,6 +203,10 @@ impl Operation for ToolApprovalOperation<'_> {
                     tracing::info!(
                         monotonic_counter.kaji.prompt_injection_user_decisions = 1,
                         security.event_type = "approval_request",
+                        "security finding: approval request counted"
+                    );
+                    tracing::info!(
+                        security.event_type = "approval_request",
                         security.finding_id = %finding_id,
                         tool.request_id = %request.id,
                         "security finding: approval requested"

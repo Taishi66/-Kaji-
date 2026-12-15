@@ -244,6 +244,12 @@ impl Agent {
                         monotonic_counter.kaji.prompt_injection_user_decisions = 1,
                         security.event_type = "user_decision",
                         security.action = action,
+                        user.decision = ?confirmation.permission,
+                        "security finding: user decision counted"
+                    );
+                    tracing::info!(
+                        security.event_type = "user_decision",
+                        security.action = action,
                         security.finding_id = %finding_id,
                         tool.request_id = %request.id,
                         user.decision = ?confirmation.permission,

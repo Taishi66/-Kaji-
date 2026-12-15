@@ -183,8 +183,15 @@ impl SecurityManager {
 
                     let action = if above_threshold { "BLOCK" } else { "LOG" };
 
-                    tracing::warn!(
+                    tracing::info!(
                         monotonic_counter.kaji.prompt_injection_finding = 1,
+                        security.action = action,
+                        security.above_threshold = above_threshold,
+                        security.threat_type = "command_injection",
+                        tool.name = %tool_call.name,
+                        "prompt injection finding counted"
+                    );
+                    tracing::warn!(
                         security.event_type = "prompt_injection_scan",
                         security.action = action,
                         security.confidence = analysis_result.confidence,
@@ -219,6 +226,11 @@ impl SecurityManager {
 
                     tracing::info!(
                         monotonic_counter.kaji.prompt_injection_tool_call_passed = 1,
+                        security.threat_type = "command_injection",
+                        tool.name = %tool_call.name,
+                        "prompt injection pass counted"
+                    );
+                    tracing::info!(
                         security.event_type = "prompt_injection_scan",
                         security.action = "ALLOW",
                         security.confidence = analysis_result.confidence,
