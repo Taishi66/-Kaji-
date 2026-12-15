@@ -403,10 +403,8 @@ async fn handle_first_time_setup(
         "Welcome to kaji! Four short steps and you are ready."
     };
     println!("{}", style(welcome).dim());
-    println!(
-        "{}",
-        style("  arrows to move, Enter to choose, Esc to quit without saving anything").dim()
-    );
+    println!("{}", style("  arrows to move, Enter to choose").dim());
+    println!("{}", style("  Esc quits without saving anything").dim());
     println!();
 
     match run_first_run_wizard(config, starts_session).await {

@@ -887,3 +887,18 @@ fn kaji_configure_does_not_announce_a_session_it_does_not_start() {
     assert!(saved_outro(path, false).contains("run 'kaji'"));
     assert!(saved_outro(path, true).contains("Starting kaji"));
 }
+
+#[test]
+fn a_locked_provider_and_model_read_as_plural() {
+    let mut status = hub_fixture();
+    status.locks = HubLocks {
+        team_file: Some("/etc/kaji/team.yaml".to_string()),
+        provider: true,
+        ..HubLocks::default()
+    };
+    let reason = hub_lock_reason(&status, HubChoice::Provider).unwrap();
+    assert!(
+        reason.starts_with("The provider and model are locked"),
+        "{reason}"
+    );
+}

@@ -313,8 +313,9 @@ impl HubLocks {
 
     /// Why a setting cannot be changed here.
     pub fn reason(&self, what: &str) -> String {
+        let verb = if what.contains(" and ") { "are" } else { "is" };
         format!(
-            "{what} is locked by the team file {}; ask your administrator to change it",
+            "{what} {verb} locked by the team file {}; ask your administrator to change it",
             self.team_file.as_deref().unwrap_or("")
         )
     }
