@@ -993,6 +993,43 @@ impl Scheduler {
 }
 
 #[allow(clippy::too_many_lines)]
+/// What the model reads when a scheduled job's call needs an approval.
+pub const SCHEDULED_NO_APPROVER_NOTE: &str = "No one can approve this call: a scheduled job \
+     runs with no one to ask, under the configured mode. The call was denied. To let \
+     scheduled jobs run such calls, allow the tool in the permission settings, or choose \
+     auto mode explicitly (KAJI_MODE=auto) if your team settings do not lock the mode.";
+
+/// A scheduled job runs under the mode a session started now would take,
+/// team lock included.
+fn scheduled_job_mode(config: &Config) -> KajiMode {
+    config.get_kaji_mode().unwrap_or_default()
+}
+
+/// No one answers a scheduled job: a call its mode does not allow on its own
+/// is denied at once, never left waiting.
+async fn deny_unattended_confirmations(agent: &Agent, message: &Message) {
+    for content in &message.content {
+        if let crate::conversation::message::MessageContent::ActionRequired(action) = content {
+            if let crate::conversation::message::ActionRequiredData::ToolConfirmation {
+                id, ..
+            } = &action.data
+            {
+                agent
+                    .handle_confirmation_with_note(
+                        id.clone(),
+                        crate::permission::PermissionConfirmation {
+                            principal_type:
+                                crate::permission::permission_confirmation::PrincipalType::Tool,
+                            permission: crate::permission::Permission::DenyOnce,
+                        },
+                        Some(SCHEDULED_NO_APPROVER_NOTE.to_string()),
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
 async fn execute_job(
     job: ScheduledJob,
     jobs: Arc<Mutex<JobsMap>>,
@@ -1024,16 +1061,17 @@ async fn execute_job(
     )
     .map_err(|e| anyhow!(e.to_string()))?;
 
+    let config = Config::global();
+    let mode = scheduled_job_mode(config);
     let agent = Agent::with_config(AgentConfig::new(
         session_manager,
         PermissionManager::instance(),
         None,
-        KajiMode::Auto,
+        mode,
         true,
         KajiPlatform::KajiCli,
     ));
 
-    let config = Config::global();
     let provider_name = config.get_kaji_provider()?;
     let model_name = config.get_kaji_model()?;
     let model_config =
@@ -1046,7 +1084,7 @@ async fn execute_job(
             std::env::current_dir()?,
             format!("Scheduled job: {}", job.id),
             SessionType::Scheduled,
-            KajiMode::Auto,
+            mode,
         )
         .await?;
 
@@ -1064,7 +1102,7 @@ async fn execute_job(
     agent
         .update_provider(agent_provider, model_config, &session.id)
         .await?;
-    agent.update_kaji_mode(KajiMode::Auto, &session.id).await?;
+    agent.update_kaji_mode(mode, &session.id).await?;
 
     let mut jobs_guard = jobs.lock().await;
     if let Some((_, job_def)) = jobs_guard.get_mut(job_id.as_str()) {
@@ -1155,6 +1193,7 @@ async fn execute_job(
 
         match message_result {
             Ok(AgentEvent::Message(msg)) => {
+                deny_unattended_confirmations(&agent, &msg).await;
                 conversation.push(msg);
             }
             Ok(AgentEvent::HistoryReplaced(updated)) => {
@@ -1327,6 +1366,68 @@ mod tests {
         )
         .unwrap();
         recipe_path
+    }
+
+    fn config_with(team_file: Option<&str>, user: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempdir().unwrap();
+        let user_path = dir.path().join("config.yaml");
+        fs::write(&user_path, user).unwrap();
+        let config =
+            Config::new_with_config_paths(vec![user_path], dir.path().join("secrets.yaml"))
+                .unwrap();
+        let config = match team_file {
+            Some(content) => config.with_team(
+                crate::config::team::TeamConfig::parse(Path::new("/injected/team.yaml"), content)
+                    .unwrap(),
+            ),
+            None => config,
+        };
+        (dir, config)
+    }
+
+    /// Scheduled jobs used to run in auto mode whatever the configuration
+    /// said, team lock included.
+    #[test]
+    fn a_scheduled_job_takes_the_configured_mode_and_the_team_lock() {
+        let _env = env_lock::lock_env([("KAJI_MODE", Some("auto"))]);
+        let (_dir, config) = config_with(None, "");
+        assert_eq!(scheduled_job_mode(&config), KajiMode::Auto);
+        let (_dir, config) = config_with(Some("locked:\n  KAJI_MODE: approve\n"), "");
+        assert_eq!(scheduled_job_mode(&config), KajiMode::Approve);
+        drop(_env);
+        let _env = env_lock::lock_env([("KAJI_MODE", None::<&str>)]);
+        let (_dir, config) = config_with(None, "KAJI_MODE: smart_approve\n");
+        assert_eq!(scheduled_job_mode(&config), KajiMode::SmartApprove);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_call_that_needs_approval_is_denied_with_the_reason() {
+        let data = tempdir().unwrap();
+        let agent = Agent::with_config(AgentConfig::new(
+            Arc::new(SessionManager::new(data.path().to_path_buf())),
+            Arc::new(PermissionManager::new(data.path().join("permissions"))),
+            None,
+            KajiMode::Approve,
+            true,
+            KajiPlatform::KajiCli,
+        ));
+        let answer = agent
+            .tool_confirmation_router
+            .register("call-1".to_string())
+            .await;
+        let message = Message::assistant().with_action_required(
+            "call-1".to_string(),
+            "shell".to_string(),
+            rmcp::model::JsonObject::new(),
+            None,
+        );
+        deny_unattended_confirmations(&agent, &message).await;
+        let answer = answer.await.unwrap();
+        assert_eq!(answer.permission, crate::permission::Permission::DenyOnce);
+        assert_eq!(
+            agent.tool_confirmation_router.take_denial_note("call-1"),
+            Some(SCHEDULED_NO_APPROVER_NOTE.to_string())
+        );
     }
 
     #[test]
