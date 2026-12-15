@@ -1582,7 +1582,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].kaji_mode, KajiMode::Auto);
+        assert_eq!(
+            sessions[0].kaji_mode,
+            KajiMode::Chat,
+            "a scheduled job runs under the configured mode, not auto"
+        );
         let session = session_manager
             .get_session(&sessions[0].id, true)
             .await
