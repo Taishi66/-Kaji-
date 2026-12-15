@@ -15,7 +15,7 @@ use crate::agents::subagent_approval::{
 };
 use crate::agents::subagent_handler::{run_subagent_task, SubagentRunParams};
 use crate::agents::tool_execution::DECLINED_RESPONSE;
-use crate::agents::{AgentConfig, ExtensionConfig, KajiPlatform, TaskConfig};
+use crate::agents::{ExtensionConfig, TaskConfig};
 use crate::config::permission::{PermissionLevel, PermissionManager};
 use crate::config::KajiMode;
 use crate::permission::Permission;
@@ -45,6 +45,15 @@ async fn delegated_shell(
     delegated_shell_after_switch(mode, None, answer, never_allow_shell).await
 }
 
+/// Who forbids `shell` in [`delegated_shell_with`]: nobody, the user's file,
+/// or the team file.
+#[derive(Clone, Copy)]
+enum ShellRule {
+    None,
+    UserNeverAllow,
+    TeamNeverAllow,
+}
+
 /// As [`delegated_shell`], with the parent session switched to `parent_now`
 /// after the delegated agent was started under `mode`.
 async fn delegated_shell_after_switch(
@@ -52,6 +61,20 @@ async fn delegated_shell_after_switch(
     parent_now: Option<KajiMode>,
     answer: Option<Permission>,
     never_allow_shell: bool,
+) -> Result<Outcome> {
+    let rule = if never_allow_shell {
+        ShellRule::UserNeverAllow
+    } else {
+        ShellRule::None
+    };
+    delegated_shell_with(mode, parent_now, answer, rule).await
+}
+
+async fn delegated_shell_with(
+    mode: KajiMode,
+    parent_now: Option<KajiMode>,
+    answer: Option<Permission>,
+    rule: ShellRule,
 ) -> Result<Outcome> {
     crate::kaji::isolate_test_memory_dir();
     let api = Arc::new(DummyApi::start(ProviderFeatures::default()).await);
@@ -107,8 +130,12 @@ async fn delegated_shell_after_switch(
             .apply()
             .await?;
     }
-    let permissions = Arc::new(PermissionManager::new(root.path().join("permissions")));
-    if never_allow_shell {
+    let permissions = PermissionManager::new(root.path().join("permissions"));
+    let permissions = Arc::new(match rule {
+        ShellRule::TeamNeverAllow => permissions.with_team_never_allow(vec!["shell".to_string()]),
+        _ => permissions,
+    });
+    if matches!(rule, ShellRule::UserNeverAllow) {
         permissions.update_user_permission("shell", PermissionLevel::NeverAllow);
     }
 
@@ -155,13 +182,11 @@ async fn delegated_shell_after_switch(
     let output = tokio::time::timeout(
         Duration::from_secs(60),
         run_subagent_task(SubagentRunParams {
-            config: AgentConfig::new(
+            config: subagent_approval::delegate_agent_config_with(
                 Arc::clone(&session_manager),
                 permissions,
-                None,
-                child.kaji_mode,
-                true,
-                KajiPlatform::KajiCli,
+                &child,
+                false,
             ),
             recipe,
             task_config,
@@ -257,6 +282,50 @@ async fn never_allow_and_chat_mode_hold_inside_a_delegated_agent() -> Result<()>
         );
         assert!(chat.asked.is_empty(), "engine={state_machine:?}");
     }
+    Ok(())
+}
+
+/// The team's `never_allow` holds inside a delegated agent built the way
+/// production builds it, even in auto mode with a front end that would allow.
+#[tokio::test]
+async fn the_team_never_allow_holds_inside_a_delegated_agent() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            ("KAJI_SHELL_SANDBOX", None),
+        ]);
+        let outcome = delegated_shell_with(
+            KajiMode::Auto,
+            None,
+            Some(Permission::AllowOnce),
+            ShellRule::TeamNeverAllow,
+        )
+        .await?;
+        assert!(!outcome.ran, "engine={state_machine:?}: never_allow holds");
+        assert!(outcome.asked.is_empty(), "engine={state_machine:?}");
+    }
+    Ok(())
+}
+
+/// A delegated agent checks the process's permission manager, the one that
+/// loads the team file's `never_allow`, never a manager of its own.
+#[tokio::test]
+async fn a_delegated_agent_checks_the_process_permissions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session_manager = Arc::new(SessionManager::new(root.path().to_path_buf()));
+    let child = session_manager
+        .create_session(
+            root.path().to_path_buf(),
+            "Delegated task".to_string(),
+            SessionType::SubAgent,
+            KajiMode::Approve,
+        )
+        .await?;
+    let config = subagent_approval::delegate_agent_config(session_manager, &child, false);
+    assert!(Arc::ptr_eq(
+        &config.permission_manager,
+        &PermissionManager::instance()
+    ));
     Ok(())
 }
 

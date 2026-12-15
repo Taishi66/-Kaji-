@@ -75,23 +75,16 @@ pub async fn handle_workflow_run(path: PathBuf, approve_all: bool) -> Result<()>
         kaji::model_config::model_config_from_user_config(&provider_name, &model_name)?;
 
     let working_dir = std::env::current_dir()?;
-    let mode = run_mode(config);
-    let session = session_manager
-        .create_session(
-            working_dir.clone(),
-            format!("workflow {}", spec.name),
-            SessionType::Hidden,
-            mode,
-        )
-        .await?;
-    // Les agents descendent sur le provider de leur session parente : sans ce
-    // report, `SubagentRunner::run` refuserait chaque lancement.
-    session_manager
-        .update(&session.id)
-        .provider_name(&provider_name)
-        .model_config(model_config)
-        .apply()
-        .await?;
+    let session = create_run_session(
+        &session_manager,
+        config,
+        &spec.name,
+        working_dir.clone(),
+        &provider_name,
+        model_config,
+    )
+    .await?;
+    let mode = session.kaji_mode;
 
     let recorder =
         WorkflowRecorder::open(Arc::clone(&session_manager), session.id.clone(), &spec.name)
@@ -314,6 +307,35 @@ fn read_spec(path: &Path) -> Result<WorkflowSpec> {
         .map_err(|error| anyhow!("spec \"{}\" unreadable: {error}", path.display()))?;
     WorkflowSpec::from_yaml(&yaml)
         .map_err(|error| anyhow!("spec \"{}\" invalid: {error}", path.display()))
+}
+
+/// The run's parent session: under the configured mode ([`run_mode`]), on
+/// the configured provider, which its agents take.
+async fn create_run_session(
+    session_manager: &Arc<SessionManager>,
+    config: &Config,
+    name: &str,
+    working_dir: PathBuf,
+    provider_name: &str,
+    model_config: kaji_providers::model::ModelConfig,
+) -> Result<kaji::session::Session> {
+    let session = session_manager
+        .create_session(
+            working_dir,
+            format!("workflow {name}"),
+            SessionType::Hidden,
+            run_mode(config),
+        )
+        .await?;
+    // Les agents descendent sur le provider de leur session parente : sans ce
+    // report, `SubagentRunner::run` refuserait chaque lancement.
+    session_manager
+        .update(&session.id)
+        .provider_name(provider_name)
+        .model_config(model_config)
+        .apply()
+        .await?;
+    Ok(session_manager.get_session(&session.id, false).await?)
 }
 
 /// The mode the run's agents work under: the one a session started here
@@ -717,6 +739,29 @@ stages:
             KajiMode::Approve,
             "the team lock wins over the environment"
         );
+    }
+
+    /// The mode reaches the session the run's agents inherit from, not only
+    /// `run_mode`.
+    #[tokio::test]
+    async fn a_workflow_run_session_is_created_under_the_locked_mode() {
+        let _env = env_lock::lock_env([("KAJI_MODE", Some("auto"))]);
+        let (dir, config) = config_with(Some("locked:\n  KAJI_MODE: approve\n"), "");
+        let session_manager = Arc::new(SessionManager::new(dir.path().join("data")));
+
+        let session = create_run_session(
+            &session_manager,
+            &config,
+            "demo",
+            dir.path().to_path_buf(),
+            "openai",
+            kaji_providers::model::ModelConfig::new("gpt-4o"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(session.kaji_mode, KajiMode::Approve);
+        assert_eq!(session.provider_name.as_deref(), Some("openai"));
     }
 
     #[test]

@@ -205,9 +205,25 @@ pub fn delegate_agent_config(
     delegate: &crate::session::Session,
     use_login_shell_path: bool,
 ) -> crate::agents::AgentConfig {
-    crate::agents::AgentConfig::new(
+    delegate_agent_config_with(
         session_manager,
         crate::config::permission::PermissionManager::instance(),
+        delegate,
+        use_login_shell_path,
+    )
+}
+
+/// [`delegate_agent_config`] with the permissions it checks: production
+/// passes the process's manager, which carries the team's `never_allow`.
+pub fn delegate_agent_config_with(
+    session_manager: std::sync::Arc<crate::session::SessionManager>,
+    permission_manager: std::sync::Arc<crate::config::permission::PermissionManager>,
+    delegate: &crate::session::Session,
+    use_login_shell_path: bool,
+) -> crate::agents::AgentConfig {
+    crate::agents::AgentConfig::new(
+        session_manager,
+        permission_manager,
         None,
         delegate.kaji_mode,
         true,

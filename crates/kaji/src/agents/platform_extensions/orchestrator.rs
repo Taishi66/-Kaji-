@@ -399,8 +399,13 @@ impl OrchestratorClient {
     /// An agent started here runs under the configured mode, team lock
     /// included, and never under one more permissive than its caller's.
     async fn new_agent_mode(&self, caller_session_id: &str) -> KajiMode {
+        self.new_agent_mode_under(Config::global(), caller_session_id)
+            .await
+    }
+
+    async fn new_agent_mode_under(&self, config: &Config, caller_session_id: &str) -> KajiMode {
         crate::agents::subagent_approval::stricter(
-            Config::global().get_kaji_mode().unwrap_or_default(),
+            config.get_kaji_mode().unwrap_or_default(),
             self.caller_mode(caller_session_id).await,
         )
     }
@@ -822,6 +827,33 @@ mod tests {
             );
             assert_eq!(client.new_agent_mode(&auto_caller).await, KajiMode::Auto);
         }
+    }
+
+    /// The team file's lock reaches agents started here, whatever the
+    /// environment and the caller's own mode say.
+    #[tokio::test]
+    async fn a_started_agent_takes_the_mode_the_team_file_locks() {
+        let data = tempfile::tempdir().unwrap();
+        let client = client(data.path());
+        let auto_caller = session_in(&client, data.path(), KajiMode::Auto).await;
+        let user_file = data.path().join("config.yaml");
+        std::fs::write(&user_file, "KAJI_MODE: auto\n").unwrap();
+        let config =
+            Config::new_with_config_paths(vec![user_file], data.path().join("secrets.yaml"))
+                .unwrap()
+                .with_team(
+                    crate::config::team::TeamConfig::parse(
+                        std::path::Path::new("/etc/kaji/team.yaml"),
+                        "locked:\n  KAJI_MODE: approve\n",
+                    )
+                    .unwrap(),
+                );
+        let _env = env_lock::lock_env([("KAJI_MODE", Some("auto"))]);
+
+        assert_eq!(
+            client.new_agent_mode_under(&config, &auto_caller).await,
+            KajiMode::Approve
+        );
     }
 
     #[tokio::test]
