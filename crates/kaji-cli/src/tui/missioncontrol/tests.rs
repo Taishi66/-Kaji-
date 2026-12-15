@@ -545,7 +545,7 @@ fn every_state_reads_as_a_glyph_and_a_word_and_running_never_looks_failed() {
             let badge = state.badge(ascii);
             let (glyph, word) = badge.split_once(' ').expect("glyph and word");
             assert_eq!(gitstatus::display_width(glyph), 1, "{badge}");
-            assert!(word.chars().all(|c| c.is_ascii()), "{badge}");
+            assert!(word.is_ascii(), "{badge}");
             assert!(!word.is_empty());
             if ascii {
                 assert!(glyph.is_ascii(), "{badge}");
