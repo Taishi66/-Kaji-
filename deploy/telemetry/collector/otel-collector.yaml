@@ -49,8 +49,9 @@ exporters:
   prometheus:
     endpoint: 0.0.0.0:8889
     metric_expiration: 24h
-    resource_to_telemetry_conversion:
-      enabled: false
+    # The dashboard queries classic names: dots become underscores, plus the
+    # unit and the _total suffix (gen_ai_client_inference_duration_seconds_bucket).
+    translation_strategy: UnderscoreEscapingWithSuffixes
 
   # Optional traces backend. Spans carry no conversation content unless
   # OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true on the clients.

@@ -4,6 +4,8 @@
 //! gives it), the collector keeps exactly kaji's label allowlist, and the
 //! OpenShift manifests ask for no elevated privilege.
 
+kaji_test_support::isolated_home!();
+
 use kaji::telemetry_metrics::{InstrumentKind, INSTRUMENTS, LABEL_ALLOWLIST};
 use serde_yaml::Value as Yaml;
 use std::collections::BTreeSet;
@@ -157,6 +159,11 @@ fn the_collector_keeps_exactly_the_label_allowlist() {
         .collect();
     let allowlist: BTreeSet<&str> = LABEL_ALLOWLIST.iter().copied().collect();
     assert_eq!(kept, allowlist);
+    assert_eq!(
+        config["exporters"]["prometheus"]["translation_strategy"].as_str(),
+        Some("UnderscoreEscapingWithSuffixes"),
+        "the dashboard relies on unit and _total suffixes"
+    );
 
     let pipeline = &config["service"]["pipelines"]["metrics"];
     let processors: Vec<&str> = pipeline["processors"]
