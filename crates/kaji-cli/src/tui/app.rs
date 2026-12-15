@@ -1,3 +1,4 @@
+use crate::tui::approval;
 use crate::tui::chatcache::ChatRenderCache;
 use crate::tui::editors::{self, EditMode, EditorSpec, EditorState, Launch, LaunchContext};
 use crate::tui::gitstatus::GitStatus;
@@ -123,10 +124,10 @@ pub struct EditorPicker {
 /// multi-megabyte file into the draw path.
 const DETAIL_READ_LIMIT: u64 = 256 * 1024;
 
-/// Ceiling on the detail text handed to the renderer. `ui::truncate_for_modal`
-/// clips it again to the modal's real geometry; this one keeps the string that
-/// reaches it (and the wrap measurement it runs every frame) bounded.
-const DETAIL_MAX_CHARS: usize = 4096;
+/// Ceiling on the call text handed to the approval dialog, which scrolls
+/// through all of it; past this the text ends on an explicit `(+N chars)`
+/// marker. It keeps the wrap measurement the dialog runs every frame bounded.
+const DETAIL_MAX_CHARS: usize = 32_768;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassDriver {
@@ -323,12 +324,17 @@ impl ToolApprovalRequest {
     fn pretty_arguments(&self) -> String {
         serde_json::to_string_pretty(&self.arguments).unwrap_or_default()
     }
+
+    /// Every argument of the call, pretty-printed and bounded like the detail.
+    pub fn raw_arguments(&self) -> String {
+        cap_detail(self.pretty_arguments())
+    }
 }
 
 fn write_preview(path: &str, content: &str, working_dir: &std::path::Path) -> String {
     match read_bounded(&crate::tui::mentions::resolve(path, working_dir)) {
         Some(existing) => diff::line_diff(&existing, content).join("\n"),
-        None => format!("nouveau fichier {path}\n{content}"),
+        None => format!("new file {path}\n{content}"),
     }
 }
 
@@ -350,7 +356,7 @@ fn cap_detail(text: String) -> String {
         return text;
     }
     let head: String = text.chars().take(DETAIL_MAX_CHARS).collect();
-    format!("{head}… (+{} car.)", total - DETAIL_MAX_CHARS)
+    format!("{head}… (+{} chars)", total - DETAIL_MAX_CHARS)
 }
 
 /// `Chat` is deliberately outside the cycle: Shift+Tab ramps how much the agent
@@ -496,8 +502,43 @@ pub enum Action {
     ProcessStop(String),
 }
 
+/// Where a command sits in `/help`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandGroup {
+    Session,
+    ContextAndCost,
+    AgentsAndProcesses,
+    Files,
+    Settings,
+}
+
+impl CommandGroup {
+    pub const ALL: [CommandGroup; 5] = [
+        CommandGroup::Session,
+        CommandGroup::ContextAndCost,
+        CommandGroup::AgentsAndProcesses,
+        CommandGroup::Files,
+        CommandGroup::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CommandGroup::Session => "Session",
+            CommandGroup::ContextAndCost => "Context & cost",
+            CommandGroup::AgentsAndProcesses => "Agents & processes",
+            CommandGroup::Files => "Files",
+            CommandGroup::Settings => "Settings",
+        }
+    }
+}
+
+/// One slash command, as the palette, `/help` and completion show it. The
+/// table below is the only list: anything typed that it does not hold goes
+/// to the agent as a message.
 pub struct Command {
     pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub group: CommandGroup,
     pub desc: &'static str,
     run: fn(&mut App) -> Action,
 }
@@ -506,42 +547,151 @@ impl Command {
     pub fn run(&self, app: &mut App) -> Action {
         (self.run)(app)
     }
+
+    pub fn answers_to(&self, text: &str) -> bool {
+        self.name == text || self.aliases.contains(&text)
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.name.starts_with(prefix) || self.aliases.iter().any(|alias| alias.starts_with(prefix))
+    }
+}
+
+pub fn find_command(text: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|command| command.answers_to(text))
+}
+
+/// The agent core's own commands (`execute_commands`) run in the agent: the
+/// TUI submits them as typed. One that needs an argument is written into the
+/// composer for the user to finish.
+fn write_into_composer(app: &mut App, command: &str) -> Action {
+    app.set_input(format!("{command} "));
+    Action::None
 }
 
 pub const COMMANDS: &[Command] = &[
     Command {
         name: "/sdd",
+        aliases: &[],
+        group: CommandGroup::Session,
         desc: "start a task plan from SPEC.md",
         run: |_| Action::StartPass,
     },
     Command {
         name: "/goal",
-        desc: "show goal progress — /goal <task> starts work",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "show goal progress — /goal <task> starts work, /goal clear stops it",
         run: |_| Action::GoalStatus,
     },
     Command {
-        name: "/files",
-        desc: "find a file to read or attach (Ctrl+P)",
+        name: "/grind",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "pursue a goal until the turn limit — /grind <goal>, /grind off",
+        run: |app| write_into_composer(app, "/grind"),
+    },
+    Command {
+        name: "/spec",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "show or hide the task plan (F2)",
         run: |app| {
-            app.open_finder();
+            app.toggle_spec_panel();
             Action::None
         },
     },
     Command {
-        name: "/open",
-        desc: "read a file or document — /open <path>",
-        run: |app| app.run_open_command(""),
+        name: "/checkpoints",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "list saved snapshots of the work tree and conversation",
+        run: |_| Action::Checkpoints,
     },
     Command {
-        name: "/explorer",
-        desc: "browse project files (Ctrl+E)",
+        name: "/restore",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "bring back a snapshot — /restore <id> (ids from /checkpoints)",
+        run: |app| write_into_composer(app, "/restore"),
+    },
+    Command {
+        name: "/clear",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "clear the conversation history the agent sees",
+        run: |_| Action::Submit("/clear".to_string()),
+    },
+    Command {
+        name: "/remember",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "save a durable note to memory — /remember <note>",
+        run: |app| write_into_composer(app, "/remember"),
+    },
+    Command {
+        name: "/prompts",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "list the saved prompts extensions offer",
+        run: |_| Action::Submit("/prompts".to_string()),
+    },
+    Command {
+        name: "/prompt",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "run a saved prompt — /prompt <name>, --info to describe it",
+        run: |app| write_into_composer(app, "/prompt"),
+    },
+    Command {
+        name: "/quit",
+        aliases: &[],
+        group: CommandGroup::Session,
+        desc: "quit kaji",
+        run: |_| Action::Quit,
+    },
+    Command {
+        name: "/cost",
+        aliases: &[],
+        group: CommandGroup::ContextAndCost,
+        desc: "show token usage and cost",
+        run: |_| Action::Cost(report::CostView::Windows),
+    },
+    Command {
+        name: "/context",
+        aliases: &[],
+        group: CommandGroup::ContextAndCost,
+        desc: "show what is included in the model's context",
+        run: |_| Action::Context,
+    },
+    Command {
+        name: "/compact",
+        aliases: &["/summarize"],
+        group: CommandGroup::ContextAndCost,
+        desc: "summarize the conversation so far to free context",
+        run: |_| Action::Submit("/compact".to_string()),
+    },
+    Command {
+        name: "/status",
+        aliases: &[],
+        group: CommandGroup::ContextAndCost,
+        desc: "show the model, provider, mode and token usage",
+        run: |_| Action::Submit("/status".to_string()),
+    },
+    Command {
+        name: "/think",
+        aliases: &[],
+        group: CommandGroup::ContextAndCost,
+        desc: "show or hide the model's reasoning (F3)",
         run: |app| {
-            app.toggle_explorer();
+            app.toggle_thinking();
             Action::None
         },
     },
     Command {
         name: "/forge",
+        aliases: &[],
+        group: CommandGroup::AgentsAndProcesses,
         desc: "show active agents (Ctrl+F)",
         run: |app| {
             app.toggle_forge();
@@ -550,79 +700,100 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/ps",
+        aliases: &[],
+        group: CommandGroup::AgentsAndProcesses,
         desc: "list background processes, follow or stop one",
         run: |_| Action::Processes,
     },
     Command {
         name: "/workflow",
+        aliases: &[],
+        group: CommandGroup::AgentsAndProcesses,
         desc: "run a saved workflow — /workflow <file.yaml>",
         run: |app| app.run_workflow_command(""),
     },
     Command {
+        name: "/docker",
+        aliases: &[],
+        group: CommandGroup::AgentsAndProcesses,
+        desc: "list running containers — /docker details for more",
+        run: |_| Action::Docker(false),
+    },
+    Command {
+        name: "/files",
+        aliases: &[],
+        group: CommandGroup::Files,
+        desc: "find a file to read or attach (Ctrl+P)",
+        run: |app| {
+            app.open_finder();
+            Action::None
+        },
+    },
+    Command {
+        name: "/open",
+        aliases: &[],
+        group: CommandGroup::Files,
+        desc: "read a file or document — /open <path>",
+        run: |app| app.run_open_command(""),
+    },
+    Command {
+        name: "/explorer",
+        aliases: &[],
+        group: CommandGroup::Files,
+        desc: "browse project files (Ctrl+E)",
+        run: |app| {
+            app.toggle_explorer();
+            Action::None
+        },
+    },
+    Command {
         name: "/edit",
+        aliases: &[],
+        group: CommandGroup::Files,
         desc: "edit a file — /edit <path>[:line]",
         run: |app| app.run_edit_command(""),
     },
     Command {
         name: "/editor",
+        aliases: &[],
+        group: CommandGroup::Settings,
         desc: "choose the app used to edit files",
         run: |app| app.run_editor_command(""),
     },
     Command {
-        name: "/spec",
-        desc: "show or hide the task plan (F2)",
-        run: |app| {
-            app.toggle_spec_panel();
-            Action::None
-        },
-    },
-    Command {
-        name: "/think",
-        desc: "show or hide the model's reasoning (F3)",
-        run: |app| {
-            app.toggle_thinking();
-            Action::None
-        },
-    },
-    Command {
-        name: "/cost",
-        desc: "show token usage and cost",
-        run: |_| Action::Cost(report::CostView::Windows),
-    },
-    Command {
-        name: "/context",
-        desc: "show what is included in the model's context",
-        run: |_| Action::Context,
-    },
-    Command {
-        name: "/docker",
-        desc: "list running containers",
-        run: |_| Action::Docker(false),
-    },
-    Command {
-        name: "/checkpoints",
-        desc: "list saved snapshots — /restore <id> restores one",
-        run: |_| Action::Checkpoints,
-    },
-    Command {
         name: "/theme",
+        aliases: &[],
+        group: CommandGroup::Settings,
         desc: "choose colours with a live preview",
         run: |app| app.run_theme_command(""),
     },
     Command {
-        name: "/help",
-        desc: "show commands and keyboard shortcuts",
-        run: |_| Action::Help,
-    },
-    Command {
         name: "/suggest",
+        aliases: &[],
+        group: CommandGroup::Settings,
         desc: "optional next-prompt suggestions — /suggest on|off",
         run: |app| app.run_suggest_command(""),
     },
     Command {
-        name: "/quit",
-        desc: "quit kaji",
-        run: |_| Action::Quit,
+        name: "/skills",
+        aliases: &[],
+        group: CommandGroup::Settings,
+        desc: "list installed skills and where they come from",
+        run: |_| Action::Submit("/skills".to_string()),
+    },
+    Command {
+        name: "/doctor",
+        aliases: &[],
+        group: CommandGroup::Settings,
+        desc: "check that the kaji setup works",
+        run: |_| Action::Submit("/doctor".to_string()),
+    },
+    Command {
+        name: "/help",
+        aliases: &[],
+        group: CommandGroup::Settings,
+        desc: "commands, keys, and how to select and copy text",
+        run: |_| Action::Help,
     },
 ];
 
@@ -642,9 +813,8 @@ fn slash_command_arg<'a>(text: &'a str, command: &str) -> Option<&'a str> {
     }
 }
 
-/// Deliberately NOT in `COMMANDS`: that table only holds arg-less commands
-/// the palette can autocomplete and run standalone (`Command::run` takes no
-/// argument), while `/restore` always needs an id.
+/// `/restore` alone (from the palette) writes itself into the composer for the
+/// id; with the id it lands here.
 fn restore_command_arg(text: &str) -> Option<&str> {
     slash_command_arg(text, "/restore")
 }
@@ -847,10 +1017,15 @@ pub struct App {
     pub pass: SddPass,
     pub gate_open: bool,
     pub tool_approval: Option<ToolApprovalRequest>,
-    /// `Some` while Tab has the detail panel open on the current approval —
-    /// built once per toggle rather than per frame, since a `write` preview
-    /// reads the file it would replace. Cleared with the approval itself.
+    /// The call the open approval shows — built once when it opens rather
+    /// than per frame, since a `write` preview reads the file it would
+    /// replace. Cleared with the approval itself.
     pub approval_detail: Option<String>,
+    pub approval_ui: approval::ApprovalUi,
+    /// Keys arriving this soon after an approval opens are ignored.
+    pub approval_guard: Duration,
+    /// `e` on the approval: after the denial, say where to type the reason.
+    denial_explanation_pending: bool,
     /// Mirrors the agent's mode for the header badge, and is what Shift+Tab
     /// cycles: the badge must update on the redraw that follows the keypress,
     /// not after the agent round-trip the event loop then performs.
@@ -1012,6 +1187,8 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     /// Sélecteur d'éditeur (`/editor`) — même contrat d'overlay.
     pub editor_picker: Option<EditorPicker>,
+    /// The `/help` overlay; it owns the keyboard while open.
+    pub help: Option<crate::tui::help::HelpView>,
     /// Éditeurs détectés, environnement et choix courant, posés par
     /// `event_loop` (`tui::startup_editors`). Vide par défaut : `App::new` ne
     /// lit ni le `PATH` ni la config.
@@ -1092,6 +1269,9 @@ impl App {
             gate_open: false,
             tool_approval: None,
             approval_detail: None,
+            approval_ui: approval::ApprovalUi::default(),
+            approval_guard: approval::TYPE_THROUGH_GUARD,
+            denial_explanation_pending: false,
             kaji_mode: KajiMode::default(),
             seal_unfolded_until: None,
             icons: IconSet::Text,
@@ -1137,6 +1317,7 @@ impl App {
             finder: None,
             theme_picker: None,
             editor_picker: None,
+            help: None,
             editors: EditorState::default(),
             edit_mode: EditMode::default(),
             launch_ctx: LaunchContext::default(),
@@ -1210,7 +1391,7 @@ impl App {
         }
         let title = spec.title.clone();
         self.pass.start();
-        self.push_system(&format!("Intent : {title}"));
+        self.push_system(&format!("Intent: {title}"));
         self.pass.advance();
         self.pass.advance();
         self.gate_open = true;
@@ -1384,7 +1565,7 @@ impl App {
         let verdict = match goal::parse_verdict(&evaluation) {
             Some(verdict) => verdict,
             None => {
-                self.push_system("⚠ 目標 verdict absent — on continue par prudence");
+                self.push_system("⚠ 目標 verdict missing — continuing to be safe");
                 Verdict::Continue(goal::bound_feedback(evaluation.trim()))
             }
         };
@@ -1475,7 +1656,9 @@ impl App {
                     if last_line.contains("VERDICT: DRIFT") {
                         self.push_system("⚠ drift detected — spec not locked");
                     } else {
-                        self.push_system("⚠ verdict absent ou imparsable — DRIFT par prudence");
+                        self.push_system(
+                            "⚠ verdict missing or unreadable — treated as DRIFT to be safe",
+                        );
                     }
                 }
                 self.driver = PassDriver::Idle;
@@ -1966,6 +2149,27 @@ impl App {
         Action::None
     }
 
+    pub fn open_help(&mut self) {
+        self.help = Some(crate::tui::help::HelpView::default());
+    }
+
+    fn help_key(&mut self, key: &KeyEvent) -> Action {
+        let Some(view) = self.help.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.help = None,
+            KeyCode::Up | KeyCode::Char('k') => view.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => view.scroll_by(1),
+            KeyCode::PageUp => view.scroll_by(-crate::tui::help::PAGE),
+            KeyCode::PageDown | KeyCode::Char(' ') => view.scroll_by(crate::tui::help::PAGE),
+            KeyCode::Home => view.scroll = 0,
+            KeyCode::End => view.scroll = usize::MAX,
+            _ => {}
+        }
+        Action::None
+    }
+
     /// Ouvre le sélecteur d'éditeur (`/editor`, `/editor list`) : les éditeurs
     /// détectés, plus la ligne `$VISUAL`/`$EDITOR` quand elle est définie.
     /// Sans une seule ligne à montrer, dire quoi taper vaut mieux qu'une boîte
@@ -2224,7 +2428,7 @@ impl App {
                 if !loaded.request.reload {
                     self.close_viewer();
                 }
-                self.push_system(&format!("lecture impossible : {error}"));
+                self.push_system(&format!("cannot read: {error}"));
             }
         }
     }
@@ -2271,7 +2475,7 @@ impl App {
         let raw = path.trim_start_matches('@');
         let resolved = crate::tui::mentions::resolve(raw, &self.working_dir);
         if resolved.is_dir() {
-            self.push_system(&format!("{raw} : dossier, pas un fichier"));
+            self.push_system(&format!("{raw}: a directory, not a file"));
             return Action::None;
         }
         let busy = self.turn_active || self.turn_pending;
@@ -2946,11 +3150,7 @@ impl App {
             self.push_action_notice("forge: task already finished");
             return;
         }
-        let question = format!(
-            "annuler {} {} ? y/n",
-            theme::SUBAGENT_GLYPH,
-            task.description
-        );
+        let question = format!("stop {} {}? y/n", theme::SUBAGENT_GLYPH, task.description);
         self.push_system(&question);
         self.scroll_offset = 0;
         self.pending_forge_cancel = Some(id.to_string());
@@ -3436,19 +3636,78 @@ impl App {
 
     pub fn take_tool_approval(&mut self) -> Option<ToolApprovalRequest> {
         self.approval_detail = None;
+        self.approval_ui = approval::ApprovalUi::default();
         self.tool_approval.take()
     }
 
-    /// Tab on the approval modal. Building the text here (rather than in the
-    /// renderer) keeps the `write` file read off the per-frame draw path.
-    pub fn toggle_approval_detail(&mut self) {
-        self.approval_detail = match self.approval_detail {
-            Some(_) => None,
-            None => self
-                .tool_approval
-                .as_ref()
-                .map(|req| req.detail_text(&self.working_dir)),
+    /// Opens the approval dialog on `request`. The call's text is built here,
+    /// once, which keeps the `write` file read off the per-frame draw path.
+    pub fn open_tool_approval(&mut self, request: ToolApprovalRequest) {
+        self.approval_detail = Some(request.detail_text(&self.working_dir));
+        self.approval_ui = approval::ApprovalUi::opened_now();
+        self.tool_approval = Some(request);
+    }
+
+    /// `e` was the answer: true once, right after the denial went out.
+    pub fn take_denial_explanation(&mut self) -> bool {
+        std::mem::take(&mut self.denial_explanation_pending)
+    }
+
+    fn approval_key(&mut self, key: &KeyEvent) -> Action {
+        // Chorded letters belong to the bindings below (Ctrl+S flushes the
+        // steer queue, Ctrl+W deletes a word): reading them as answers would
+        // let an unrelated reflex grant a session-wide permission.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Action::None;
+        }
+        if self.approval_ui.within_guard(self.approval_guard) {
+            return Action::None;
+        }
+        let Some(request) = self.tool_approval.as_ref() else {
+            return Action::None;
         };
+        let offered = approval::choices(request);
+        let picked = match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => Some(approval::Choice::Once),
+            KeyCode::Char('s') | KeyCode::Char('S') => Some(approval::Choice::Session),
+            KeyCode::Char('a') | KeyCode::Char('A') => Some(approval::Choice::Always),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(approval::Choice::Deny),
+            KeyCode::Char('e') | KeyCode::Char('E') => Some(approval::Choice::DenyAndExplain),
+            KeyCode::Enter => self
+                .approval_ui
+                .choice
+                .and_then(|index| offered.get(index).copied()),
+            KeyCode::Up | KeyCode::Down => {
+                self.approval_ui
+                    .move_choice(offered.len(), key.code == KeyCode::Down);
+                None
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                self.approval_ui
+                    .scroll_by(approval::ApprovalUi::page(key.code == KeyCode::PageDown));
+                None
+            }
+            KeyCode::Tab => {
+                self.approval_ui.raw = !self.approval_ui.raw;
+                self.approval_ui.scroll = 0;
+                None
+            }
+            _ => None,
+        };
+        let Some(choice) = picked.filter(|choice| offered.contains(choice)) else {
+            return Action::None;
+        };
+        if choice.allows() && !self.approval_ui.shown_in_full.get() {
+            return Action::None;
+        }
+        if choice == approval::Choice::DenyAndExplain {
+            self.denial_explanation_pending = true;
+            self.focus = Focus::Composer;
+        }
+        Action::ToolAnswer(choice.permission())
     }
 
     /// Shift+Tab. Applies the new mode to `self` immediately and returns it —
@@ -3597,10 +3856,11 @@ impl App {
         if !trimmed.starts_with('/') {
             return Vec::new();
         }
-        COMMANDS
+        let (exact, others): (Vec<_>, Vec<_>) = COMMANDS
             .iter()
-            .filter(|c| c.name.starts_with(trimmed))
-            .collect()
+            .filter(|c| c.starts_with(trimmed))
+            .partition(|c| c.answers_to(trimmed));
+        exact.into_iter().chain(others).collect()
     }
 
     /// The palette is on screen: no modal is stealing the keyboard, and the
@@ -3631,6 +3891,7 @@ impl App {
                 || self.theme_picker.is_some()
                 || self.editor_picker.is_some()
                 || self.procs.panel.is_some()
+                || self.help.is_some()
             {
                 return Action::None;
             }
@@ -3673,6 +3934,7 @@ impl App {
                 } else if self.theme_picker.is_none()
                     && self.editor_picker.is_none()
                     && self.procs.panel.is_none()
+                    && self.help.is_none()
                     && self.focus == Focus::Composer
                 {
                     self.insert_pasted(text);
@@ -3708,6 +3970,9 @@ impl App {
             }
             if self.procs.panel.is_some() {
                 return self.procs_key(key);
+            }
+            if self.help.is_some() {
+                return self.help_key(key);
             }
             // Le mission-control est une vue plein écran, pas un volet : tant
             // qu'il est ouvert il prend la touche avant les accords de volets
@@ -3760,6 +4025,15 @@ impl App {
         // and the mouse wheel are unaffected: only the plain-arrow
         // history/scroll choice depends on this.
         let modal_active = self.modal_active();
+        if self.active_modal() == Some(Modal::ToolApproval)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            return self.approval_key(key);
+        }
         match key.code {
             KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.jump_prev_turn();
@@ -3851,41 +4125,7 @@ impl App {
         // le `y` d'une question d'annulation affichée accordait la permission
         // d'outil restée dessous.
         match self.active_modal() {
-            Some(Modal::ToolApproval) => {
-                // Chorded letters belong to the bindings below (Ctrl+S flushes
-                // the steer queue, Ctrl+W deletes a word): reading them as
-                // answers would let an unrelated reflex grant a session-wide
-                // permission.
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                {
-                    return Action::None;
-                }
-                let offers_grants = self
-                    .tool_approval
-                    .as_ref()
-                    .is_some_and(ToolApprovalRequest::offers_grants);
-                return match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        Action::ToolAnswer(Permission::AllowOnce)
-                    }
-                    KeyCode::Char('s') | KeyCode::Char('S') if offers_grants => {
-                        Action::ToolAnswer(Permission::AllowSession)
-                    }
-                    KeyCode::Char('a') | KeyCode::Char('A') if offers_grants => {
-                        Action::ToolAnswer(Permission::AlwaysAllow)
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                        Action::ToolAnswer(Permission::DenyOnce)
-                    }
-                    KeyCode::Tab => {
-                        self.toggle_approval_detail();
-                        Action::None
-                    }
-                    _ => Action::None,
-                };
-            }
+            Some(Modal::ToolApproval) => return self.approval_key(key),
             Some(Modal::Gate) => {
                 return match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -4232,7 +4472,7 @@ impl App {
                     // branch never runs for typed input — kept as a safety net
                     // against a future `input` mutation path that bypasses the
                     // palette state (e.g. a programmatic/paste submit).
-                    if let Some(cmd) = COMMANDS.iter().find(|c| c.name == text) {
+                    if let Some(cmd) = find_command(&text) {
                         cmd.run(self)
                     } else {
                         Action::Submit(text)
@@ -4526,8 +4766,7 @@ impl App {
                         prompt,
                     } = &action.data
                     {
-                        self.approval_detail = None;
-                        self.tool_approval = Some(ToolApprovalRequest {
+                        self.open_tool_approval(ToolApprovalRequest {
                             id: id.clone(),
                             tool_name: tool_name.clone(),
                             arguments: arguments.clone(),
@@ -5032,7 +5271,7 @@ mod tests {
         app.on_event(&key(KeyCode::Char('r')));
         app.complete_viewer_load();
         assert_eq!(app.viewer.as_ref().unwrap().lines.len(), 200);
-        assert!(last_line(&app).contains("lecture impossible"));
+        assert!(last_line(&app).contains("cannot read"));
     }
 
     #[test]
@@ -6445,7 +6684,7 @@ mod tests {
             .last()
             .expect("ligne système")
             .text
-            .contains("lecture impossible"));
+            .contains("cannot read"));
     }
 
     #[test]
@@ -6563,7 +6802,7 @@ mod tests {
             .last()
             .expect("ligne système")
             .text
-            .contains("dossier, pas un fichier"));
+            .contains("a directory, not a file"));
     }
 
     #[test]
@@ -7195,6 +7434,7 @@ mod tests {
             Default::default(),
             None,
         );
+        app.approval_guard = Duration::ZERO;
         app.apply_agent_event(&AgentEvent::Message(msg));
         assert!(
             app.tool_approval.is_some(),
@@ -7228,9 +7468,11 @@ mod tests {
             "history browsing must not start while a modal is open"
         );
         assert_eq!(
-            app.scroll_offset, 1,
-            "↑ still scrolls the chat while a modal blocks history"
+            app.approval_ui.choice,
+            Some(4),
+            "↑ moves through the approval's answers, from the last one"
         );
+        assert_eq!(app.scroll_offset, 0, "the chat behind the dialog stays put");
     }
 
     #[test]
@@ -7275,7 +7517,11 @@ mod tests {
         assert_eq!(app.palette_matches().len(), COMMANDS.len());
         app.on_event(&key(KeyCode::Char('s')));
         let names: Vec<_> = app.palette_matches().iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["/sdd", "/spec", "/suggest"]);
+        assert_eq!(
+            names,
+            vec!["/sdd", "/spec", "/compact", "/status", "/suggest", "/skills"],
+            "/compact through its alias /summarize"
+        );
         assert!(
             !App::new(None).palette_visible(),
             "input vide → pas de palette"
@@ -7287,15 +7533,18 @@ mod tests {
         let mut app = App::new(None);
         app.on_event(&key(KeyCode::Char('/')));
         app.on_event(&key(KeyCode::Char('s')));
+        let last = app.palette_matches().len() - 1;
         assert_eq!(app.palette_selected, 0);
         app.on_event(&key(KeyCode::Down));
         assert_eq!(app.palette_selected, 1);
+        for _ in 1..last {
+            app.on_event(&key(KeyCode::Down));
+        }
+        assert_eq!(app.palette_selected, last);
         app.on_event(&key(KeyCode::Down));
-        assert_eq!(app.palette_selected, 2);
-        app.on_event(&key(KeyCode::Down));
-        assert_eq!(app.palette_selected, 0, "cyclique en bas");
+        assert_eq!(app.palette_selected, 0, "wraps at the bottom");
         app.on_event(&key(KeyCode::Up));
-        assert_eq!(app.palette_selected, 2, "cyclique en haut");
+        assert_eq!(app.palette_selected, last, "wraps at the top");
         app.on_event(&key(KeyCode::Char('d')));
         assert_eq!(
             app.palette_selected, 0,
@@ -7638,7 +7887,7 @@ mod tests {
         assert!(app.pass.drifted());
         assert!(!app.pass.is_complete());
         assert!(app.chat.iter().any(|l| l.text.contains("drift detected")));
-        assert!(!app.chat.iter().any(|l| l.text.contains("verdict absent")));
+        assert!(!app.chat.iter().any(|l| l.text.contains("verdict missing")));
     }
 
     #[test]
@@ -7682,7 +7931,7 @@ mod tests {
         app.turn_end();
         assert!(app.pass.drifted());
         assert!(!app.pass.is_complete());
-        assert!(app.chat.iter().any(|l| l.text.contains("verdict absent")));
+        assert!(app.chat.iter().any(|l| l.text.contains("verdict missing")));
     }
 
     #[test]
@@ -8461,6 +8710,7 @@ mod tests {
             Default::default(),
             Some("exécuter `rm -rf /tmp/x` ?".to_string()),
         );
+        app.approval_guard = Duration::ZERO;
         app.apply_agent_event(&AgentEvent::Message(msg));
 
         assert!(app.tool_approval.is_some());
@@ -8484,6 +8734,7 @@ mod tests {
             Default::default(),
             None,
         );
+        app.approval_guard = Duration::ZERO;
         app.apply_agent_event(&AgentEvent::Message(msg));
         assert_eq!(
             app.on_event(&key(KeyCode::Char('n'))),
@@ -8498,6 +8749,7 @@ mod tests {
             arguments,
             None,
         );
+        app.approval_guard = Duration::ZERO;
         app.apply_agent_event(&AgentEvent::Message(msg));
         assert!(
             app.tool_approval.is_some(),
@@ -8508,10 +8760,9 @@ mod tests {
     fn approval_detail(tool_name: &str, arguments: JsonObject) -> String {
         let mut app = App::new(None);
         open_approval(&mut app, tool_name, arguments);
-        app.on_event(&key(KeyCode::Tab));
         app.approval_detail
             .clone()
-            .expect("Tab must open the detail panel")
+            .expect("the call is shown as soon as the approval opens")
     }
 
     #[test_case(KeyCode::Char('y'), Permission::AllowOnce; "y_allows_once")]
@@ -8586,20 +8837,162 @@ mod tests {
     }
 
     #[test]
-    fn tab_toggles_the_detail_panel_and_the_approval_owns_its_lifetime() {
+    fn the_call_shows_at_once_tab_switches_to_raw_arguments_and_the_approval_owns_both() {
         let mut app = App::new(None);
         open_approval(&mut app, "shell", object!({ "command": "rm -rf /tmp/x" }));
 
-        assert_eq!(app.on_event(&key(KeyCode::Tab)), Action::None);
         assert_eq!(app.approval_detail.as_deref(), Some("rm -rf /tmp/x"));
+        assert_eq!(app.on_event(&key(KeyCode::Tab)), Action::None);
+        assert!(app.approval_ui.raw);
         app.on_event(&key(KeyCode::Tab));
-        assert!(app.approval_detail.is_none(), "Tab must toggle back off");
+        assert!(!app.approval_ui.raw, "Tab toggles back to the call");
 
         app.on_event(&key(KeyCode::Tab));
         app.take_tool_approval();
         assert!(
-            app.approval_detail.is_none(),
-            "the panel must not outlive the approval it describes"
+            app.approval_detail.is_none() && !app.approval_ui.raw,
+            "the dialog state must not outlive the approval it describes"
+        );
+    }
+
+    fn approval_typed_after(app: &mut App, delay: Duration, code: KeyCode) -> Action {
+        app.approval_ui.opened = Instant::now().checked_sub(delay);
+        app.on_event(&key(code))
+    }
+
+    /// A `y` typed for the composer just as the dialog pops up must not
+    /// approve: keys within 400 ms of the dialog appearing are ignored.
+    #[test]
+    fn keys_typed_in_the_first_400_ms_are_ignored() {
+        let mut app = App::new(None);
+        open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ] {
+            assert_eq!(
+                approval_typed_after(&mut app, Duration::from_millis(50), code),
+                Action::None,
+                "{code:?}"
+            );
+        }
+        assert!(app.tool_approval.is_some(), "the dialog stays open");
+        assert_eq!(
+            approval_typed_after(&mut app, Duration::from_millis(450), KeyCode::Char('y')),
+            Action::ToolAnswer(Permission::AllowOnce)
+        );
+    }
+
+    /// A paste lands nowhere while the dialog is up: not as an answer, not in
+    /// the composer behind it.
+    #[test]
+    fn a_paste_never_answers_the_approval() {
+        let mut app = App::new(None);
+        open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
+        for text in ["y", "a", "\n", "y\n"] {
+            assert_eq!(app.on_event(&Event::Paste(text.to_string())), Action::None);
+        }
+        assert!(app.tool_approval.is_some());
+        assert!(app.input.is_empty(), "nothing reached the composer");
+    }
+
+    /// Enter answers nothing until a choice is highlighted, as before the
+    /// list existed; ↑↓ then pick and Enter sends exactly what the letter
+    /// would.
+    #[test]
+    fn no_choice_is_preselected_and_enter_confirms_the_highlighted_one() {
+        let mut app = App::new(None);
+        open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
+        assert_eq!(app.approval_ui.choice, None);
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+        assert!(app.tool_approval.is_some());
+
+        app.on_event(&key(KeyCode::Down));
+        assert_eq!(app.approval_ui.choice, Some(0));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            Action::ToolAnswer(Permission::AllowOnce)
+        );
+    }
+
+    /// Every way to give an answer — its letter, or ↑↓ then Enter on its
+    /// row — sends the same `Permission` the letters sent before the list.
+    /// The grant itself is derived by the core from that `Permission` alone
+    /// (`apply_grant_decision`), so the same `Permission` means the same
+    /// recorded grant, byte for byte.
+    #[test]
+    fn every_choice_sends_the_permission_its_letter_always_sent() {
+        let legacy = [
+            (KeyCode::Char('y'), Permission::AllowOnce),
+            (KeyCode::Char('s'), Permission::AllowSession),
+            (KeyCode::Char('a'), Permission::AlwaysAllow),
+            (KeyCode::Char('n'), Permission::DenyOnce),
+            (KeyCode::Esc, Permission::DenyOnce),
+        ];
+        for (code, permission) in legacy {
+            let mut app = App::new(None);
+            open_approval(&mut app, "shell", object!({ "command": "cargo test -p x" }));
+            assert_eq!(app.on_event(&key(code)), Action::ToolAnswer(permission));
+        }
+        let request = ToolApprovalRequest {
+            id: "r".into(),
+            tool_name: "shell".into(),
+            arguments: object!({ "command": "cargo test -p x" }),
+            prompt: None,
+        };
+        let expected = [
+            Permission::AllowOnce,
+            Permission::AllowSession,
+            Permission::AlwaysAllow,
+            Permission::DenyOnce,
+            Permission::DenyOnce,
+        ];
+        assert_eq!(approval::choices(&request).len(), expected.len());
+        for (index, permission) in expected.into_iter().enumerate() {
+            let mut app = App::new(None);
+            open_approval(&mut app, "shell", object!({ "command": "cargo test -p x" }));
+            for _ in 0..=index {
+                app.on_event(&key(KeyCode::Down));
+            }
+            assert_eq!(
+                app.on_event(&key(KeyCode::Enter)),
+                Action::ToolAnswer(permission),
+                "row {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_and_explain_denies_then_hands_the_composer_over() {
+        let mut app = App::new(None);
+        open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
+        app.focus = Focus::Explorer;
+        assert_eq!(
+            app.on_event(&key(KeyCode::Char('e'))),
+            Action::ToolAnswer(Permission::DenyOnce)
+        );
+        assert_eq!(app.focus, Focus::Composer);
+        assert!(app.take_denial_explanation());
+        assert!(!app.take_denial_explanation(), "said once");
+    }
+
+    /// A call the terminal could not show cannot be approved; it can still
+    /// be denied.
+    #[test]
+    fn an_approval_too_small_to_show_only_accepts_a_denial() {
+        let mut app = App::new(None);
+        open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
+        app.approval_ui.shown_in_full.set(false);
+        for code in [KeyCode::Char('y'), KeyCode::Char('s'), KeyCode::Char('a')] {
+            assert_eq!(app.on_event(&key(code)), Action::None, "{code:?}");
+        }
+        assert_eq!(
+            app.on_event(&key(KeyCode::Char('n'))),
+            Action::ToolAnswer(Permission::DenyOnce)
         );
     }
 
@@ -8633,7 +9026,7 @@ mod tests {
             object!({ "path": path.to_str().expect("utf-8 path"), "content": "hello" }),
         );
         assert!(
-            detail.starts_with("nouveau fichier "),
+            detail.starts_with("new file "),
             "a creation must not be dressed up as a diff, got: {detail}"
         );
         assert!(detail.ends_with("hello"), "got: {detail}");
@@ -8654,8 +9047,6 @@ mod tests {
             "write",
             object!({ "path": "notes.md", "content": "new\n" }),
         );
-
-        app.on_event(&key(KeyCode::Tab));
 
         assert_eq!(app.approval_detail.as_deref(), Some("-old\n+new"));
     }
@@ -8688,7 +9079,7 @@ mod tests {
             detail.chars().count()
         );
         assert!(
-            detail.contains("car.)"),
+            detail.contains("chars)"),
             "the cut must be marked, got: {detail}"
         );
     }
@@ -9158,11 +9549,16 @@ mod tests {
                 app.on_event(&key(KeyCode::Char(c)));
             }
             let action = app.on_event(&key(KeyCode::Enter));
-            assert!(
-                !matches!(action, Action::Submit(_)),
-                "{} doit être dispatché comme commande, pas soumis comme message",
-                cmd.name
-            );
+            if let Action::Submit(text) = &action {
+                let core = kaji::agents::execute_commands::list_commands()
+                    .iter()
+                    .any(|core| format!("/{}", core.name) == cmd.name);
+                assert!(
+                    core && text == cmd.name,
+                    "{} is submitted as {text:?}: only an agent-core command goes to the agent, as typed",
+                    cmd.name
+                );
+            }
         }
     }
 
@@ -9448,7 +9844,7 @@ mod tests {
         let prompt = app.turn_end().expect("prompt de continuation");
 
         assert!(prompt.contains("ça a l'air bon"));
-        assert!(app.chat.iter().any(|l| l.text.contains("verdict absent")));
+        assert!(app.chat.iter().any(|l| l.text.contains("verdict missing")));
         assert_eq!(app.goal.as_ref().expect("un but").iteration, 2);
     }
 
@@ -9487,7 +9883,7 @@ mod tests {
         assert!(app.turn_end().is_none());
         assert_eq!(app.goal_driver(), GoalDriver::Idle);
         assert!(
-            !app.chat.iter().any(|l| l.text.contains("verdict absent")),
+            !app.chat.iter().any(|l| l.text.contains("verdict missing")),
             "un échec provider n'est pas un évaluateur bavard"
         );
     }
@@ -10357,7 +10753,7 @@ mod tests {
     /// Ce que l'écran montre quand cette modale a la main.
     fn modal_needle(modal: Modal) -> &'static str {
         match modal {
-            Modal::ToolApproval => "tool confirmation",
+            Modal::ToolApproval => "Allow shell?",
             Modal::Gate => "approve the SPEC",
             Modal::Restore => "restore checkpoint",
             Modal::ForgeCancel => "lame-1",
@@ -11071,7 +11467,7 @@ mod tests {
         assert_eq!(app.pending_forge_cancel.as_deref(), Some("t1"));
         let line = &app.chat.last().expect("la question").text;
         assert!(
-            line.contains("annuler") && line.contains("auditer les tests") && line.contains("y/n"),
+            line.contains("stop") && line.contains("auditer les tests") && line.contains("y/n"),
             "{line}"
         );
 

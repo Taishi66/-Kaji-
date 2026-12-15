@@ -1,7 +1,9 @@
 pub mod app;
+pub mod approval;
 pub mod argcomplete;
 mod attachments;
 mod chatcache;
+pub mod chrome;
 pub mod diff;
 mod documents;
 pub mod editors;
@@ -10,6 +12,7 @@ mod fileio;
 pub mod forge;
 pub mod fuzzy;
 pub mod gitstatus;
+pub mod help;
 pub mod icons;
 pub mod markdown;
 pub mod mentions;
@@ -153,6 +156,11 @@ fn apply_startup_theme() -> Option<String> {
     Some(format!("{err} — {fallback} applied"))
 }
 
+/// After "No, and tell the model why…": the reason travels as a message, the
+/// way any text typed during a turn does.
+const DENIAL_EXPLANATION_HINT: &str =
+    "Type why and press Enter: it goes to the model, queued while a turn runs (Ctrl+S sends it at once).";
+
 /// A session-wide or permanent grant must say what it just covered, in the
 /// same form the permission list stores — "autorisé" alone would hide that the
 /// answer widened `cargo test -p x` into every `cargo test`.
@@ -178,14 +186,6 @@ fn build_header(session_id: &str) -> String {
     session_id.to_string()
 }
 
-/// Keep each help section in one message: the chat separates messages with
-/// a blank line, which should separate sections rather than every shortcut.
-fn push_help(app: &mut App) {
-    app.push_system_lines(vec![vec![RoledSpan::title("commands and shortcuts")]]);
-    app.push_system_lines(commands_section(SpanRole::Text));
-    app.push_system_lines(navigation_section(app.mouse_enabled, SpanRole::Text));
-}
-
 fn push_startup_welcome(app: &mut App) {
     app.push_system_lines(vec![
         vec![RoledSpan::title("welcome to kaji")],
@@ -203,116 +203,6 @@ fn push_startup_welcome(app: &mut App) {
             SpanRole::Dim,
         )],
     ]);
-}
-
-fn commands_section(content_role: SpanRole) -> Vec<RoledLine> {
-    let name_width = crate::tui::app::COMMANDS
-        .iter()
-        .map(|cmd| cmd.name.chars().count())
-        .max()
-        .unwrap_or(0);
-    let mut lines = vec![vec![RoledSpan::title("commands")]];
-    for cmd in crate::tui::app::COMMANDS {
-        lines.push(vec![RoledSpan::new(
-            format!("  {:<name_width$}   {}", cmd.name, cmd.desc),
-            content_role,
-        )]);
-    }
-    lines
-}
-
-/// Souris OFF (`KAJI_MOUSE=0`): the wheel isn't captured and ↑/↓ go back to
-/// legacy line-scroll (`App::mouse_enabled` guard in `on_event`) instead of
-/// prompt-history recall — advertising either would describe controls that
-/// don't work. Keeps the pre-mouse-support sentences verbatim (commit
-/// 26bd297c8) instead of the aligned key/description rows below, since they
-/// were never key/desc pairs to begin with.
-fn navigation_section(mouse_enabled: bool, content_role: SpanRole) -> Vec<RoledLine> {
-    let mut lines = vec![vec![RoledSpan::title("navigation")]];
-    if mouse_enabled {
-        let rows: [(&str, &str); 18] = [
-            ("wheel", "scrolls the chat (3 lines/notch)"),
-            (
-                "PageUp/PageDown",
-                "scrolls by page · Home/End when the composer is empty",
-            ),
-            ("Ctrl+↑/↓", "jumps to the previous/next turn"),
-            ("↑/↓", "prompt history"),
-            (
-                "←/→",
-                "moves the caret in the composer · Home/End (or Ctrl+A) start/end of line · Ctrl+W deletes the word",
-            ),
-            (
-                "Tab",
-                "completes the command name, then its argument (/workflow → the recipes in the folder) — Tab/↑↓ cycle, esc closes",
-            ),
-            ("Ctrl+P", "fuzzy file search (/files)"),
-            ("Ctrl+E", "file explorer (/explorer)"),
-            (
-                "Ctrl+F",
-                "forge pane (/forge) — who does what: subagents, status, running tool",
-            ),
-            (
-                "Ctrl+O",
-                "cycles panes (composer → explorer → reader → forge)",
-            ),
-            ("", "the chat folds away when the reader takes focus"),
-            (
-                "q / Esc",
-                "q closes the focused reader; Esc/h/← returns to its explorer, or closes without one",
-            ),
-            (
-                "e",
-                "edit ($EDITOR, host nvim, or a Zellij/tmux pane per KAJI_EDIT_MODE) · /edit <path>",
-            ),
-            (
-                "Ctrl+S",
-                "steer: sends the queued messages into the running turn",
-            ),
-            (
-                "Shift+Tab",
-                "cycles the mode (承 approve → 智 smart → 自 auto) — seal on the left of the status bar",
-            ),
-            (
-                "status bar",
-                "mode · project/Git · activity; model · ctx estimate/configured budget · session-tree tokens ↑in ↓out · estimated/partial cost (ctx % uses configured budget; tok = session tree; * = partial)",
-            ),
-            ("Esc", "interrupts · Ctrl+C quits"),
-            ("Option+drag", "select text"),
-        ];
-        let key_width = rows
-            .iter()
-            .map(|(key, _)| key.chars().count())
-            .max()
-            .unwrap_or(0);
-        for (key, desc) in rows {
-            lines.push(vec![RoledSpan::new(
-                format!("  {key:<key_width$}   {desc}"),
-                content_role,
-            )]);
-        }
-    } else {
-        for text in [
-            "PageUp/PageDown scroll the chat · Home/End too when the composer is empty",
-            "←/→ moves the caret in the composer · Home/End (or Ctrl+A) start/end of line · Ctrl+W deletes the word",
-            "Tab completes the command name, then its argument (/workflow → the recipes in the folder) — Tab/↑↓ cycle, esc closes",
-            "Ctrl+↑/↓ jumps to the previous/next turn",
-            "Ctrl+P fuzzy file search (/files)",
-            "Ctrl+E file explorer (/explorer)",
-            "Ctrl+F forge pane (/forge) — who does what: subagents, status, running tool",
-            "Ctrl+O cycles panes (composer → explorer → reader → forge)",
-            "  the chat folds away when the reader takes focus",
-            "q closes the focused reader · Esc/h/← returns to the explorer if open; otherwise closes",
-            "e edit ($EDITOR, host nvim, or a Zellij/tmux pane per KAJI_EDIT_MODE) · /edit <path>",
-            "Ctrl+S steer: sends the queued messages into the running turn",
-            "Shift+Tab cycles the mode (承 approve → 智 smart → 自 auto) — seal on the left of the status bar",
-            "status bar mode · project/Git · activity; model · ctx estimate/configured budget · session-tree tokens ↑in ↓out · estimated/partial cost (ctx % uses configured budget; tok = session tree; * = partial)",
-            "Esc interrupts · Ctrl+C quits",
-        ] {
-            lines.push(vec![RoledSpan::new(text, content_role)]);
-        }
-    }
-    lines
 }
 
 fn budget_from_env(var: &str) -> Option<report::Budget> {
@@ -354,7 +244,7 @@ async fn cost_report(
     };
     match lines {
         Ok(lines) => lines,
-        Err(e) => vec![vec![RoledSpan::dim(format!("erreur /cost : {e}"))]],
+        Err(e) => vec![vec![RoledSpan::dim(format!("/cost failed: {e}"))]],
     }
 }
 
@@ -422,7 +312,7 @@ async fn context_report_lines(
 
     match report {
         Ok(breakdown) => report::context_table_lines(&breakdown, &provider, &model),
-        Err(e) => vec![vec![RoledSpan::dim(format!("erreur /context : {e}"))]],
+        Err(e) => vec![vec![RoledSpan::dim(format!("/context failed: {e}"))]],
     }
 }
 
@@ -981,7 +871,7 @@ fn spawn_child(
     working_dir: &Path,
 ) -> std::result::Result<std::process::Child, String> {
     let [program, args @ ..] = argv else {
-        return Err("commande vide".to_string());
+        return Err("empty command".to_string());
     };
     std::process::Command::new(program)
         .args(args)
@@ -1398,6 +1288,9 @@ async fn event_loop(
         .unwrap_or(false);
     app.launch_ctx = launch_context(&working_dir);
     app.request_git_refresh();
+    theme::set_no_color(theme::no_color_requested(
+        std::env::var_os("NO_COLOR").as_deref(),
+    ));
     let theme_warning = apply_startup_theme();
     seed_chat(&mut app, &conversation);
     maybe_push_welcome(&mut app);
@@ -1646,6 +1539,9 @@ async fn event_loop(
                                 permission,
                             })).await;
                             app.push_system(&note);
+                            if app.take_denial_explanation() {
+                                app.push_system(DENIAL_EXPLANATION_HINT);
+                            }
                         }
                     }
                     // `App` already switched its own badge — this applies the
@@ -1663,7 +1559,7 @@ async fn event_loop(
                             }
                         }
                     }
-                    Action::Help => push_help(&mut app),
+                    Action::Help => app.open_help(),
                     Action::Theme(name) => {
                         if let Err(e) = Config::global().set_param("KAJI_THEME", &name) {
                             app.push_system(&format!("theme applied but not saved: {e}"));
@@ -1724,7 +1620,7 @@ async fn event_loop(
                                     app.push_system_lines(lines);
                                 }
                             }
-                            Err(e) => app.push_system(&format!("erreur /checkpoints : {e}")),
+                            Err(e) => app.push_system(&format!("/checkpoints failed: {e}")),
                         },
                     },
                     // Only opens the confirmation modal — spec §3: "jamais
@@ -1740,7 +1636,7 @@ async fn event_loop(
                                 match session_manager.events_for_session(session_id).await {
                                     Ok(events) => is_pre_restore_checkpoint(&events, &id),
                                     Err(e) => {
-                                        app.push_system(&format!("erreur /restore : {e}"));
+                                        app.push_system(&format!("/restore failed: {e}"));
                                         false
                                     }
                                 };
@@ -2256,7 +2152,7 @@ fn install_turn<'a>(
             app.turn_pending = false;
             app.status.clear();
             *cancel = None;
-            app.push_system(&format!("erreur: {e}"));
+            app.push_system(&format!("error: {e}"));
             false
         }
     }
@@ -2386,7 +2282,7 @@ fn interrupted_turn_line(it: &InterruptedTurn) -> String {
         // chars) can break the line or reintroduce the masking the anti-masquage
         // fix on the approval modal closed.
         let preview = crate::tui::ui::sanitize_for_display(&preview.replace('\n', "␊"));
-        line.push_str(&format!(" · dernier prompt : \"{preview}\""));
+        line.push_str(&format!(" · last prompt: \"{preview}\""));
     }
     line
 }
@@ -3371,7 +3267,7 @@ mod tests {
         assert!(
             app.chat
                 .iter()
-                .any(|line| line.text.contains("画 capture.png (8 o)")),
+                .any(|line| line.text.contains("画 capture.png (8 B)")),
             "{:?}",
             app.chat.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
@@ -3723,41 +3619,6 @@ mod tests {
             .join("\n")
     }
 
-    #[test]
-    fn push_help_mentions_wheel_and_history_arrows_when_mouse_is_enabled() {
-        let mut app = App::new(None);
-        app.mouse_enabled = true;
-
-        push_help(&mut app);
-
-        let text = welcome_text(&app);
-        assert!(text.contains("wheel"));
-        assert!(text.contains("↑/↓"));
-        assert!(text.contains("prompt history"));
-    }
-
-    /// Souris OFF (`KAJI_MOUSE=0`) — the arrows go back to line-scrolling
-    /// the chat (`App::mouse_enabled` guard in `on_event`) and prompt
-    /// history is unreachable from the keyboard, so advertising the wheel
-    /// or ↑/↓ recall would describe controls that don't work.
-    #[test]
-    fn push_help_falls_back_to_legacy_scroll_hint_when_mouse_is_disabled() {
-        let mut app = App::new(None);
-        app.mouse_enabled = false;
-
-        push_help(&mut app);
-
-        let text = welcome_text(&app);
-        assert!(!text.contains("wheel"));
-        assert!(!text.contains("↑/↓ rappelle"));
-        assert!(text.contains("PageUp/PageDown scroll the chat"));
-        assert!(text.contains("Ctrl+↑/↓"));
-        assert!(
-            text.contains("←/→ moves the caret"),
-            "le caret du composer ne dépend pas de la souris"
-        );
-    }
-
     /// Le mode est une information de sécurité : au premier démarrage la
     /// session dit en clair ce qu'il autorise, et par où en changer.
     #[test]
@@ -3770,86 +3631,6 @@ mod tests {
         let text = welcome_text(&app);
         assert!(text.contains(&app::mode_line(KajiMode::Approve)), "{text}");
         assert!(text.contains("Shift+Tab to change"), "{text}");
-    }
-
-    /// La légende de la barre reste en texte pur : un `/help` qui rendrait des
-    /// glyphes PUA serait illisible sur le terminal qui a justement besoin de
-    /// la légende.
-    #[test]
-    fn push_help_explains_the_status_bar_without_a_private_use_glyph() {
-        for mouse_enabled in [true, false] {
-            let mut app = App::new(None);
-            app.mouse_enabled = mouse_enabled;
-
-            push_help(&mut app);
-
-            let text = welcome_text(&app);
-            assert!(
-                text.contains("status bar"),
-                "souris={mouse_enabled} : {text}"
-            );
-            assert!(text.contains("activity"), "souris={mouse_enabled} : {text}");
-            assert!(
-                !text.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)),
-                "souris={mouse_enabled} : {text}"
-            );
-        }
-    }
-
-    /// Le volet forge n'a aucune trace à l'écran tant qu'aucune lame ne tourne :
-    /// l'aide est le seul endroit où l'on apprend qu'il existe.
-    #[test]
-    fn push_help_names_the_forge_chord_in_both_forms() {
-        for mouse_enabled in [true, false] {
-            let mut app = App::new(None);
-            app.mouse_enabled = mouse_enabled;
-
-            push_help(&mut app);
-
-            let text = welcome_text(&app);
-            for needle in ["Ctrl+F", "forge pane", "/forge", "→ forge", "session-tree"] {
-                assert!(
-                    text.contains(needle),
-                    "souris={mouse_enabled} : {needle} absent de\n{text}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_forge_row_follows_the_explorer_row_in_the_navigation_table() {
-        let lines = navigation_section(true, SpanRole::Text);
-
-        assert_eq!(lines.len(), 19, "un titre puis 18 lignes de navigation");
-
-        let rows: Vec<String> = lines
-            .iter()
-            .map(|line| line.iter().map(|span| span.text.as_str()).collect())
-            .collect();
-        let explorer = rows
-            .iter()
-            .position(|row| row.contains("Ctrl+E"))
-            .expect("la ligne Ctrl+E");
-        assert!(
-            rows[explorer + 1].contains("Ctrl+F"),
-            "{:?}",
-            rows[explorer]
-        );
-    }
-
-    #[test]
-    fn push_help_lists_every_command_from_the_table() {
-        let mut app = App::new(None);
-        push_help(&mut app);
-        let text = welcome_text(&app);
-        for cmd in crate::tui::app::COMMANDS {
-            assert!(
-                text.contains(cmd.name),
-                "{} absent du welcome/help",
-                cmd.name
-            );
-            assert!(text.contains(cmd.desc), "{} description missing", cmd.name);
-        }
     }
 
     /// Renders `app` against a fixed-size `TestBackend` and returns each row
@@ -3899,104 +3680,6 @@ mod tests {
             }
         }
         panic!("row containing {needle:?} not found in rendered buffer");
-    }
-
-    /// The old design pushed one `ChatLine` per row, so `draw_chat`'s
-    /// per-`ChatLine` trailing blank line landed after every single command
-    /// and nav hint — flat and over-aired. Grouping rows into one
-    /// `ChatLine` per section (see `push_help`) means that blank line
-    /// only falls between sections now; this locks that shape in.
-    #[test]
-    fn welcome_renders_as_compact_sections() {
-        let mut app = App::new(None);
-        app.mouse_enabled = true;
-
-        push_help(&mut app);
-
-        let rows = rendered_rows(&app);
-        let commands_row = rows
-            .iter()
-            .position(|r| r.contains("commands"))
-            .expect("commandes section header must render");
-        let navigation_row = rows
-            .iter()
-            .position(|r| r.contains("navigation"))
-            .expect("navigation section header must render");
-        assert!(
-            navigation_row > commands_row,
-            "navigation section must render after commandes"
-        );
-
-        for (name, next_name) in [
-            ("/sdd", "/goal"),
-            ("/goal", "/files"),
-            ("/files", "/open"),
-            ("/open", "/explorer"),
-            ("/explorer", "/forge"),
-            ("/forge", "/ps"),
-            ("/ps", "/workflow"),
-            ("/workflow", "/edit"),
-            ("/edit", "/editor"),
-            ("/editor", "/spec"),
-            ("/spec", "/think"),
-            ("/think", "/cost"),
-            ("/cost", "/context"),
-            ("/context", "/docker"),
-            ("/docker", "/checkpoints"),
-            ("/checkpoints", "/theme"),
-            ("/theme", "/help"),
-            ("/help", "/suggest"),
-            ("/suggest", "/quit"),
-        ] {
-            let row = rows
-                .iter()
-                .position(|r| r.contains(name))
-                .unwrap_or_else(|| panic!("{name} row missing from welcome"));
-            assert!(
-                rows[row + 1].contains(next_name),
-                "expected {next_name} on the row right after {name} (no blank line \
-                 between commands), got {:?}",
-                rows[row + 1]
-            );
-        }
-    }
-
-    #[test]
-    fn welcome_command_names_are_column_aligned() {
-        let mut app = App::new(None);
-
-        push_help(&mut app);
-
-        let rows = rendered_rows(&app);
-        let sdd_row = rows
-            .iter()
-            .find(|r| r.contains("/sdd"))
-            .expect("/sdd row must render");
-        let docker_row = rows
-            .iter()
-            .find(|r| r.contains("/docker"))
-            .expect("/docker row must render");
-
-        let sdd_desc_col = sdd_row.find("start").expect("/sdd description text");
-        let docker_desc_col = docker_row.find("list").expect("/docker description text");
-        assert_eq!(
-            sdd_desc_col, docker_desc_col,
-            "command descriptions must start at the same column regardless of name length"
-        );
-    }
-
-    #[test]
-    fn help_command_renders_in_normal_text_style() {
-        let _theme = theme::test_guard();
-        let mut app = App::new(None);
-
-        push_help(&mut app);
-
-        assert_eq!(
-            welcome_line_fg(&app, "/sdd"),
-            theme::text_color(),
-            "help commands must remain readable"
-        );
     }
 
     #[test]
