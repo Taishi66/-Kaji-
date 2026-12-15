@@ -190,6 +190,16 @@ fn tool_grant_note(req: &ToolApprovalRequest, permission: &Permission) -> Option
 
 /// A delegated agent's call has no line of its own in this transcript: the
 /// answer gets one, saying whose call it was.
+/// What the transcript says of a denial: never that a reason was sent when
+/// the provider has no way to carry it.
+fn denial_label(reason_given: bool, reaches_model: bool) -> &'static str {
+    match (reason_given, reaches_model) {
+        (false, _) => "denied by you",
+        (true, true) => "denied by you, reason sent to the model",
+        (true, false) => "denied by you, reason not sent: this provider does not accept it",
+    }
+}
+
 fn delegated_answer_line(req: &ToolApprovalRequest, label: &str) -> String {
     match &req.origin {
         Some(agent) => format!(
@@ -1617,10 +1627,11 @@ async fn event_loop(
                     }
                     Action::ToolDeny { reason } => {
                         if let Some(req) = app.take_tool_approval() {
-                            let label = match &reason {
-                                Some(_) => "denied by you, reason sent to the model",
-                                None => "denied by you",
+                            let reaches = match &req.delegated {
+                                Some(call) => call.reason_reaches_model,
+                                None => agent.denial_notes_reach_model().await,
                             };
+                            let label = denial_label(reason.is_some(), reaches);
                             if !app.note_tool_answer(&req.id, label.to_string()) {
                                 app.push_system(&delegated_answer_line(&req, label));
                             }
@@ -2457,6 +2468,20 @@ mod tests {
     use super::*;
     use app::Sender;
     use kaji::conversation::Conversation;
+
+    /// The transcript never says a reason went to the model when the
+    /// provider (claude_code, ACP) has no way to carry it.
+    #[test]
+    fn a_denial_says_whether_its_reason_reached_the_model() {
+        assert_eq!(denial_label(false, true), "denied by you");
+        assert_eq!(
+            denial_label(true, true),
+            "denied by you, reason sent to the model"
+        );
+        let dropped = denial_label(true, false);
+        assert!(dropped.contains("reason not sent"), "{dropped}");
+        assert!(!dropped.contains("sent to the model"), "{dropped}");
+    }
 
     /// Le mission-control est anglophone de bout en bout : ce que la bannière
     /// affiche vient d'ici, et les verdicts qu'elle relaie viennent du cœur —
