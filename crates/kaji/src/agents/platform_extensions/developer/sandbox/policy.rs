@@ -8,11 +8,12 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use rmcp::model::JsonObject;
 
-use super::{resolve_workspace, ShellSandbox, PROTECTED, SANDBOX_ENV};
+use super::{how_to_turn_off_for, resolve_workspace, ShellSandbox, PROTECTED, SANDBOX_ENV};
 use crate::agents::platform_extensions::developer::edit::resolve_path;
 
-const HOW_TO_CHANGE: &str =
-    "To run it, relaunch kaji with KAJI_SHELL_SANDBOX=off, unless a team file locks the setting.";
+/// How every refusal of the workspace rules starts, so a client can tell a
+/// refused call from a tool that failed.
+pub const REFUSAL_PREFIX: &str = "Refused by the shell sandbox";
 
 enum Guard<'a> {
     Refuse(&'static str),
@@ -74,14 +75,18 @@ pub(crate) fn tool_call_refusal(
     let guard = guard(extension, tool, arguments)?;
     match ShellSandbox::from_env() {
         Ok(ShellSandbox::Off) => None,
-        Ok(ShellSandbox::Workspace) => refusal(guard, working_dir),
+        Ok(ShellSandbox::Workspace) => refusal(
+            guard,
+            working_dir,
+            how_to_turn_off_for(crate::config::Config::global()),
+        ),
         Err(error) => Some(format!(
-            "{extension} {tool} was not run: {error}, so the workspace sandbox rules cannot be checked."
+            "{REFUSAL_PREFIX}: {extension} {tool} was not run because {error}, so its rules cannot be checked. Set it with: kaji configure set {SANDBOX_ENV} workspace (or off)."
         )),
     }
 }
 
-fn refusal(guard: Guard<'_>, working_dir: Option<&Path>) -> Option<String> {
+fn refusal(guard: Guard<'_>, working_dir: Option<&Path>, how_to_turn_off: &str) -> Option<String> {
     let reason = match guard {
         Guard::Refuse(reason) => reason.to_string(),
         Guard::Write {
@@ -95,7 +100,7 @@ fn refusal(guard: Guard<'_>, working_dir: Option<&Path>) -> Option<String> {
         }
     };
     Some(format!(
-        "Refused under {SANDBOX_ENV}=workspace: {reason}. {HOW_TO_CHANGE}"
+        "{REFUSAL_PREFIX} (workspace): {reason}. To turn the shell sandbox off, {how_to_turn_off}."
     ))
 }
 
@@ -253,19 +258,26 @@ mod tests {
     #[test]
     fn a_refusal_names_the_mode_and_how_to_change_it() {
         let project = project();
+        let how = super::super::how_to_turn_off(false, false);
         let text = refusal(
             Guard::Write {
                 path: project.outside.join("x").to_str().unwrap(),
                 session_relative: true,
             },
             Some(&project.workspace),
+            how,
         )
         .unwrap();
         assert!(
-            text.starts_with("Refused under KAJI_SHELL_SANDBOX=workspace"),
+            text.starts_with("Refused by the shell sandbox (workspace): "),
             "{text}"
         );
-        assert!(text.contains("KAJI_SHELL_SANDBOX=off"), "{text}");
+        assert!(
+            text.ends_with(
+                "To turn the shell sandbox off, run kaji configure set KAJI_SHELL_SANDBOX off and start kaji again."
+            ),
+            "{text}"
+        );
         let inside = project.workspace.join("x");
         assert!(refusal(
             Guard::Write {
@@ -273,7 +285,19 @@ mod tests {
                 session_relative: true,
             },
             Some(&project.workspace),
+            how,
         )
         .is_none());
+    }
+
+    #[test]
+    fn the_way_to_turn_the_sandbox_off_follows_where_the_mode_is_set() {
+        use super::super::how_to_turn_off;
+        assert!(how_to_turn_off(true, true).contains("KAJI_SHELL_SANDBOX: off in the team file"));
+        assert_eq!(
+            how_to_turn_off(false, true),
+            "start kaji with KAJI_SHELL_SANDBOX=off"
+        );
+        assert!(how_to_turn_off(false, false).contains("kaji configure set KAJI_SHELL_SANDBOX off"));
     }
 }

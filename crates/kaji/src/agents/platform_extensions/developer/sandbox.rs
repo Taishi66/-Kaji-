@@ -10,8 +10,30 @@ mod linux;
 mod policy;
 
 pub(crate) use policy::tool_call_refusal;
+pub use policy::REFUSAL_PREFIX;
 
 pub(crate) const SANDBOX_ENV: &str = "KAJI_SHELL_SANDBOX";
+
+/// How a person turns the shell sandbox off, worded the same in a refused
+/// tool call and in `kaji configure --check`: the team file outranks the
+/// environment, which outranks the config file.
+pub fn how_to_turn_off(locked_by_team: bool, set_in_environment: bool) -> &'static str {
+    if locked_by_team {
+        "set KAJI_SHELL_SANDBOX: off in the team file and start kaji again"
+    } else if set_in_environment {
+        "start kaji with KAJI_SHELL_SANDBOX=off"
+    } else {
+        "run kaji configure set KAJI_SHELL_SANDBOX off and start kaji again"
+    }
+}
+
+/// [`how_to_turn_off`] for `config` and this process's environment.
+pub fn how_to_turn_off_for(config: &crate::config::Config) -> &'static str {
+    how_to_turn_off(
+        config.is_locked(&[SANDBOX_ENV]),
+        std::env::var_os(SANDBOX_ENV).is_some(),
+    )
+}
 
 /// Project metadata the sandboxed shell can read but never write.
 pub(crate) const PROTECTED: [&str; 4] = [".git", ".kaji", ".agents", ".codex"];

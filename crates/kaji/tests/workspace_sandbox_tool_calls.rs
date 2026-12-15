@@ -17,7 +17,7 @@ use rmcp::model::{CallToolRequestParams, ErrorData};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-const REFUSED: &str = "Refused under KAJI_SHELL_SANDBOX=workspace";
+const REFUSED: &str = "Refused by the shell sandbox (workspace): ";
 
 struct Project {
     _root: tempfile::TempDir,
@@ -105,7 +105,9 @@ fn assert_refused(result: Result<String, ErrorData>) -> String {
         Err(error) => {
             assert!(error.message.starts_with(REFUSED), "{}", error.message);
             assert!(
-                error.message.contains("KAJI_SHELL_SANDBOX=off"),
+                error
+                    .message
+                    .contains("start kaji with KAJI_SHELL_SANDBOX=off"),
                 "{}",
                 error.message
             );

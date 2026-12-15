@@ -769,10 +769,11 @@ async fn the_check_warns_for_an_optional_team_token_and_fails_for_a_required_one
 
 #[test]
 fn a_sandbox_that_cannot_start_says_why_and_what_an_administrator_can_do() {
+    use kaji::agents::platform_extensions::developer::sandbox::how_to_turn_off;
     use kaji_cli::commands::configure::check::sandbox_unavailable_item;
     let cause = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
 
-    let item = sandbox_unavailable_item("linux", cause, true, true);
+    let item = sandbox_unavailable_item("linux", cause, true, how_to_turn_off(true, false));
     assert_eq!(item.status, Status::Fail);
     assert!(item.detail.contains(cause), "{item:?}");
     assert!(
@@ -796,7 +797,12 @@ fn a_sandbox_that_cannot_start_says_why_and_what_an_administrator_can_do() {
         assert!(fix.contains(expected), "{expected}: {fix}");
     }
 
-    let item = sandbox_unavailable_item("linux", "bwrap: No permissions", false, false);
+    let item = sandbox_unavailable_item(
+        "linux",
+        "bwrap: No permissions",
+        false,
+        how_to_turn_off(false, false),
+    );
     let fix = item.fix.unwrap();
     assert!(!fix.contains("AppArmor"), "{fix}");
     assert!(

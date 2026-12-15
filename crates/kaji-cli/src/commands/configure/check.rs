@@ -469,7 +469,7 @@ pub fn sandbox_unavailable_item(
     os: &str,
     cause: &str,
     apparmor_restricts_user_namespaces: bool,
-    locked_by_team: bool,
+    turn_off: &str,
 ) -> CheckItem {
     let mut detail = format!(
         "workspace, cannot start on {os}, so every shell command is refused (kaji never runs one outside the sandbox). Cause: {cause}"
@@ -479,11 +479,6 @@ pub fn sandbox_unavailable_item(
             ". This host restricts unprivileged user namespaces through AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1): bubblewrap (/usr/bin/bwrap) cannot build the sandbox unless an AppArmor profile lets it create user namespaces",
         );
     }
-    let turn_off = if locked_by_team {
-        "set KAJI_SHELL_SANDBOX: off in the team file"
-    } else {
-        "kaji configure set KAJI_SHELL_SANDBOX off"
-    };
     let fix = if apparmor_restricts_user_namespaces {
         format!(
             "an administrator can install an AppArmor profile for /usr/bin/bwrap that grants `userns` (for example `profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}` in /etc/apparmor.d/bwrap, loaded with `apparmor_parser -r /etc/apparmor.d/bwrap`), or set kernel.apparmor_restrict_unprivileged_userns=0 for the whole host; not verified on this host; until then {turn_off}"
@@ -526,7 +521,8 @@ pub fn ca_item(config: &Config) -> CheckItem {
 
 async fn sandbox_item(config: &Config) -> CheckItem {
     use kaji::agents::platform_extensions::developer::sandbox::{
-        check_workspace_sandbox, configured_mode, SandboxUnavailable, ShellSandbox,
+        check_workspace_sandbox, configured_mode, how_to_turn_off_for, SandboxUnavailable,
+        ShellSandbox,
     };
     let mode = match configured_mode() {
         Ok(mode) => mode,
@@ -547,15 +543,15 @@ async fn sandbox_item(config: &Config) -> CheckItem {
             format!("workspace, available on {os}"),
         ),
         Ok(Err(error)) => {
-            let locked = config.is_locked(&["KAJI_SHELL_SANDBOX"]);
+            let turn_off = how_to_turn_off_for(config);
             match error.downcast_ref::<SandboxUnavailable>() {
                 Some(unavailable) => sandbox_unavailable_item(
                     os,
                     &unavailable.cause,
                     unavailable.apparmor_restricts_user_namespaces,
-                    locked,
+                    turn_off,
                 ),
-                None => sandbox_unavailable_item(os, &format!("{error:#}"), false, locked),
+                None => sandbox_unavailable_item(os, &format!("{error:#}"), false, turn_off),
             }
         }
         Err(error) => CheckItem::new(
