@@ -1050,32 +1050,24 @@ impl ProcessRegistry {
             .join("\n")
     }
 
-    fn lookup(
-        &self,
-        session_id: &str,
-        id: Option<&str>,
-    ) -> Result<Arc<BackgroundProcess>, CallToolResult> {
-        let Some(id) = id else {
-            return Err(text_result(
-                "Error: id is required for read and stop (e.g. p1).".to_string(),
-                true,
-            ));
-        };
+    fn lookup(&self, session_id: &str, id: Option<&str>) -> Result<Arc<BackgroundProcess>, String> {
+        let id = id.ok_or_else(|| "id is required for read and stop (e.g. p1).".to_string())?;
         self.find(session_id, id)
-            .map_err(|error| text_result(format!("Error: {error}"), true))
     }
 
     pub(crate) async fn handle(&self, params: ProcessParams, session_id: &str) -> CallToolResult {
+        if params.action == ProcessAction::List {
+            return text_result(self.list(session_id), false);
+        }
+        let process = match self.lookup(session_id, params.id.as_deref()) {
+            Ok(process) => process,
+            Err(error) => return text_result(format!("Error: {error}"), true),
+        };
         match params.action {
-            ProcessAction::List => text_result(self.list(session_id), false),
-            ProcessAction::Read => match self.lookup(session_id, params.id.as_deref()) {
-                Ok(process) => text_result(process.read(params.since, params.lines), false),
-                Err(result) => result,
-            },
-            ProcessAction::Stop => match self.lookup(session_id, params.id.as_deref()) {
-                Ok(process) => text_result(process.stop(params.signal).await, false),
-                Err(result) => result,
-            },
+            ProcessAction::Stop => text_result(process.stop(params.signal).await, false),
+            ProcessAction::Read | ProcessAction::List => {
+                text_result(process.read(params.since, params.lines), false)
+            }
         }
     }
 
