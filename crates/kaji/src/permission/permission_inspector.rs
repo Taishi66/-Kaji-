@@ -1,3 +1,4 @@
+use crate::agents::extension_manager::canonical_tool_name;
 use crate::agents::platform_extensions::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
 use crate::agents::types::SharedProvider;
 use crate::config::permission::PermissionLevel;
@@ -19,6 +20,27 @@ pub struct PermissionInspector {
     session_manager: Arc<crate::session::SessionManager>,
     readonly_tools: RwLock<HashSet<String>>,
     session_grants: RwLock<HashMap<String, HashSet<GrantRule>>>,
+}
+
+const BACKGROUND_SHELL_PROMPT: &str =
+    "This command starts in the background and keeps running after the call returns.";
+
+fn argument<'a>(arguments: Option<&'a JsonObject>, name: &str) -> Option<&'a serde_json::Value> {
+    arguments.and_then(|arguments| arguments.get(name))
+}
+
+/// `process` reading or stopping a process the session started under an
+/// already judged `shell` command: no new command runs.
+fn is_process_control(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    canonical_tool_name(tool_name) == "process"
+        && argument(arguments, "action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|action| matches!(action, "read" | "list" | "stop"))
+}
+
+fn is_background_shell(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
+    canonical_tool_name(tool_name) == "shell"
+        && argument(arguments, "background").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 fn cache_non_readonly_decision(
@@ -286,7 +308,8 @@ impl ToolInspector for PermissionInspector {
                             InspectionAction::RequireApproval(None)
                         // 2. Check for a read-only annotation in SmartApprove mode
                         } else if kaji_mode == KajiMode::SmartApprove
-                            && self.is_readonly_annotated_tool(tool_name)
+                            && (self.is_readonly_annotated_tool(tool_name)
+                                || is_process_control(tool_name, arguments))
                         {
                             InspectionAction::Allow
                         // 3. Special case for extension management
@@ -304,6 +327,10 @@ impl ToolInspector for PermissionInspector {
                             llm_detect_candidates.push(request);
                             continue;
                         // 5. Default: require approval for unknown tools
+                        } else if is_background_shell(tool_name, arguments) {
+                            InspectionAction::RequireApproval(Some(
+                                BACKGROUND_SHELL_PROMPT.to_string(),
+                            ))
                         } else {
                             InspectionAction::RequireApproval(None)
                         }
@@ -316,6 +343,10 @@ impl ToolInspector for PermissionInspector {
                             "Auto mode - all tools approved".to_string()
                         } else if self.is_readonly_annotated_tool(tool_name) {
                             "Tool annotated as read-only".to_string()
+                        } else if kaji_mode == KajiMode::SmartApprove
+                            && is_process_control(tool_name, arguments)
+                        {
+                            "Reads or stops a process the session started".to_string()
                         } else {
                             "User permission allows this tool".to_string()
                         }
