@@ -854,6 +854,35 @@ async fn run_mode_set_impl<C: Connection>(via: SetModeVia) {
     );
 }
 
+/// Under the team's lock on the mode, a client cannot switch a session to
+/// another mode: the error names the lock and the team file.
+pub async fn run_mode_set_locked<C: Connection>() {
+    let openai = OpenAiFixture::new(vec![], C::expected_session_id()).await;
+    let config = TestConnectionConfig {
+        kaji_mode: KajiMode::Approve,
+        mode_lock: Some(kaji::config::ModeLock {
+            mode: KajiMode::Approve,
+            path: "/etc/kaji/team.yaml".into(),
+        }),
+        ..Default::default()
+    };
+    let mut conn = C::new(config, openai).await;
+    let SessionData { session, .. } = conn.new_session().await.unwrap();
+    let session_id = session.session_id().0.to_string();
+
+    for mode in ["auto", "smart_approve"] {
+        let err = conn.set_mode(&session_id, mode).await.unwrap_err();
+        let acp_err = err.downcast::<agent_client_protocol::Error>().unwrap();
+        assert_eq!(
+            acp_err,
+            agent_client_protocol::Error::invalid_params()
+                .data("Mode is locked to approve by your team settings (/etc/kaji/team.yaml)."),
+            "{mode}"
+        );
+    }
+    conn.set_mode(&session_id, "approve").await.unwrap();
+}
+
 pub async fn run_mode_set_error<C: Connection>(
     mode_id: &str,
     session_id_override: Option<&str>,

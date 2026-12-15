@@ -196,7 +196,17 @@ impl AgentManager {
         }
 
         let mut config = self.agent_config.clone();
-        config.kaji_mode = mode;
+        let allowed = config.allowed_mode(mode);
+        if allowed != mode {
+            self.agent_config
+                .session_manager
+                .clone()
+                .update(session_id)
+                .kaji_mode(allowed)
+                .apply()
+                .await?;
+        }
+        config.kaji_mode = allowed;
         config.mcp_host_info = runtime_context.mcp_host_info;
         config.use_login_shell_path = runtime_context.use_login_shell_path;
         config.session_name_update_tx = runtime_context.session_name_update_tx;
@@ -768,6 +778,55 @@ mod tests {
 
         let agent = manager.get_or_create_agent(session.id).await.unwrap();
         assert_eq!(agent.kaji_mode().await, mode);
+    }
+
+    /// A session saved under a mode more permissive than the team's locked
+    /// one resumes under the locked mode, and is saved again under it; a
+    /// stricter saved mode stays.
+    #[test_case(KajiMode::Auto, KajiMode::Approve ; "auto_resumes_under_the_lock")]
+    #[test_case(KajiMode::SmartApprove, KajiMode::Approve ; "smart_approve_resumes_under_the_lock")]
+    #[test_case(KajiMode::Chat, KajiMode::Chat ; "chat_stays")]
+    #[tokio::test]
+    async fn a_resumed_session_never_runs_more_permissive_than_the_lock(
+        saved: KajiMode,
+        expected: KajiMode,
+    ) {
+        let temp_dir = TempDir::new().unwrap();
+        let session_manager = Arc::new(SessionManager::new(temp_dir.path().to_path_buf()));
+        let agent_config = AgentConfig::new(
+            Arc::clone(&session_manager),
+            PermissionManager::instance(),
+            None,
+            KajiMode::default(),
+            false,
+            KajiPlatform::KajiDesktop,
+        )
+        .with_mode_lock(Some(crate::config::ModeLock {
+            mode: KajiMode::Approve,
+            path: "/etc/kaji/team.yaml".into(),
+        }));
+        let manager = AgentManager::new(agent_config, Some(100)).await.unwrap();
+        let session = session_manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "saved before the lock".into(),
+                crate::session::SessionType::User,
+                saved,
+            )
+            .await
+            .unwrap();
+
+        let agent = manager
+            .get_or_create_agent(session.id.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(agent.kaji_mode().await, expected);
+        let reloaded = session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.kaji_mode, expected);
     }
 
     #[tokio::test]

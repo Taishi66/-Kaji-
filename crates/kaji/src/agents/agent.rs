@@ -205,6 +205,7 @@ pub struct AgentConfig {
     pub mcp_host_info: Option<KajiMcpHostInfo>,
     pub session_name_update_tx: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
     pub use_login_shell_path: Option<bool>,
+    pub mode_lock: Option<crate::config::ModeLock>,
 }
 
 impl AgentConfig {
@@ -226,6 +227,21 @@ impl AgentConfig {
             mcp_host_info: None,
             session_name_update_tx: None,
             use_login_shell_path: None,
+            mode_lock: crate::config::ModeLock::of(Config::global()),
+        }
+    }
+
+    pub fn with_mode_lock(mut self, mode_lock: Option<crate::config::ModeLock>) -> Self {
+        self.mode_lock = mode_lock;
+        self
+    }
+
+    /// The mode an agent of this configuration may run under when asked for
+    /// `mode`: never more permissive than the team's locked mode.
+    pub fn allowed_mode(&self, mode: KajiMode) -> KajiMode {
+        match &self.mode_lock {
+            Some(lock) => lock.allowed(mode),
+            None => mode,
         }
     }
 
@@ -679,7 +695,8 @@ impl Agent {
         ))
     }
 
-    pub fn with_config(config: AgentConfig) -> Self {
+    pub fn with_config(mut config: AgentConfig) -> Self {
+        config.kaji_mode = config.allowed_mode(config.kaji_mode);
         let (tool_tx, tool_rx) = mpsc::channel(32);
         let provider = Arc::new(Mutex::new(None));
 
@@ -4837,7 +4854,15 @@ impl Agent {
             .context("Failed to persist provider config to session")
     }
 
+    /// Switches the session to `mode`. Under a team lock on the mode, any
+    /// switch to another mode than the locked one fails with
+    /// [`crate::config::ModeLocked`]; every front end goes through here.
     pub async fn update_kaji_mode(&self, mode: KajiMode, session_id: &str) -> Result<()> {
+        crate::config::check_mode_switch(
+            self.config.mode_lock.as_ref(),
+            *self.own_kaji_mode.lock().await,
+            mode,
+        )?;
         if let Some(provider) = self.provider.lock().await.as_ref() {
             provider
                 .update_mode(session_id, mode)

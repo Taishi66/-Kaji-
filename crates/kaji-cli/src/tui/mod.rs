@@ -1311,6 +1311,7 @@ async fn event_loop(
     .unwrap_or_else(|| "?".to_string());
     app.mouse_enabled = mouse_enabled();
     app.kaji_mode = agent.kaji_mode().await;
+    app.mode_lock = agent.config.mode_lock.clone();
     let session_manager = SessionManager::instance();
     let working_dir = session_working_dir(&session_manager, session_id).await;
     app.set_working_dir(working_dir.clone());
@@ -1659,7 +1660,10 @@ async fn event_loop(
                     Action::Mode(mode) => {
                         if let Err(e) = alongside_turn(&mut turn, &mut pending, agent.update_kaji_mode(mode, session_id)).await {
                             app.kaji_mode = agent.kaji_mode().await;
-                            app.push_system(&format!("mode not applied: {e}"));
+                            match e.downcast_ref::<kaji::config::ModeLocked>() {
+                                Some(locked) => app.push_system(&locked.to_string()),
+                                None => app.push_system(&format!("mode not applied: {e}")),
+                            }
                         } else if matches!(mode, KajiMode::Approve | KajiMode::SmartApprove) {
                             if let Err(e) = Config::global().set_kaji_mode(mode) {
                                 app.push_system(&format!("mode applied but not saved: {e}"));

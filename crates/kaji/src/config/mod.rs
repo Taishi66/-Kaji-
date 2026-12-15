@@ -4,6 +4,7 @@ pub mod declarative_providers;
 mod experiments;
 pub mod extensions;
 mod migrations;
+mod mode_lock;
 pub mod paths;
 pub mod permission;
 pub mod providers;
@@ -23,6 +24,7 @@ pub use extensions::{
     resolve_extensions_for_new_session, set_extension, set_extension_enabled, ExtensionEntry,
 };
 pub use kaji_providers::kaji_mode::KajiMode;
+pub use mode_lock::{check_switch as check_mode_switch, ModeLock, ModeLocked};
 pub use permission::PermissionManager;
 pub use signup_openrouter::configure_openrouter;
 pub use signup_tetrate::configure_tetrate;

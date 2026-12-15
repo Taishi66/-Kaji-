@@ -100,7 +100,7 @@ async fn live_approval_agent() -> Result<(
     Ok((agent, api, session_id, root, calculator))
 }
 
-async fn next_confirmation(
+pub(super) async fn next_confirmation(
     stream: &mut futures::stream::BoxStream<'_, Result<AgentEvent>>,
 ) -> Result<String> {
     while let Some(event) = stream.next().await {

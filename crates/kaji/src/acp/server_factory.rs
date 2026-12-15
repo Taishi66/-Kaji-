@@ -99,6 +99,7 @@ impl AcpServer {
             kaji_platform: self.config.kaji_platform.clone(),
             additional_source_roots: self.config.additional_source_roots.clone(),
             scheduler,
+            mode_lock: crate::config::ModeLock::of(crate::config::Config::global()),
         })
         .await?;
         info!("Created new ACP agent");

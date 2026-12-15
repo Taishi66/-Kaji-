@@ -1125,6 +1125,9 @@ pub struct App {
     /// cycles: the badge must update on the redraw that follows the keypress,
     /// not after the agent round-trip the event loop then performs.
     pub kaji_mode: KajiMode,
+    /// The team's lock on the mode, if any: Shift+Tab never shows a mode the
+    /// lock refuses.
+    pub mode_lock: Option<kaji::config::ModeLock>,
     /// Deadline for the brief emphasis on the permission mode.
     seal_unfolded_until: Option<Instant>,
     /// `KAJI_ICONS` — env > config, défaut `Text`. Posé par `event_loop` au
@@ -1373,6 +1376,7 @@ impl App {
             last_key_at: None,
             provider_stall: None,
             kaji_mode: KajiMode::default(),
+            mode_lock: None,
             seal_unfolded_until: None,
             icons: IconSet::Text,
             pending_restore: None,
@@ -3952,12 +3956,21 @@ impl App {
     }
 
     /// Shift+Tab. Applies the new mode to `self` immediately and returns it —
-    /// the caller owns the agent update and the config write.
-    pub fn cycle_kaji_mode(&mut self) -> KajiMode {
-        self.kaji_mode = next_kaji_mode(self.kaji_mode);
+    /// the caller owns the agent update and the config write. Under the
+    /// team's lock the mode stays, and the transcript says why.
+    pub fn cycle_kaji_mode(&mut self) -> Option<KajiMode> {
+        let next = next_kaji_mode(self.kaji_mode);
+        if let Err(locked) =
+            kaji::config::check_mode_switch(self.mode_lock.as_ref(), self.kaji_mode, next)
+        {
+            self.push_system(&locked.to_string());
+            self.unfold_seal();
+            return None;
+        }
+        self.kaji_mode = next;
         self.push_system(&mode_line(self.kaji_mode));
         self.unfold_seal();
-        self.kaji_mode
+        Some(self.kaji_mode)
     }
 
     /// Briefly emphasize the permission mode at startup and after a change.
@@ -4548,7 +4561,7 @@ impl App {
             // alone there rather than switching modes under a list the user is
             // navigating.
             KeyCode::BackTab if !self.palette_visible() && !self.mention_dropdown_visible() => {
-                Action::Mode(self.cycle_kaji_mode())
+                self.cycle_kaji_mode().map_or(Action::None, Action::Mode)
             }
             // Ctrl+A rejoint le début de la ligne. Pas de Ctrl+E symétrique :
             // l'accord appartient déjà au volet explorateur, et la touche End
@@ -9966,6 +9979,32 @@ mod tests {
             .expect("system line pushed")
             .text
             .contains(&mode_line(expected)));
+    }
+
+    /// Under the team's lock, Shift+Tab leaves the mode as it is, says why,
+    /// and never shows a mode the session did not get.
+    #[test]
+    fn shift_tab_never_leaves_the_mode_the_team_locks() {
+        let mut app = App::new(None);
+        app.kaji_mode = KajiMode::Approve;
+        app.mode_lock = Some(kaji::config::ModeLock {
+            mode: KajiMode::Approve,
+            path: "/etc/kaji/team.yaml".into(),
+        });
+        for press in 1..=2 {
+            assert_eq!(
+                app.on_event(&key(KeyCode::BackTab)),
+                Action::None,
+                "press {press}"
+            );
+            assert_eq!(app.kaji_mode, KajiMode::Approve, "press {press}");
+            assert_eq!(
+                app.chat.last().expect("system line pushed").text,
+                "Mode is locked to approve by your team settings (/etc/kaji/team.yaml).",
+                "press {press}"
+            );
+        }
+        assert!(app.seal_unfolded(), "the badge is shown with the refusal");
     }
 
     /// Le kanji seul ne se traduit pas : le changement de mode déplie le mot à

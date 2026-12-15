@@ -196,6 +196,7 @@ pub struct KajiAcpAgentOptions {
     pub kaji_platform: KajiPlatform,
     pub additional_source_roots: Vec<SourceRoot>,
     pub scheduler: Option<Arc<dyn SchedulerTrait>>,
+    pub mode_lock: Option<crate::config::ModeLock>,
 }
 
 pub struct KajiAcpAgent {
@@ -662,7 +663,8 @@ impl KajiAcpAgent {
             Config::global().get_kaji_mode().unwrap_or_default(),
             options.disable_session_naming,
             options.kaji_platform.clone(),
-        );
+        )
+        .with_mode_lock(options.mode_lock);
         let agent_manager = Arc::new(AgentManager::new(agent_config, None).await?);
 
         Ok(Self {
@@ -2134,7 +2136,15 @@ impl KajiAcpAgent {
         agent
             .update_kaji_mode(mode, session_id)
             .await
-            .internal_err_ctx("Failed to update mode")?;
+            .map_err(
+                |error| match error.downcast_ref::<crate::config::ModeLocked>() {
+                    Some(locked) => {
+                        agent_client_protocol::Error::invalid_params().data(locked.to_string())
+                    }
+                    None => agent_client_protocol::Error::internal_error()
+                        .data(format!("Failed to update mode: {error}")),
+                },
+            )?;
 
         // kaji_mode is already updated on the session above.
 

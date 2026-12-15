@@ -837,6 +837,18 @@ impl CliSession {
         }
     }
 
+    /// Switches the session to `mode`; under the team's lock, returns what
+    /// the user reads instead.
+    async fn switch_kaji_mode(&self, mode: KajiMode) -> Result<Option<String>> {
+        match self.agent.update_kaji_mode(mode, &self.session_id).await {
+            Ok(()) => Ok(None),
+            Err(error) => match error.downcast_ref::<kaji::config::ModeLocked>() {
+                Some(locked) => Ok(Some(locked.to_string())),
+                None => Err(error),
+            },
+        }
+    }
+
     async fn handle_kaji_mode(&self, mode: &str) -> Result<()> {
         let config = Config::global();
         let mode = match KajiMode::from_str(&mode.to_lowercase()) {
@@ -849,7 +861,10 @@ impl CliSession {
                 return Ok(());
             }
         };
-        self.agent.update_kaji_mode(mode, &self.session_id).await?;
+        if let Some(refusal) = self.switch_kaji_mode(mode).await? {
+            output::render_error(&refusal);
+            return Ok(());
+        }
         config.set_kaji_mode(mode)?;
         output::kaji_mode_message(&format!("Kaji mode set to '{mode}'"));
         Ok(())
@@ -2738,6 +2753,59 @@ fn display_effort(effort: Option<kaji_providers::thinking::ThinkingEffort>) -> S
 mod tests {
     use super::*;
     use kaji::agents::extension::Envs;
+
+    /// `/mode` under the team's lock says why and leaves the mode as it is.
+    #[tokio::test]
+    async fn slash_mode_under_the_team_lock_says_so_and_keeps_the_mode() {
+        let data = tempfile::tempdir().unwrap();
+        let session_manager = std::sync::Arc::new(kaji::session::SessionManager::new(
+            data.path().to_path_buf(),
+        ));
+        let session = session_manager
+            .create_session(
+                data.path().to_path_buf(),
+                "cli".to_string(),
+                kaji::session::SessionType::User,
+                KajiMode::Approve,
+            )
+            .await
+            .unwrap();
+        let agent = Agent::with_config(
+            kaji::agents::AgentConfig::new(
+                session_manager,
+                std::sync::Arc::new(kaji::config::permission::PermissionManager::new(
+                    data.path().join("permissions"),
+                )),
+                None,
+                KajiMode::Approve,
+                true,
+                kaji::agents::KajiPlatform::KajiCli,
+            )
+            .with_mode_lock(Some(kaji::config::ModeLock {
+                mode: KajiMode::Approve,
+                path: "/etc/kaji/team.yaml".into(),
+            })),
+        );
+        let cli = CliSession::new(
+            agent,
+            session.id.clone(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            "text".to_string(),
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            cli.switch_kaji_mode(KajiMode::Auto).await.unwrap(),
+            Some("Mode is locked to approve by your team settings (/etc/kaji/team.yaml).".into())
+        );
+        assert_eq!(cli.agent.kaji_mode().await, KajiMode::Approve);
+        assert_eq!(cli.switch_kaji_mode(KajiMode::Approve).await.unwrap(), None);
+    }
     use kaji::config::ExtensionConfig;
     use std::collections::HashMap;
     use std::time::Duration;
