@@ -779,3 +779,36 @@ fn custom_endpoints_list_models_from_the_usual_paths() {
     );
     assert_eq!(models_url("anthropic_compatible", "https://x"), None);
 }
+
+#[test]
+fn ollama_without_a_known_model_recommends_nothing_and_hides_embedding_models() {
+    let catalog = ModelCatalog {
+        default_model: "qwen3".to_string(),
+        fast_model: None,
+        known_models: Vec::new(),
+        current_model: None,
+        local: true,
+        models: [
+            "deepseek-v4-flash:cloud",
+            "glm-5.2:cloud",
+            "nomic-embed-text:v1.5",
+            "qwen3.5:4b",
+        ]
+        .map(ModelFacts::bare)
+        .to_vec(),
+    };
+    let text = render_plain(&model_screen(&catalog, 80, VISIBLE));
+    assert!(!text.contains("recommended"), "{text}");
+    assert!(!text.contains("nomic-embed-text"), "{text}");
+    let row = |id: &str| {
+        text.lines()
+            .find(|line| line.contains(id))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(
+        row("glm-5.2:cloud").contains("cloud ") && !row("glm-5.2:cloud").contains("local"),
+        "{text}"
+    );
+    assert!(row("qwen3.5:4b").contains("local"), "{text}");
+}
