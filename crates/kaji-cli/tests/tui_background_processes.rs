@@ -32,7 +32,7 @@ use rmcp::object;
 use tempfile::TempDir;
 
 const TICKER: &str = "echo ready; i=0; while :; do i=$((i+1)); echo tick $i; sleep 0.1; done";
-const CRASHER: &str = "echo ready; sleep 0.5; echo bye; exit 3";
+const CRASHER: &str = "echo ready; sleep 3; echo bye; exit 3";
 
 /// Answers its n-th tool-bearing call with the n-th step; an empty tool
 /// name ends the turn with plain text.
@@ -278,7 +278,7 @@ async fn assert_the_developer_sees_and_stops_processes(engine: Option<&str>) {
     })
     .await;
     assert!(
-        transcript(&app).contains("process p2 exited 3 — echo ready; sleep 0.5; echo bye…"),
+        transcript(&app).contains("process p2 exited 3 — echo ready; sleep 3; echo bye"),
         "{label}: {}",
         transcript(&app)
     );
