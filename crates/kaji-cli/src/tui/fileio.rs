@@ -5,7 +5,7 @@ use std::path::Path;
 pub fn open_regular(path: &Path) -> Result<File> {
     let metadata = std::fs::metadata(path)?;
     if metadata.is_dir() {
-        bail!("{} est un dossier", path.display());
+        bail!("{}: a directory, not a file", path.display());
     }
     if !metadata.is_file() {
         bail!("{}: only regular files can be read", path.display());

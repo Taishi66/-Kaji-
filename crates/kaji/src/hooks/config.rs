@@ -105,8 +105,8 @@ fn truthy(value: &serde_yaml::Value) -> bool {
 pub fn user_entries() -> Vec<HookEntry> {
     if std::env::var(USER_HOOKS_KEY.to_uppercase()).is_ok() {
         warn!(
-            "variable d'environnement `{}` ignorée : les hooks se déclarent en config.yaml ou \
-             .kaji/hooks.yaml, jamais par l'environnement",
+            "environment variable `{}` ignored: hooks are declared in config.yaml or \
+             .kaji/hooks.yaml, never through the environment",
             USER_HOOKS_KEY.to_uppercase()
         );
     }
@@ -150,7 +150,7 @@ fn parse_document(path: &Path) -> Vec<HookEntry> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
-            warn!(path = %path.display(), %error, "hooks projet illisibles");
+            warn!(path = %path.display(), %error, "project hooks unreadable");
             return Vec::new();
         }
     };

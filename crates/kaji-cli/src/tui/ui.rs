@@ -1,14 +1,16 @@
-use crate::tui::app::{self, App, ChatLine, Focus, Modal, RoledLine, Sender, ToolApprovalRequest};
+use crate::tui::app::{self, App, ChatLine, Focus, Modal, RoledLine, Sender};
 use crate::tui::chatcache::AgentRender;
 use crate::tui::explorer::ExplorerState;
 use crate::tui::forge::{ForgeStatus, ForgeTask};
 use crate::tui::viewer::{self, Viewer};
-use crate::tui::{gitstatus, markdown, missioncontrol, procs, statusbar, theme};
+use crate::tui::{
+    approval, chrome, gitstatus, help, markdown, missioncontrol, procs, statusbar, theme,
+};
 use kaji_core::sdd::StageStatus;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -150,11 +152,12 @@ fn draw_overlays(frame: &mut Frame, app: &App) {
     draw_theme_picker(frame, app);
     draw_editor_picker(frame, app);
     draw_procs(frame, app);
+    help::draw(frame, app);
 
     match app.active_modal() {
         Some(Modal::ToolApproval) => {
-            if let Some(approval) = &app.tool_approval {
-                draw_tool_approval_modal(frame, approval, app.approval_detail.as_deref());
+            if let Some(request) = &app.tool_approval {
+                approval::draw(frame, app, request);
             }
         }
         Some(Modal::Gate) => draw_gate_modal(frame),
@@ -628,7 +631,7 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     frame.set_cursor_position((cursor_x, content.y));
 }
 
-const PALETTE_MAX_VISIBLE_COMMANDS: usize = 6;
+const PALETTE_MAX_VISIBLE_COMMANDS: usize = 10;
 const PALETTE_MIN_INLINE_DESCRIPTION: usize = 24;
 
 /// Command palette (T5) — overlay anchored just above the input box, drawn
@@ -677,45 +680,36 @@ fn draw_palette(frame: &mut Frame, app: &App, input_area: Rect) {
         width,
         height,
     };
-    frame.render_widget(Clear, area);
     let position = format!("{}/{}", app.palette_selected + 1, matches.len());
-    let footer = if width >= 48 {
-        format!(" ↑↓ select · Enter run · Esc close · {position} ")
-    } else if width >= 30 {
-        format!(" ↑↓ · Enter · Esc · {position} ")
-    } else if width >= 14 {
-        " ↑↓ ↵ Esc ".to_string()
-    } else {
-        " ↵ Esc ".to_string()
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(" commands ")
-        .title_bottom(Line::from(footer).style(theme::dim()));
+    let block = chrome::frame_block(
+        "commands",
+        &[
+            ("↑↓", "select"),
+            ("Enter", "run"),
+            ("", &position),
+            ("Esc", "close"),
+        ],
+        width,
+    );
     let mut lines = Vec::with_capacity(slots * rows_per_command);
     for (i, cmd) in matches.iter().enumerate().skip(first).take(slots) {
         let selected = i == app.palette_selected;
-        let marker = if selected { "▸ " } else { "  " };
-        let name_style = if selected {
-            theme::accent()
-        } else {
-            theme::text()
-        };
         if inline {
             let description = gitstatus::truncate_cells(cmd.desc, content_width - name_w - 4);
-            lines.push(Line::from(vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(format!("{:<name_w$}", cmd.name), name_style),
-                Span::styled(format!("  {description}"), theme::dim()),
-            ]));
+            lines.push(chrome::list_row(
+                selected,
+                vec![
+                    Span::styled(format!("{:<name_w$}", cmd.name), theme::text()),
+                    Span::styled(format!("  {description}"), theme::dim()),
+                ],
+            ));
         } else {
             let name = gitstatus::truncate_cells(cmd.name, content_width - 2);
             let description = gitstatus::truncate_cells(cmd.desc, content_width - 2);
-            lines.push(Line::from(vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(name, name_style),
-            ]));
+            lines.push(chrome::list_row(
+                selected,
+                vec![Span::styled(name, theme::text())],
+            ));
             if description_below {
                 lines.push(Line::from(Span::styled(
                     format!("  {description}"),
@@ -724,7 +718,8 @@ fn draw_palette(frame: &mut Frame, app: &App, input_area: Rect) {
             }
         }
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+    let inner = chrome::draw_frame(frame, block, area);
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 /// @-mention completion dropdown (item 4 ante) — same anchored-above-input
@@ -775,35 +770,28 @@ fn draw_mentions(frame: &mut Frame, app: &App, input_area: Rect) {
         width,
         height,
     };
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(" files ")
-        .title_bottom(Line::from(" ↑↓ select · ⏎/Tab complete · esc ").style(theme::dim()));
+    let block = chrome::frame_block(
+        "files",
+        &[("↑↓", "select"), ("Tab", "complete"), ("Esc", "close")],
+        width,
+    );
     let mut lines: Vec<Line> = matches
         .iter()
         .enumerate()
         .skip(first)
         .take(rows)
         .map(|(i, path)| {
-            let selected = i == app.mention_selected;
-            let marker = if selected { "▸ " } else { "  " };
-            let style = if selected {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            Line::from(vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(path.clone(), style),
-            ])
+            chrome::list_row(
+                i == app.mention_selected,
+                vec![Span::styled(path.clone(), theme::text())],
+            )
         })
         .collect();
     if let Some(hint) = hint {
         lines.push(Line::from(Span::styled(hint, theme::dim())));
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+    let inner = chrome::draw_frame(frame, block, area);
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 /// Liste des arguments possibles armée par Tab — même encadré au-dessus du
@@ -838,32 +826,25 @@ fn draw_args(frame: &mut Frame, app: &App, input_area: Rect) {
         width,
         height,
     };
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(" arguments ")
-        .title_bottom(Line::from(" Tab/↑↓ select · esc ").style(theme::dim()));
+    let block = chrome::frame_block(
+        "arguments",
+        &[("Tab ↑↓", "select"), ("Esc", "close")],
+        width,
+    );
     let lines: Vec<Line> = matches
         .iter()
         .enumerate()
         .skip(first)
         .take(rows)
         .map(|(i, candidate)| {
-            let is_selected = selected == Some(i);
-            let marker = if is_selected { "▸ " } else { "  " };
-            let style = if is_selected {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            Line::from(vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(candidate.clone(), style),
-            ])
+            chrome::list_row(
+                selected == Some(i),
+                vec![Span::styled(candidate.clone(), theme::text())],
+            )
         })
         .collect();
-    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+    let inner = chrome::draw_frame(frame, block, area);
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 const FINDER_MAX_WIDTH: u16 = 100;
@@ -882,30 +863,27 @@ fn draw_finder(frame: &mut Frame, app: &App) {
     let width = (u32::from(full.width) * 90 / 100).min(FINDER_MAX_WIDTH.into()) as u16;
     let height = (u32::from(full.height) * 70 / 100).min(FINDER_MAX_HEIGHT.into()) as u16;
     if width < 12 || height < 5 {
+        chrome::draw_too_small(frame, "the file finder");
         return;
     }
-    let area = Rect {
-        x: full.x + (full.width - width) / 2,
-        y: full.y + (full.height - height) / 2,
-        width,
-        height,
-    };
+    let area = chrome::centered(full, width, height);
     let total = finder.results.len();
-    let position = if total == 0 { 0 } else { finder.selected + 1 };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_active())
-        .title(Span::styled(" ⌕ files ", theme::title()))
-        .title_bottom(
-            Line::from(format!(
-                " Enter open · Tab attach @ · Esc close · {position}/{total} "
-            ))
-            .style(theme::dim()),
-        );
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
+    let position = format!(
+        "{}/{total}",
+        if total == 0 { 0 } else { finder.selected + 1 }
+    );
+    let block = chrome::frame_block(
+        "⌕ files",
+        &[
+            ("↑↓", "select"),
+            ("Enter", "open"),
+            ("Tab", "attach @"),
+            ("", &position),
+            ("Esc", "close"),
+        ],
+        width,
+    );
+    let inner = chrome::draw_frame(frame, block, area);
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -939,17 +917,10 @@ fn draw_finder(frame: &mut Frame, app: &App) {
         .skip(first)
         .take(list_rows)
         .map(|(i, path)| {
-            let selected = i == finder.selected;
-            let marker = if selected { "▸ " } else { "  " };
-            let style = if selected {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            Line::from(vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(sanitize_for_display(path), style),
-            ])
+            chrome::list_row(
+                i == finder.selected,
+                vec![Span::styled(sanitize_for_display(path), theme::text())],
+            )
         })
         .collect();
     if let Some(hint) = hint {
@@ -958,123 +929,103 @@ fn draw_finder(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(Text::from(lines)), rows[1]);
 }
 
-/// Assez large pour que le pied tienne d'un tenant dans le cadre, et jamais
-/// plus de 90 % du terminal.
-const THEME_PICKER_WIDTH: u16 = 41;
-const THEME_PICKER_FOOTER: &str = "↑↓ preview · Enter confirm · Esc cancel";
+/// Wide enough for the footer in the bottom border, never more than 90 % of
+/// the terminal.
+const THEME_PICKER_WIDTH: u16 = 46;
+const THEME_PICKER_HINTS: &[chrome::Hint] =
+    &[("↑↓", "preview"), ("Enter", "confirm"), ("Esc", "cancel")];
 
-/// Sélecteur de thème (`/theme`) — une liste nue, sans pastilles de couleur :
-/// la palette sélectionnée est déjà appliquée, donc tout ce qui entoure la
-/// boîte est l'aperçu. Même z-order que le finder.
+/// Rows a picker shows so that `selected` stays in view, at most `room`.
+fn picker_window(len: usize, selected: usize, room: usize) -> (usize, usize) {
+    let shown = len.min(room);
+    let first = selected.saturating_sub(shown.saturating_sub(1));
+    (first, shown)
+}
+
+/// Theme picker (`/theme`): the selected palette is already applied, so
+/// everything around the box is the preview.
 fn draw_theme_picker(frame: &mut Frame, app: &App) {
     let Some(picker) = &app.theme_picker else {
         return;
     };
     let full = frame.area();
     let width = (u32::from(full.width) * 90 / 100).min(THEME_PICKER_WIDTH.into()) as u16;
-    let height = theme::THEMES.len() as u16 + 3;
-    if width < 12 || full.height < height {
+    if width < 16 || full.height < 4 {
+        chrome::draw_too_small(frame, "the theme picker");
         return;
     }
-    let area = Rect {
-        x: full.x + (full.width - width) / 2,
-        y: full.y + (full.height - height) / 2,
-        width,
-        height,
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_active())
-        .title(Span::styled(" theme ", theme::title()));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-
-    let mut lines: Vec<Line> = theme::THEMES
+    let (first, shown) = picker_window(
+        theme::THEMES.len(),
+        picker.selected,
+        usize::from(full.height - 2),
+    );
+    let area = chrome::centered(full, width, shown as u16 + 2);
+    let inner = chrome::draw_frame(
+        frame,
+        chrome::frame_block("theme", THEME_PICKER_HINTS, width),
+        area,
+    );
+    let lines: Vec<Line> = theme::THEMES
         .iter()
         .enumerate()
+        .skip(first)
+        .take(shown)
         .map(|(i, palette)| {
-            let selected = i == picker.selected;
-            let marker = if selected { "▸ " } else { "  " };
-            let style = if selected {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            let mut spans = vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(palette.name, style),
-            ];
+            let mut spans = vec![Span::styled(palette.name, theme::text())];
             if i == picker.initial {
                 spans.push(Span::styled(" (current)", theme::dim()));
             }
-            Line::from(spans)
+            chrome::list_row(i == picker.selected, spans)
         })
         .collect();
-    lines.push(Line::from(Span::styled(THEME_PICKER_FOOTER, theme::dim())));
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
-/// Plus large que le sélecteur de thème : une ligne y porte une commande, pas
-/// un nom de palette.
-const EDITOR_PICKER_WIDTH: u16 = 52;
-const EDITOR_PICKER_FOOTER: &str = "↑↓ · Enter select · Esc cancel";
+/// Wider than the theme picker: a row carries a command, not a palette name.
+const EDITOR_PICKER_WIDTH: u16 = 56;
+const EDITOR_PICKER_HINTS: &[chrome::Hint] =
+    &[("↑↓", "select"), ("Enter", "select"), ("Esc", "cancel")];
 
-/// Sélecteur d'éditeur (`/editor`) — les éditeurs détectés sur le `PATH`, plus
-/// `$VISUAL`/`$EDITOR` quand l'environnement en propose un. Rien ne s'applique
-/// avant Enter : contrairement au thème, il n'y a pas d'aperçu à donner.
+/// Editor picker (`/editor`): the editors found on `PATH`, plus
+/// `$VISUAL`/`$EDITOR` when set. Nothing applies before Enter.
 fn draw_editor_picker(frame: &mut Frame, app: &App) {
     let Some(picker) = &app.editor_picker else {
         return;
     };
     let full = frame.area();
     let width = (u32::from(full.width) * 90 / 100).min(EDITOR_PICKER_WIDTH.into()) as u16;
-    let height = picker.rows.len() as u16 + 3;
-    if width < 12 || full.height < height {
+    if width < 16 || full.height < 4 {
+        chrome::draw_too_small(frame, "the editor picker");
         return;
     }
-    let area = Rect {
-        x: full.x + (full.width - width) / 2,
-        y: full.y + (full.height - height) / 2,
-        width,
-        height,
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_active())
-        .title(Span::styled(" editor ", theme::title()));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-
-    let mut lines: Vec<Line> = picker
+    let (first, shown) = picker_window(
+        picker.rows.len(),
+        picker.selected,
+        usize::from(full.height - 2),
+    );
+    let area = chrome::centered(full, width, shown as u16 + 2);
+    let inner = chrome::draw_frame(
+        frame,
+        chrome::frame_block("editor", EDITOR_PICKER_HINTS, width),
+        area,
+    );
+    let lines: Vec<Line> = picker
         .rows
         .iter()
         .enumerate()
+        .skip(first)
+        .take(shown)
         .map(|(i, row)| {
-            let selected = i == picker.selected;
-            let marker = if selected { "▸ " } else { "  " };
-            let style = if selected {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            let mut spans = vec![
-                Span::styled(marker, theme::accent()),
-                Span::styled(row.name().to_string(), style),
-            ];
+            let mut spans = vec![Span::styled(row.name().to_string(), theme::text())];
             if let Some(detail) = row.detail() {
                 spans.push(Span::styled(format!("  {detail}"), theme::dim()));
             }
             if picker.current == Some(i) {
                 spans.push(Span::styled(" (current)", theme::dim()));
             }
-            Line::from(spans)
+            chrome::list_row(i == picker.selected, spans)
         })
         .collect();
-    lines.push(Line::from(Span::styled(EDITOR_PICKER_FOOTER, theme::dim())));
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
@@ -1090,14 +1041,15 @@ fn draw_procs(frame: &mut Frame, app: &App) {
     let full = frame.area();
     let width = full.width.saturating_sub(4).min(PROCS_MAX_WIDTH);
     if width < 20 || full.height < 6 {
+        chrome::draw_too_small(frame, "the process list");
         return;
     }
     let inner_width = usize::from(width - 2);
     let room = usize::from(full.height - 2);
-    let (title, mut lines, height) = match &panel.tail {
+    let (title, lines, height) = match &panel.tail {
         Some(tail) => {
             let row = app.procs.rows.iter().find(|row| row.id == tail.id);
-            let body = procs::tail_lines(tail, inner_width, room - 3)
+            let body = procs::tail_lines(tail, inner_width, room - 2)
                 .into_iter()
                 .map(|line| Line::from(Span::styled(line, theme::text())))
                 .collect::<Vec<_>>();
@@ -1105,51 +1057,36 @@ fn draw_procs(frame: &mut Frame, app: &App) {
         }
         None => {
             let all = procs::list_lines(&app.procs.rows, panel.selected, inner_width);
-            let shown = (room - 3) / 2 * 2;
+            let shown = (room - 2) / 2 * 2;
             let first = (panel.selected * 2 + 2).saturating_sub(shown);
             let body: Vec<Line> = all
                 .into_iter()
                 .skip(first)
                 .take(shown)
-                .map(|(text, tone)| {
-                    let style = match tone {
-                        procs::Tone::Selected => theme::accent(),
-                        procs::Tone::Plain => theme::text(),
-                        procs::Tone::Dim => theme::dim(),
-                    };
-                    Line::from(Span::styled(text, style))
+                .map(|(text, tone)| match tone {
+                    procs::Tone::Selected => {
+                        Line::from(Span::styled(text, chrome::selected(theme::text())))
+                    }
+                    procs::Tone::Plain => Line::from(Span::styled(text, theme::text())),
+                    procs::Tone::Dim => Line::from(Span::styled(text, theme::dim())),
                 })
                 .collect();
-            let height = body.len() + 3;
-            (" background processes ".to_string(), body, height)
+            let height = body.len().max(1) + 2;
+            ("background processes".to_string(), body, height)
         }
     };
-    while lines.len() < height - 3 {
-        lines.push(Line::default());
-    }
-    lines.push(Line::from(Span::styled(
-        procs::footer(panel, inner_width),
+    let area = chrome::centered(full, width, height as u16);
+    let footer = procs::footer(panel, usize::from(width.saturating_sub(4)));
+    let footer = Line::from(Span::styled(
+        format!(" {footer} "),
         if panel.confirm_stop.is_some() {
-            theme::gold()
+            chrome::selected(theme::gold())
         } else {
             theme::dim()
         },
-    )));
-    let height = height as u16;
-    let area = Rect {
-        x: full.x + (full.width - width) / 2,
-        y: full.y + (full.height - height) / 2,
-        width,
-        height,
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_active())
-        .title(Span::styled(title, theme::title()));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
+    ));
+    let block = chrome::titled_block(title.trim(), footer, width);
+    let inner = chrome::draw_frame(frame, block, area);
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
@@ -1275,20 +1212,24 @@ fn draw_explorer(frame: &mut Frame, app: &App, explorer: &ExplorerState, area: R
             let (glyph, label) = match node.overflow {
                 Some(dropped) => ("  ", format!("… +{dropped}")),
                 None if node.is_dir => (
-                    if node.expanded { "▾ " } else { "▸ " },
-                    sanitize_for_display(&node.name),
+                    if node.expanded { "- " } else { "+ " },
+                    format!("{}/", sanitize_for_display(&node.name)),
                 ),
                 None => ("  ", sanitize_for_display(&node.name)),
             };
-            let style = if row == position {
-                theme::accent()
+            let selected = row == position;
+            let style = if selected {
+                chrome::selected(theme::accent())
             } else if node.overflow.is_some() {
                 theme::dim()
             } else {
                 theme::text()
             };
             let indent = "  ".repeat(node.depth);
-            Line::from(Span::styled(format!("{indent}{glyph}{label}"), style))
+            Line::from(Span::styled(
+                format!("{}{indent}{glyph}{label}", chrome::marker(selected)),
+                style,
+            ))
         })
         .collect();
     let content = pane_content_rect(block.inner(area));
@@ -1298,7 +1239,7 @@ fn draw_explorer(frame: &mut Frame, app: &App, explorer: &ExplorerState, area: R
 
 /// Ce que le volet promet en pied, et qui n'a de sens qu'avec une lame à
 /// désigner — les touches sont celles de la task 4.
-const FORGE_FOOTER: &str = " ⏎ sheet · x cut · f full ";
+const FORGE_FOOTER: &str = " ⏎ sheet · x stop · f full ";
 
 /// Deux lignes par lame : la première la nomme, la seconde dit ce qu'elle
 /// brûle. Le main agent ouvre la liste sur le même patron, sans être
@@ -1670,86 +1611,89 @@ fn draw_spec(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Text::from(lines)), content);
 }
 
+/// Widest a question modal gets: past this a line of prose reads badly.
+const QUESTION_MAX_WIDTH: u16 = 64;
+
+/// A question that owns the keyboard: the question as the title, what each
+/// answer does in the body, the answers as hints in the bottom border — which
+/// never wraps away, however short the terminal.
+fn draw_question_modal(frame: &mut Frame, title: &str, body: &str, hints: &[chrome::Hint]) {
+    let full = frame.area();
+    if full.width < 20 || full.height < 3 {
+        chrome::draw_too_small(frame, "this question");
+        return;
+    }
+    let area = chrome::modal_area(full, body, QUESTION_MAX_WIDTH);
+    let inner = chrome::draw_frame(frame, chrome::frame_block(title, hints, area.width), area);
+    let body = truncate_for_modal(body, inner.width, inner.height, true);
+    frame.render_widget(
+        Paragraph::new(body)
+            .style(theme::text())
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 /// The `/restore` y/n confirmation. When the target is a pre-restore
 /// safety net (`files_only`), the modal must say so: the tree is rewound
 /// but the conversation is left untouched, and announcing anything else
 /// would be a lie.
 fn draw_restore_confirm_modal(frame: &mut Frame, files_only: bool) {
-    let area = centered_rect(60, 20, frame.area());
-    let title = if files_only {
-        format!(" {} restaurer le filet ? (y/n) ", theme::GATE_GLYPH)
+    let (title, body) = if files_only {
+        (
+            format!("{} Restore the pre-restore safety net?", theme::GATE_GLYPH),
+            "Safety net (pre-restore): FILES ONLY.\nThe work tree will be rewound; the conversation is left as is, and its deleted messages are unrecoverable.",
+        )
     } else {
-        format!(" {} restaurer le checkpoint ? (y/n) ", theme::GATE_GLYPH)
+        (
+            format!("{} Restore this checkpoint?", theme::GATE_GLYPH),
+            "The work tree and the conversation will be brought back to this checkpoint's state.",
+        )
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::title())
-        .title(title);
-    let body = if files_only {
-        "Safety net (pre-restore): FILES ONLY.
-The work tree will be rewound; the conversation is left as is, and its deleted messages are unrecoverable."
-    } else {
-        "The work tree and the conversation will be brought back to this checkpoint's state."
-    };
-    let paragraph = Paragraph::new(body).block(block).wrap(Wrap { trim: true });
-    frame.render_widget(Clear, area);
-    frame.render_widget(paragraph, area);
+    draw_question_modal(
+        frame,
+        &title,
+        body,
+        &[("y", "restore"), ("n/Esc", "cancel")],
+    );
 }
 
-/// La gate d'un stage de workflow. Trois issues nommées, parce qu'elles ne se
-/// valent pas : `n` **décide** un refus — journalisé, donc rejouable — là où
-/// Esc renonce à décider et laisse la porte ouverte.
+/// A workflow stage's gate. Three outcomes, because they differ: `n` decides
+/// a denial, which is logged and so replayed, while Esc leaves the gate open.
 fn draw_workflow_gate_modal(frame: &mut Frame, stage: &str) {
-    let area = centered_rect(60, 20, frame.area());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::title())
-        .title(format!(
-            " {} gate \"{}\" — approve? (y/n) ",
+    draw_question_modal(
+        frame,
+        &format!(
+            "{} gate \"{}\" — approve?",
             theme::GATE_GLYPH,
             sanitize_for_display(&stage.replace('\n', "␊"))
-        ));
-    let paragraph = Paragraph::new(
-        "y = approve   n = deny (the stage and everything downstream is cancelled)   Esc = leave the gate open",
-    )
-    .block(block)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(Clear, area);
-    frame.render_widget(paragraph, area);
+        ),
+        "Deny cancels this stage and every stage after it. Esc leaves the gate open to decide later.",
+        &[("y", "approve"), ("n", "deny"), ("Esc", "leave open")],
+    );
 }
 
-/// L'annulation d'une lame ou d'un agent : tout ce qui n'est pas un `y` franc
-/// la laisse tourner.
+/// Stopping a subagent or a workflow agent: anything but a plain `y` lets it
+/// run.
 fn draw_cancel_confirm_modal(frame: &mut Frame, label: &str) {
-    let area = centered_rect(60, 20, frame.area());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::title())
-        .title(format!(" {} cancel? (y/n) ", theme::SUBAGENT_GLYPH));
-    let paragraph = Paragraph::new(format!(
-        "{}\n\ny = cut   any other key = let it run",
-        sanitize_for_display(&label.replace('\n', "␊"))
-    ))
-    .block(block)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(Clear, area);
-    frame.render_widget(paragraph, area);
+    draw_question_modal(
+        frame,
+        &format!("{} Stop this agent?", theme::SUBAGENT_GLYPH),
+        &format!(
+            "{}\nAny other key keeps it running.",
+            sanitize_for_display(&label.replace('\n', "␊"))
+        ),
+        &[("y", "stop"), ("Esc", "keep running")],
+    );
 }
 
 fn draw_gate_modal(frame: &mut Frame) {
-    let area = centered_rect(60, 20, frame.area());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::title())
-        .title(format!(
-            " {} Gate — approve the SPEC? (y/n) ",
-            theme::GATE_GLYPH
-        ));
-    let paragraph = Paragraph::new("y = approve   n / Esc = deny")
-        .block(block)
-        .wrap(Wrap { trim: true });
-    frame.render_widget(Clear, area);
-    frame.render_widget(paragraph, area);
+    draw_question_modal(
+        frame,
+        &format!("{} Gate — approve the SPEC?", theme::GATE_GLYPH),
+        "Approving sends the SPEC to the agent to carry out.",
+        &[("y", "approve"), ("n/Esc", "deny")],
+    );
 }
 
 /// Anti-masquage : rend visible tout caractère qui pourrait cacher une
@@ -1800,7 +1744,7 @@ fn modal_wrapped_rows(text: &str, width: u16, trim: bool) -> usize {
 /// to `width * height` **cells** up front — the maximum ever paintable
 /// regardless of wrapping — so a pathologically long hostile string can't
 /// turn this into quadratic work.
-fn truncate_for_modal(text: &str, width: u16, height: u16, trim: bool) -> String {
+pub(crate) fn truncate_for_modal(text: &str, width: u16, height: u16, trim: bool) -> String {
     let width = width.max(1);
     let height = height.max(1);
     if modal_wrapped_rows(text, width, trim) <= height as usize {
@@ -1813,7 +1757,7 @@ fn truncate_for_modal(text: &str, width: u16, height: u16, trim: bool) -> String
     let fits = |cut: usize| -> bool {
         let hidden = total_chars - cut;
         let candidate = format!(
-            "{}… (+{hidden} car.)",
+            "{}… (+{hidden} chars)",
             chars[..cut].iter().collect::<String>()
         );
         modal_wrapped_rows(&candidate, width, trim) <= height as usize
@@ -1831,7 +1775,7 @@ fn truncate_for_modal(text: &str, width: u16, height: u16, trim: bool) -> String
     }
     let hidden = total_chars - lo;
     format!(
-        "{}… (+{hidden} car.)",
+        "{}… (+{hidden} chars)",
         chars[..lo].iter().collect::<String>()
     )
 }
@@ -1865,118 +1809,6 @@ fn prefix_within_cells(text: &str, cells: usize) -> Vec<char> {
 /// arrête de compter : une grappe emoji en aligne une poignée, une chaîne
 /// hostile en alignerait des millions.
 const MODAL_SCAN_CHARS_PER_CELL: usize = 8;
-
-/// The four answers plus the derived grant `s`/`a` would persist — an approver
-/// must be able to read what a session-wide or permanent grant would cover
-/// before pressing the key that writes it.
-fn approval_answers(approval: &ToolApprovalRequest, detail_open: bool) -> String {
-    let detail_key = if detail_open {
-        "Tab = hide the detail"
-    } else {
-        "Tab = detail"
-    };
-    if !approval.offers_grants() {
-        return format!(
-            "y = once · n / Esc = deny · {detail_key}\nEach connector write is confirmed on its own."
-        );
-    }
-    format!(
-        "y = once · n / Esc = deny · {detail_key}\ns = for the session · a = always: {}",
-        sanitize_for_display(&approval.grant_label())
-    )
-}
-
-fn draw_tool_approval_modal(
-    frame: &mut Frame,
-    approval: &ToolApprovalRequest,
-    detail: Option<&str>,
-) {
-    let area = match detail {
-        Some(_) => centered_rect(80, 60, frame.area()),
-        None => centered_rect(80, 40, frame.area()),
-    };
-    let tool_name = sanitize_for_display(&approval.tool_name);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_active())
-        .title(format!(
-            " {} tool confirmation — {} ({}) ",
-            theme::GATE_GLYPH,
-            tool_name,
-            if approval.offers_grants() {
-                "y/s/a/n"
-            } else {
-                "y/n"
-            }
-        ));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-
-    let mut head = String::new();
-    if let Some(prompt) = &approval.prompt {
-        head.push_str(&sanitize_for_display(prompt));
-        head.push('\n');
-    }
-    head.push_str(&approval_answers(approval, detail.is_some()));
-
-    let Some(detail) = detail else {
-        let body = truncate_for_modal(&head, inner.width, inner.height, true);
-        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: true }), inner);
-        return;
-    };
-
-    // The answers must never be the half that gets clipped: they get the rows
-    // they need up to half the modal, and the detail takes what is left.
-    let head_rows = modal_wrapped_rows(&head, inner.width, true)
-        .clamp(1, (inner.height / 2).max(1) as usize) as u16;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(head_rows), Constraint::Min(0)])
-        .split(inner);
-    frame.render_widget(
-        Paragraph::new(truncate_for_modal(
-            &head,
-            rows[0].width,
-            rows[0].height,
-            true,
-        ))
-        .wrap(Wrap { trim: true }),
-        rows[0],
-    );
-    let body = truncate_for_modal(
-        &sanitize_for_display(detail),
-        rows[1].width,
-        rows[1].height,
-        false,
-    );
-    frame.render_widget(
-        Paragraph::new(body)
-            .style(theme::dim())
-            .wrap(Wrap { trim: false }),
-        rows[1],
-    );
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
-}
 
 #[cfg(test)]
 mod tests {
@@ -2109,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_keeps_six_commands_and_follows_selection_to_the_last_one() {
+    fn palette_keeps_ten_commands_and_follows_selection_to_the_last_one() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
@@ -2127,9 +1959,9 @@ mod tests {
 
         assert_eq!(
             (0..24).filter(|&y| buffer[(4, y)].symbol() == "/").count(),
-            6
+            10
         );
-        assert!(content.contains("▸ /quit"), "{content}");
+        assert!(content.contains("▸ /help"), "{content}");
         assert!(!content.contains("/sdd"), "{content}");
         assert!(
             content.contains(&format!("{0}/{0}", app::COMMANDS.len())),
@@ -2137,7 +1969,7 @@ mod tests {
         );
         assert!(matches!(
             app.on_event(&key(KeyCode::Enter)),
-            app::Action::Quit
+            app::Action::Help
         ));
     }
 
@@ -3332,20 +3164,12 @@ mod tests {
         let content = buffer_as_string(terminal.backend().buffer());
 
         assert!(
-            content.contains("car.)"),
+            content.contains("chars)"),
             "an overflowing prompt must carry an explicit truncation marker, got:\n{content}"
         );
     }
 
-    fn render_approval_at(
-        tool_name: &str,
-        arguments: rmcp::model::JsonObject,
-        detail: bool,
-        size: (u16, u16),
-    ) -> String {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
+    fn approval_app(tool_name: &str, arguments: rmcp::model::JsonObject) -> App {
         let mut app = App::new(None);
         let msg = Message::assistant().with_action_required(
             "req-render".to_string(),
@@ -3358,24 +3182,32 @@ mod tests {
             app.tool_approval.is_some(),
             "test setup: modal must be open"
         );
-        if detail {
-            app.toggle_approval_detail();
-        }
-
-        let backend = TestBackend::new(size.0, size.1);
-        let mut terminal = Terminal::new(backend).expect("test backend terminal");
-        terminal
-            .draw(|f| draw(f, &app))
-            .expect("draw must succeed against a TestBackend");
-        buffer_as_string(terminal.backend().buffer())
+        app
     }
 
-    fn render_approval(
+    fn render_approval_at(
         tool_name: &str,
         arguments: rmcp::model::JsonObject,
-        detail: bool,
+        size: (u16, u16),
     ) -> String {
-        render_approval_at(tool_name, arguments, detail, (100, 30))
+        rendered(&approval_app(tool_name, arguments), size.0, size.1)
+    }
+
+    fn render_approval(tool_name: &str, arguments: rmcp::model::JsonObject) -> String {
+        render_approval_at(tool_name, arguments, (100, 30))
+    }
+
+    /// The dialog's own rows: from its top border to its bottom border.
+    fn approval_box(content: &str) -> String {
+        let rows: Vec<&str> = content.lines().collect();
+        let top = rows
+            .iter()
+            .position(|row| row.contains("Allow "))
+            .expect("the dialog title");
+        let bottom = (top + 1..rows.len())
+            .find(|&y| rows[y].contains('╰'))
+            .expect("the dialog bottom border");
+        rows[top..=bottom].join("\n")
     }
 
     #[test]
@@ -3384,7 +3216,6 @@ mod tests {
             let content = render_approval_at(
                 "shell",
                 rmcp::object!({ "command": "echo KAJI_PREVIEW_OK" }),
-                false,
                 size,
             );
             assert!(content.contains("KAJI_PREVIEW_OK"), "{size:?}:\n{content}");
@@ -3393,96 +3224,219 @@ mod tests {
         }
     }
 
-    /// An approver pressing `s` or `a` writes a permission list entry — the
-    /// modal has to show which one before the key is pressed, not after.
+    /// The answers are a visible list that says what each one grants, read
+    /// from the rule the core would store, before any key is pressed.
     #[test]
-    fn approval_modal_offers_four_answers_and_names_the_grant_they_would_write() {
+    fn approval_lists_every_answer_with_what_it_grants() {
         let content = render_approval(
             "shell",
             rmcp::object!({ "command": "cargo test -p kaji-cli" }),
-            false,
         );
         for expected in [
-            "(y/s/a/n)",
-            "y = once",
-            "n / Esc = deny",
-            "Tab = detail",
-            "s = for the session",
-            "a = always",
-            "cargo test *",
+            "Allow shell?",
+            "$ cargo test -p kaji-cli",
+            "y     Yes, this time",
+            "s     Yes, for this session: shell cargo test *",
+            "a     Yes, always, in every project (saved): shell cargo test *",
+            "n/Esc No",
+            "e     No, and tell the model why…",
+            "Esc deny",
         ] {
             assert!(
                 content.contains(expected),
-                "modal must show {expected:?}, got:\n{content}"
+                "dialog must show {expected:?}, got:\n{content}"
             );
         }
+        assert!(
+            !content.contains('▸'),
+            "no answer is preselected, got:\n{content}"
+        );
     }
 
     #[test]
-    fn the_detail_panel_shows_the_whole_shell_command() {
+    fn approval_shows_the_whole_shell_command_by_default() {
         let content = render_approval(
             "shell",
             rmcp::object!({ "command": "rm -rf /tmp/kaji-scratch" }),
-            true,
         );
         assert!(
-            content.contains("rm -rf /tmp/kaji-scratch"),
+            content.contains("$ rm -rf /tmp/kaji-scratch"),
             "got:\n{content}"
         );
-        assert!(
-            content.contains("Tab = hide the detail"),
-            "an open panel must advertise how to close it, got:\n{content}"
-        );
+        assert!(content.contains("Tab raw arguments"), "got:\n{content}");
     }
 
     #[test]
-    fn the_detail_panel_renders_an_edit_as_signed_lines() {
+    fn approval_shows_an_edit_as_a_diff_with_its_path_and_counts() {
         let content = render_approval(
             "developer__edit",
-            rmcp::object!({ "path": "a.rs", "before": "let a = 1;", "after": "let a = 2;" }),
-            true,
+            rmcp::object!({ "path": "a.rs", "before": "let a = 1;\nkeep", "after": "let a = 2;\nkeep" }),
+        );
+        assert!(
+            content.contains("edit a.rs · +1 −1 lines"),
+            "got:\n{content}"
         );
         assert!(content.contains("-let a = 1;"), "got:\n{content}");
         assert!(content.contains("+let a = 2;"), "got:\n{content}");
     }
 
+    #[test]
+    fn approval_names_the_process_an_input_goes_to() {
+        let mut app = App::new(None);
+        app.procs.rows =
+            vec![kaji::agents::platform_extensions::developer::process::ProcessSnapshot {
+            id: "p1".to_string(),
+            command: "python3 -i".to_string(),
+            pid: 4242,
+            status: kaji::agents::platform_extensions::developer::process::ProcessStatus::Running,
+            age: std::time::Duration::from_secs(3),
+            last_line: None,
+            exit_reported: false,
+        }];
+        let msg = Message::assistant().with_action_required(
+            "req-input".to_string(),
+            "process".to_string(),
+            rmcp::object!({ "action": "input", "id": "p1", "text": "import os\n" }),
+            None,
+        );
+        app.apply_agent_event(&AgentEvent::Message(msg));
+
+        let content = rendered(&app, 80, 24);
+        assert!(content.contains("Allow input to p1?"), "got:\n{content}");
+        assert!(
+            content.contains("background process p1: python3 -i · running"),
+            "got:\n{content}"
+        );
+        assert!(content.contains("stdin ← import os"), "got:\n{content}");
+        assert!(
+            content.contains("for this session: every process call"),
+            "got:\n{content}"
+        );
+    }
+
+    #[test]
+    fn approval_of_another_tool_pretty_prints_its_arguments() {
+        let content = render_approval("other__tool", rmcp::object!({ "depth": 3 }));
+        assert!(content.contains("\"depth\": 3"), "got:\n{content}");
+        assert!(
+            content.contains("Arguments of other__tool"),
+            "got:\n{content}"
+        );
+    }
+
     /// The panel carries the same anti-masquage contract as the prompt above
     /// it: a hostile command must not be able to hide half of itself behind a
-    /// control character, and an overlong one must say it was cut.
+    /// control character, and a command longer than the dialog says how much
+    /// is below.
     #[test]
-    fn the_detail_panel_sanitizes_and_marks_what_it_cannot_show() {
+    fn approval_sanitizes_the_call_and_marks_what_is_below() {
         let content = render_approval(
             "shell",
             rmcp::object!({ "command": "echo ok\t\u{200B}rm -rf /\u{202E}" }),
-            true,
         );
         assert!(content.contains('␉'), "got:\n{content}");
         assert!(content.contains("‹bidi›"), "got:\n{content}");
         assert!(!content.contains('\t'), "got:\n{content}");
 
-        let content = render_approval(
+        let mut app = approval_app(
             "shell",
             rmcp::object!({ "command": format!("rm -rf {}", "x".repeat(4000)) }),
-            true,
         );
+        let content = rendered(&app, 80, 24);
+        assert!(content.contains("more lines · PgDn"), "got:\n{content}");
+        assert!(content.contains("PgUp PgDn scroll"), "got:\n{content}");
         assert!(
-            content.contains("car.)"),
-            "a clipped detail must be marked, got:\n{content}"
+            content.contains("for this session: the rule shown above"),
+            "a rule too long for the list is written out with the call, got:\n{content}"
         );
+
+        app.approval_guard = std::time::Duration::ZERO;
+        for _ in 0..100 {
+            app.on_event(&key(KeyCode::PageDown));
+        }
+        let content = rendered(&app, 80, 24);
+        assert!(content.contains("lines above · PgUp"), "got:\n{content}");
+        assert!(!content.contains("more lines ·"), "got:\n{content}");
     }
 
-    /// Splitting the modal in two leaves the detail pane with zero rows on a
-    /// cramped terminal — it must degrade to showing nothing, never panic.
+    /// A terminal too small to show the call says so and how to leave; it
+    /// never panics.
     #[test]
-    fn the_detail_panel_survives_a_terminal_too_small_to_hold_it() {
-        for size in [(12u16, 4u16), (20, 6), (40, 10)] {
-            render_approval_at(
+    fn approval_on_a_terminal_too_small_to_hold_it_says_so() {
+        for size in [(12u16, 4u16), (20, 6), (40, 8)] {
+            let content = render_approval_at(
                 "developer__edit",
                 rmcp::object!({ "path": "a.rs", "before": "a", "after": "b" }),
-                true,
                 size,
             );
+            if size.0 >= 20 {
+                assert!(content.contains("too small"), "{size:?}:\n{content}");
+            }
         }
+    }
+
+    /// At every supported size the dialog keeps its title, every answer and
+    /// its key hints on screen, inside the terminal.
+    #[test]
+    fn approval_holds_at_60_80_and_120_columns() {
+        let cases: Vec<(&str, rmcp::model::JsonObject)> = vec![
+            (
+                "shell",
+                rmcp::object!({ "command": "cargo test -p kaji-cli -- --nocapture" }),
+            ),
+            (
+                "developer__edit",
+                rmcp::object!({ "path": "src/lib.rs", "before": "a\nb\nc", "after": "a\nB\nc\nd" }),
+            ),
+            (
+                "write",
+                rmcp::object!({ "path": "/nonexistent/kaji/new.txt", "content": "hello\nworld" }),
+            ),
+            (
+                "gitlab_write",
+                rmcp::object!({ "op": "resolve", "issue": 3 }),
+            ),
+        ];
+        for (width, height) in [(60u16, 20u16), (80, 24), (120, 40)] {
+            for (tool, arguments) in &cases {
+                let app = approval_app(tool, arguments.clone());
+                let content = rendered(&app, width, height);
+                let dialog = approval_box(&content);
+                for needle in ["Yes, this time", "No, and tell the model why", "Esc deny"] {
+                    assert!(
+                        dialog.contains(needle),
+                        "{tool} {width}x{height}: {needle} missing\n{content}"
+                    );
+                }
+                let grants = app.tool_approval.as_ref().unwrap().offers_grants();
+                assert_eq!(dialog.contains("Yes, always"), grants, "{tool}\n{content}");
+            }
+        }
+    }
+
+    /// The literal dialogs quoted in the change report.
+    #[test]
+    fn approval_screens_at_80_columns() {
+        let shell = approval_box(&render_approval_at(
+            "shell",
+            rmcp::object!({ "command": "cargo test -p kaji-cli -- --nocapture" }),
+            (80, 24),
+        ));
+        let edit = approval_box(&render_approval_at(
+            "developer__edit",
+            rmcp::object!({
+                "path": "src/lib.rs",
+                "before": "fn answer() -> u32 {\n    41\n}",
+                "after": "fn answer() -> u32 {\n    42\n}"
+            }),
+            (80, 24),
+        ));
+        println!("SHELL-80\n{shell}\nEDIT-80\n{edit}");
+        assert!(
+            shell.contains("$ cargo test -p kaji-cli -- --nocapture"),
+            "{shell}"
+        );
+        assert!(edit.contains("+    42"), "{edit}");
     }
 
     /// The mode badge moved to the status bar with task 15 — the header must
@@ -3649,7 +3603,7 @@ mod tests {
                 "{} lignes pour six",
                 modal_wrapped_rows(&clipped, 40, true)
             );
-            assert!(clipped.contains("car.)"), "la coupe se dit : {clipped:?}");
+            assert!(clipped.contains("chars)"), "la coupe se dit : {clipped:?}");
         }
     }
 
@@ -3770,8 +3724,7 @@ mod tests {
 │      test result: FAILED. 3 passed; 1 failed                             │
 │  p3   stopped     2m05s  python3 -m http.server 8000                     │
 │      (no output yet)                                                     │
-│↑↓ select · Enter output · x stop · Esc close                             │
-╰──────────────────────────────────────────────────────────────────────────╯";
+╰ ↑↓ select · Enter output · x stop · Esc close ───────────────────────────╯";
 
     const PROCESS_TAIL_80: &str = "\
 ╭ p1 · running · npm run dev -- --host 127.0.0.1 --port 5173 ──────────────╮
@@ -3782,7 +3735,7 @@ mod tests {
 │                                                                          │
 │                                                                          │
 │                                                                          │
-│stop p1? y: TERM then KILL · other key: keep it                           │";
+│                                                                          │";
 
     #[test]
     fn the_process_list_and_tail_at_80_columns() {
@@ -3812,11 +3765,11 @@ mod tests {
         let tail = overlay_rows(&screen).join("\n");
         assert_eq!(tail, PROCESS_TAIL_80, "got:\n{screen}");
         assert!(
-            screen
-                .lines()
-                .nth(10)
-                .is_some_and(|row| row.trim_end().ends_with("──╯")),
-            "the bottom border, its corner under a wide glyph of the layout: {screen}"
+            screen.lines().nth(10).is_some_and(|row| {
+                row.contains(" stop p1? y: TERM then KILL · other key: keep it ─")
+                    && row.trim_end().ends_with("──╯")
+            }),
+            "the question sits in the bottom border, like every footer: {screen}"
         );
     }
 
@@ -4014,16 +3967,16 @@ mod tests {
         app.complete_viewer_load();
 
         let content = rendered(&app, 120, 20);
-        assert!(content.contains("▸ src"), "dossier replié, got:\n{content}");
+        assert!(content.contains("+ src"), "dossier replié, got:\n{content}");
         assert!(content.contains(". dotfiles · a attach"), "got:\n{content}");
 
         let row = content
             .lines()
-            .find(|line| line.contains("▸ src"))
+            .find(|line| line.contains("+ src"))
             .expect("ligne de l'arbre");
         let tree = row
             .chars()
-            .position(|c| c == '▸')
+            .position(|c| c == '+')
             .expect("glyphe de dossier");
         let file = row
             .split_once("hello")
@@ -4086,7 +4039,7 @@ mod tests {
             "✓",
             "done",
             "7s",
-            "x cut · f full",
+            "x stop · f full",
         ] {
             assert!(
                 content.contains(expected),
@@ -4483,12 +4436,12 @@ mod tests {
         app.toggle_explorer();
 
         let wide = rendered(&app, 120, 12);
-        assert!(wide.contains("▸ src"), "got:\n{wide}");
+        assert!(wide.contains("+ src"), "got:\n{wide}");
         assert!(wide.contains("SPEC"), "got:\n{wide}");
 
         let narrow = rendered(&app, 50, 12);
         assert!(
-            !narrow.contains("▸ src"),
+            !narrow.contains("+ src"),
             "l'explorateur cède en premier, got:\n{narrow}"
         );
         assert!(narrow.contains("SPEC"), "got:\n{narrow}");
@@ -4540,11 +4493,80 @@ mod tests {
         app.explorer.as_mut().unwrap().toggle_selected();
 
         let content = rendered(&app, 120, 20);
-        assert!(content.contains("▾ src"), "got:\n{content}");
+        assert!(content.contains("- src/"), "got:\n{content}");
         assert!(
             content.contains("    main.rs"),
             "indentation 2 col, got:\n{content}"
         );
+    }
+
+    fn explorer_terminal(app: &App) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+    }
+
+    fn explorer_app() -> (App, tempfile::TempDir) {
+        let (mut app, dir) = app_on_a_project("README.md", "x");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        app.toggle_explorer();
+        (app, dir)
+    }
+
+    /// The cursor row of the explorer must read without colour: a marker in
+    /// the text and reverse video on the row.
+    #[test]
+    fn the_explorer_cursor_is_a_marker_and_reverse_video_not_a_colour() {
+        let (app, _dir) = explorer_app();
+        let terminal = explorer_terminal(&app);
+        let buffer = terminal.backend().buffer();
+        let content = buffer_as_string(buffer);
+
+        let cursor_rows: Vec<&str> = content.lines().filter(|row| row.contains("▸ ")).collect();
+        assert_eq!(cursor_rows.len(), 1, "one cursor row, got:\n{content}");
+        assert!(cursor_rows[0].contains("src/"), "got:\n{content}");
+        let y = content
+            .lines()
+            .position(|row| row.contains("▸ "))
+            .expect("cursor row") as u16;
+        let x = (0..buffer.area.width)
+            .find(|x| buffer[(*x, y)].symbol() == "▸")
+            .expect("marker cell");
+        assert!(
+            buffer[(x, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED),
+            "the cursor row is drawn in reverse video"
+        );
+        assert!(content.contains("+ src/"), "collapsed directory: {content}");
+    }
+
+    /// `NO_COLOR`: not one cell keeps a colour, and the explorer cursor still
+    /// reads through its marker and reverse video.
+    #[test]
+    fn no_color_paints_nothing_and_keeps_the_cursor_readable() {
+        let _theme = theme::test_guard();
+        theme::set_active("gruvbox").expect("built-in theme");
+        theme::set_no_color(true);
+        let (app, _dir) = explorer_app();
+
+        let terminal = explorer_terminal(&app);
+        let buffer = terminal.backend().buffer();
+
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                assert_eq!(
+                    (cell.fg, cell.bg),
+                    (ratatui::style::Color::Reset, ratatui::style::Color::Reset),
+                    "cell ({x},{y}) {:?} keeps a colour",
+                    cell.symbol()
+                );
+            }
+        }
+        let content = buffer_as_string(buffer);
+        assert!(content.contains("▸ "), "got:\n{content}");
     }
 
     /// The chat block's own top-left corner, which is what tells a folded chat
@@ -4665,7 +4687,7 @@ mod tests {
             column_of(row, theme::EXPLORER_GLYPH) < column_of(row, theme::VIEWER_GLYPH),
             "arbre à gauche, lecteur à droite : {row:?}"
         );
-        assert!(content.contains("▸ src"), "got:\n{content}");
+        assert!(content.contains("+ src"), "got:\n{content}");
     }
 
     #[test]
@@ -4853,8 +4875,8 @@ mod tests {
         assert_eq!(between_borders(rows[1]), "", "got:\n{content}");
         assert_eq!(
             column_of(rows[2], "f01.txt"),
-            4,
-            "bordure + marge + glyphe de fichier, got:\n{content}"
+            6,
+            "border, margin, cursor marker, file glyph, got:\n{content}"
         );
         assert!(content.contains("f08.txt"), "8 entrées, got:\n{content}");
         assert!(!content.contains("f09.txt"), "got:\n{content}");
@@ -4876,5 +4898,170 @@ mod tests {
                 "barre d'état @ {height}, got:\n{content}"
             );
         }
+    }
+
+    fn rendered_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn type_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_event(&key(KeyCode::Char(c)));
+        }
+    }
+
+    type OverlaySetup = fn(&mut App);
+
+    /// Every overlay and modal this module draws, with whether it shows a
+    /// list whose selection must be marked.
+    fn overlay_setups() -> Vec<(&'static str, OverlaySetup, bool)> {
+        vec![
+            ("palette", |app| type_keys(app, "/"), true),
+            ("mentions", |app| type_keys(app, "@R"), true),
+            (
+                "arguments",
+                |app| {
+                    type_keys(app, "/cost ");
+                    app.on_event(&key(KeyCode::Tab));
+                },
+                false,
+            ),
+            ("finder", |app| app.open_finder(), true),
+            ("theme picker", |app| app.open_theme_picker(), true),
+            (
+                "editor picker",
+                |app| {
+                    app.editors = crate::tui::editors::EditorState {
+                        detected: crate::tui::editors::EDITORS
+                            .iter()
+                            .filter(|spec| matches!(spec.id, "nvim" | "emacs"))
+                            .collect(),
+                        ..Default::default()
+                    };
+                    app.open_editor_picker();
+                },
+                true,
+            ),
+            (
+                "process list",
+                |app| {
+                    app.procs.apply_snapshot(sample_processes());
+                    app.open_procs();
+                },
+                true,
+            ),
+            (
+                "restore",
+                |app| app.open_restore_confirm("cp-1".to_string(), true),
+                false,
+            ),
+            ("SPEC gate", |app| app.gate_open = true, false),
+            (
+                "stop agent",
+                |app| app.pending_forge_cancel = Some("lame-1".to_string()),
+                false,
+            ),
+            (
+                "stop workflow agent",
+                |app| {
+                    app.pending_workflow_cancel =
+                        Some(("collect".to_string(), "scanner".to_string()))
+                },
+                false,
+            ),
+            (
+                "workflow gate",
+                |app| app.pending_workflow_gate = Some("deploy".to_string()),
+                false,
+            ),
+        ]
+    }
+
+    /// The shared chrome, everywhere and at every supported size: a rounded
+    /// frame, the key hints in its bottom border ending on `Esc`, and the
+    /// selection marked by `▸` drawn in reverse video.
+    #[test]
+    fn every_overlay_wears_the_shared_chrome_at_60_80_and_120_columns() {
+        let _theme = theme::test_guard();
+        for (width, height) in [(60u16, 20u16), (80, 24), (120, 40)] {
+            for (name, setup, has_selection) in overlay_setups() {
+                let (mut app, _dir) = app_on_a_project("README.md", "x");
+                setup(&mut app);
+                let buffer = rendered_buffer(&app, width, height);
+                let content = buffer_as_string(&buffer);
+                let at = format!("{name} {width}x{height}");
+
+                assert!(content.contains('╭'), "{at}: rounded frame\n{content}");
+                let footer = content
+                    .lines()
+                    .filter_map(|row| {
+                        let (_, from_corner) = row.split_once('╰')?;
+                        let (border, _) = from_corner.split_once('╯')?;
+                        Some(format!("╰{border}"))
+                    })
+                    .find(|border| border.contains("Esc"));
+                let footer =
+                    footer.unwrap_or_else(|| panic!("{at}: hints in the bottom border\n{content}"));
+                let hints = footer.trim_start_matches('╰').trim_end_matches('─').trim();
+                assert!(
+                    hints.ends_with("Esc close")
+                        || hints.ends_with("Esc cancel")
+                        || hints.ends_with("Esc keep running")
+                        || hints.ends_with("Esc leave open")
+                        || hints.ends_with("n/Esc deny")
+                        || hints.ends_with("n/Esc cancel"),
+                    "{at}: Esc comes last, got {hints:?}"
+                );
+
+                if has_selection {
+                    let marked = (0..buffer.area.height).any(|y| {
+                        (0..buffer.area.width).any(|x| {
+                            let cell = &buffer[(x, y)];
+                            cell.symbol() == "▸"
+                                && cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+                        })
+                    });
+                    assert!(marked, "{at}: ▸ in reverse video\n{content}");
+                }
+            }
+        }
+    }
+
+    /// An overlay that cannot be drawn still owns the keyboard: the screen
+    /// has to say so, and how to leave.
+    #[test]
+    fn an_overlay_too_small_to_draw_says_so_instead_of_hiding() {
+        for (name, setup, _) in overlay_setups() {
+            if !matches!(
+                name,
+                "finder" | "theme picker" | "editor picker" | "process list"
+            ) {
+                continue;
+            }
+            let (mut app, _dir) = app_on_a_project("README.md", "x");
+            setup(&mut app);
+            let content = rendered(&app, 40, 3);
+            assert!(
+                content.contains("Terminal too small · Esc close"),
+                "{name}:\n{content}"
+            );
+        }
+    }
+
+    /// `x` stops, in every footer and question that offers it.
+    #[test]
+    fn x_and_y_say_stop_wherever_they_stop_something() {
+        let (mut app, _dir) = app_on_a_project("README.md", "x");
+        app.pending_forge_cancel = Some("lame-1".to_string());
+        let content = rendered(&app, 80, 24);
+        assert!(content.contains("y stop"), "{content}");
+        for word in ["cut", "cancel?"] {
+            assert!(!content.contains(word), "{word}: {content}");
+        }
+        assert!(!FORGE_FOOTER.contains("cut"), "{FORGE_FOOTER}");
+        assert!(FORGE_FOOTER.contains("x stop"), "{FORGE_FOOTER}");
     }
 }

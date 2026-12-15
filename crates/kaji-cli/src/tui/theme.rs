@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use ratatui::style::{Color, Modifier, Style};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Rôles sémantiques d'un thème — les fonctions de style ci-dessous ne
 /// connaissent que ces rôles, jamais une couleur littérale.
@@ -110,9 +110,42 @@ pub static THEMES: [Palette; 6] = [
 ];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static NO_COLOR: AtomicBool = AtomicBool::new(false);
+
+/// What `NO_COLOR` gets: every role resolves to the terminal's own colours, so
+/// only words, markers and text attributes (bold, reverse) carry meaning.
+static PLAIN: Palette = Palette {
+    name: "no-color",
+    text: Color::Reset,
+    muted: Color::Reset,
+    user: Color::Reset,
+    user_bg: Color::Reset,
+    gold: Color::Reset,
+    accent: Color::Reset,
+    border_inactive: Color::Reset,
+    code_bg: Color::Reset,
+    chart_alt: Color::Reset,
+};
 
 pub fn active() -> &'static Palette {
-    &THEMES[active_index()]
+    if no_color() {
+        &PLAIN
+    } else {
+        &THEMES[active_index()]
+    }
+}
+
+/// <https://no-color.org>: set and not empty.
+pub fn no_color_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
+pub fn set_no_color(enabled: bool) {
+    NO_COLOR.store(enabled, Ordering::Relaxed);
+}
+
+pub fn no_color() -> bool {
+    NO_COLOR.load(Ordering::Relaxed)
 }
 
 pub fn active_index() -> usize {
@@ -198,12 +231,14 @@ pub fn chart_alt_color() -> Color {
 pub struct ThemeGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: usize,
+    previous_no_color: bool,
 }
 
 #[cfg(test)]
 impl Drop for ThemeGuard {
     fn drop(&mut self) {
         ACTIVE.store(self.previous, Ordering::Relaxed);
+        NO_COLOR.store(self.previous_no_color, Ordering::Relaxed);
     }
 }
 
@@ -214,6 +249,7 @@ pub fn test_guard() -> ThemeGuard {
     ThemeGuard {
         _lock: lock,
         previous: ACTIVE.load(Ordering::Relaxed),
+        previous_no_color: NO_COLOR.load(Ordering::Relaxed),
     }
 }
 
@@ -549,6 +585,36 @@ mod tests {
         assert_eq!(resolve_theme(None, Some("gruvbox")), "gruvbox");
         assert_eq!(resolve_theme(None, None), "zen");
         assert_eq!(resolve_theme(Some("MONO"), None), "mono");
+    }
+
+    #[test]
+    fn no_color_is_requested_by_any_non_empty_value() {
+        use std::ffi::OsStr;
+        assert!(no_color_requested(Some(OsStr::new("1"))));
+        assert!(no_color_requested(Some(OsStr::new("0"))));
+        assert!(!no_color_requested(Some(OsStr::new(""))));
+        assert!(!no_color_requested(None));
+    }
+
+    #[test]
+    fn no_color_resolves_every_style_to_the_terminal_default() {
+        let _guard = test_guard();
+        set_active("nord").expect("built-in theme");
+        set_no_color(true);
+        for style in [
+            text(),
+            dim(),
+            accent(),
+            title(),
+            gold(),
+            success(),
+            code_inline(),
+        ] {
+            assert_eq!(style.fg, Some(Color::Reset), "{style:?}");
+            assert!(matches!(style.bg, None | Some(Color::Reset)), "{style:?}");
+        }
+        set_no_color(false);
+        assert_eq!(text().fg, Some(Color::Rgb(216, 222, 233)));
     }
 
     #[test]

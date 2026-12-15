@@ -1,0 +1,509 @@
+//! The tool approval dialog: the call itself (command, diff or arguments) in
+//! full and scrollable, then the answers as a visible list saying what each
+//! one grants. Presentation and input only: every answer maps to the same
+//! [`Permission`] the single-letter keys always sent, and the grant it writes
+//! is derived by the core ([`ToolApprovalRequest::grant_label`]).
+
+use crate::tui::app::{App, ToolApprovalRequest};
+use crate::tui::chrome::{self, Hint};
+use crate::tui::ui::{sanitize_for_display, truncate_for_modal};
+use crate::tui::{app, gitstatus, procs, theme};
+use kaji::permission::grants::is_shell_tool;
+use kaji::permission::Permission;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::Frame;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+/// Keys arriving this soon after the dialog appears were typed for the
+/// composer, not read as an answer.
+pub const TYPE_THROUGH_GUARD: Duration = Duration::from_millis(400);
+
+const MAX_WIDTH: u16 = 100;
+/// Smallest dialog that still shows a line of the call above the answers.
+const MIN_WIDTH: u16 = 30;
+const SCROLL_PAGE: usize = 10;
+/// Rows the warning and the context may take: the call and the answers come
+/// first, and a longer warning ends on an explicit `(+N chars)` marker.
+const MAX_CONTEXT_ROWS: u16 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Once,
+    Session,
+    Always,
+    Deny,
+    DenyAndExplain,
+}
+
+impl Choice {
+    pub fn permission(self) -> Permission {
+        match self {
+            Choice::Once => Permission::AllowOnce,
+            Choice::Session => Permission::AllowSession,
+            Choice::Always => Permission::AlwaysAllow,
+            Choice::Deny | Choice::DenyAndExplain => Permission::DenyOnce,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Choice::Once => "y",
+            Choice::Session => "s",
+            Choice::Always => "a",
+            Choice::Deny => "n/Esc",
+            Choice::DenyAndExplain => "e",
+        }
+    }
+
+    pub fn allows(self) -> bool {
+        matches!(self, Choice::Once | Choice::Session | Choice::Always)
+    }
+}
+
+/// The answers on offer, in list order. A connector write is confirmed call
+/// by call: the core grants nothing for `s`/`a` there, so they are not offered.
+pub fn choices(request: &ToolApprovalRequest) -> Vec<Choice> {
+    if request.offers_grants() {
+        vec![
+            Choice::Once,
+            Choice::Session,
+            Choice::Always,
+            Choice::Deny,
+            Choice::DenyAndExplain,
+        ]
+    } else {
+        vec![Choice::Once, Choice::Deny, Choice::DenyAndExplain]
+    }
+}
+
+/// What a grant covers, worded from the rule the core would store.
+fn grant_scope(request: &ToolApprovalRequest) -> String {
+    let grant = sanitize_for_display(&request.grant_label());
+    if grant.starts_with("every ") {
+        grant
+    } else {
+        format!("{} {grant}", sanitize_for_display(&request.tool_name))
+    }
+}
+
+/// A rule longer than this is written out in full under the call rather than
+/// inside two answers, where it would push the list off screen.
+const SCOPE_INLINE_MAX_CELLS: usize = 48;
+
+fn scope_inline(request: &ToolApprovalRequest) -> Option<String> {
+    let scope = grant_scope(request);
+    (gitstatus::display_width(&scope) <= SCOPE_INLINE_MAX_CELLS).then_some(scope)
+}
+
+pub fn choice_label(choice: Choice, request: &ToolApprovalRequest) -> String {
+    let scope = || scope_inline(request).unwrap_or_else(|| "the rule shown above".to_string());
+    match choice {
+        Choice::Once => "Yes, this time".to_string(),
+        Choice::Session => format!("Yes, for this session: {}", scope()),
+        Choice::Always => format!("Yes, always, in every project (saved): {}", scope()),
+        Choice::Deny => "No".to_string(),
+        Choice::DenyAndExplain => "No, and tell the model why…".to_string(),
+    }
+}
+
+/// Dialog state that lives as long as the approval on screen.
+#[derive(Debug)]
+pub struct ApprovalUi {
+    /// Tab: the raw arguments instead of the command or diff.
+    pub raw: bool,
+    /// The highlighted answer. `None` until ↑↓ moves: Enter answers nothing
+    /// before a choice is highlighted.
+    pub choice: Option<usize>,
+    pub scroll: usize,
+    pub opened: Option<Instant>,
+    /// Written by the draw: how far the body can scroll.
+    pub max_scroll: Cell<usize>,
+    /// Written by the draw: false when the terminal was too small to show the
+    /// call, which then cannot be approved.
+    pub shown_in_full: Cell<bool>,
+}
+
+impl Default for ApprovalUi {
+    fn default() -> Self {
+        Self {
+            raw: false,
+            choice: None,
+            scroll: 0,
+            opened: None,
+            max_scroll: Cell::new(0),
+            shown_in_full: Cell::new(true),
+        }
+    }
+}
+
+impl ApprovalUi {
+    pub fn opened_now() -> Self {
+        Self {
+            opened: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    pub fn within_guard(&self, guard: Duration) -> bool {
+        self.opened.is_some_and(|at| at.elapsed() < guard)
+    }
+
+    pub fn move_choice(&mut self, count: usize, down: bool) {
+        if count == 0 {
+            return;
+        }
+        self.choice = Some(match (self.choice, down) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(i), true) => (i + 1) % count,
+            (Some(i), false) => (i + count - 1) % count,
+        });
+    }
+
+    pub fn scroll_by(&mut self, rows: isize) {
+        let max = self.max_scroll.get();
+        self.scroll = self.scroll.min(max).saturating_add_signed(rows).min(max);
+    }
+
+    pub fn page(down: bool) -> isize {
+        if down {
+            SCROLL_PAGE as isize
+        } else {
+            -(SCROLL_PAGE as isize)
+        }
+    }
+}
+
+fn argument<'a>(request: &'a ToolApprovalRequest, key: &str) -> Option<&'a str> {
+    request.arguments.get(key)?.as_str()
+}
+
+fn base_name(request: &ToolApprovalRequest) -> &str {
+    request
+        .tool_name
+        .strip_prefix("developer__")
+        .unwrap_or(&request.tool_name)
+}
+
+fn is_process_input(request: &ToolApprovalRequest) -> bool {
+    base_name(request) == "process" && argument(request, "action") == Some("input")
+}
+
+fn diff_counts(detail: &str) -> (usize, usize) {
+    detail
+        .lines()
+        .fold((0, 0), |(added, removed), line| match line.chars().next() {
+            Some('+') => (added + 1, removed),
+            Some('-') => (added, removed + 1),
+            _ => (added, removed),
+        })
+}
+
+/// The dialog's title: what is being allowed.
+pub fn title(request: &ToolApprovalRequest) -> String {
+    let what = if is_process_input(request) {
+        format!(
+            "input to {}",
+            argument(request, "id").map_or("a process".to_string(), sanitize_for_display)
+        )
+    } else {
+        sanitize_for_display(&request.tool_name)
+    };
+    format!("{} Allow {what}?", theme::GATE_GLYPH)
+}
+
+/// The lines above the call: where it runs, which process it reaches, how big
+/// the change is, and the core's own warning when there is one.
+pub fn context_lines(app: &App, request: &ToolApprovalRequest, detail: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(prompt) = &request.prompt {
+        lines.push(format!("⚠ Warning: {}", sanitize_for_display(prompt)));
+    }
+    let mode = format!("mode {}", app::kaji_mode_badge(app.kaji_mode));
+    let place = sanitize_for_display(&app.working_dir().display().to_string());
+    let base = base_name(request);
+    if is_process_input(request) {
+        let id = argument(request, "id").unwrap_or("?");
+        let target = app.procs.rows.iter().find(|row| row.id == id).map_or_else(
+            || "not in the process list".to_string(),
+            |row| {
+                format!(
+                    "{} · {}",
+                    sanitize_for_display(&row.command.replace('\n', "␊")),
+                    procs::state_label(row.status)
+                )
+            },
+        );
+        lines.push(format!(
+            "Writes to the standard input of background process {}: {target}",
+            sanitize_for_display(id)
+        ));
+    } else if is_shell_tool(&request.tool_name) {
+        lines.push(format!("Runs in {place} · {mode}"));
+    } else if base == "edit" || base == "write" {
+        let path = argument(request, "path").map_or("?".to_string(), sanitize_for_display);
+        let change = if detail.starts_with("new file ") {
+            "new file".to_string()
+        } else {
+            let (added, removed) = diff_counts(detail);
+            format!("+{added} −{removed} lines")
+        };
+        lines.push(format!("{base} {path} · {change} · {mode}"));
+    } else {
+        lines.push(format!(
+            "Arguments of {} · {mode}",
+            sanitize_for_display(&request.tool_name)
+        ));
+    }
+    lines
+}
+
+/// The call itself, as the approver reads it.
+pub fn body_text(app: &App, request: &ToolApprovalRequest, detail: &str) -> String {
+    let call = if app.approval_ui.raw {
+        sanitize_for_display(&request.raw_arguments())
+    } else if is_process_input(request) {
+        let text = argument(request, "text").map_or(String::new(), sanitize_for_display);
+        format!("stdin ← {text}")
+    } else if is_shell_tool(&request.tool_name) && argument(request, "command").is_some() {
+        format!("$ {}", sanitize_for_display(detail))
+    } else {
+        sanitize_for_display(detail)
+    };
+    if request.offers_grants() && scope_inline(request).is_none() {
+        format!(
+            "{call}\n\nA grant for this session or always covers: {}",
+            grant_scope(request)
+        )
+    } else {
+        call
+    }
+}
+
+fn hints(raw: bool, scrollable: bool) -> Vec<Hint<'static>> {
+    let mut hints = vec![("↑↓", "select"), ("Enter", "confirm")];
+    if scrollable {
+        hints.push(("PgUp PgDn", "scroll"));
+    }
+    hints.push(("Tab", if raw { "the call" } else { "raw arguments" }));
+    hints.push(("Esc", "deny"));
+    hints
+}
+
+fn choice_lines(app: &App, request: &ToolApprovalRequest) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = choices(request)
+        .into_iter()
+        .enumerate()
+        .map(|(index, choice)| {
+            chrome::list_row(
+                app.approval_ui.choice == Some(index),
+                vec![
+                    Span::styled(format!("{:<6}", choice.key()), theme::accent()),
+                    Span::styled(choice_label(choice, request), theme::text()),
+                ],
+            )
+        })
+        .collect();
+    if !request.offers_grants() {
+        lines.push(Line::from(Span::styled(
+            "Each connector write is confirmed on its own.",
+            theme::dim(),
+        )));
+    }
+    lines
+}
+
+fn rows_of(text: &Text, width: u16, trim: bool) -> u16 {
+    let rows = Paragraph::new(text.clone())
+        .wrap(Wrap { trim })
+        .line_count(width.max(1));
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+pub fn draw(frame: &mut Frame, app: &App, request: &ToolApprovalRequest) {
+    let full = frame.area();
+    let detail = app.approval_detail.clone().unwrap_or_default();
+    let width = full.width.saturating_sub(2).min(MAX_WIDTH);
+    let inner_width = width.saturating_sub(2);
+
+    let context = Text::from(truncate_for_modal(
+        &context_lines(app, request, &detail).join("\n"),
+        inner_width,
+        MAX_CONTEXT_ROWS,
+        true,
+    ))
+    .style(theme::dim());
+    let body = Text::from(body_text(app, request, &detail)).style(theme::text());
+    let answers = Text::from(choice_lines(app, request));
+    let context_rows = rows_of(&context, inner_width, true);
+    let body_rows = rows_of(&body, inner_width, false);
+    let answer_rows = rows_of(&answers, inner_width, true);
+
+    let fixed = 2 + context_rows + 1 + answer_rows;
+    let body_room = full.height.saturating_sub(fixed);
+    let overflow = body_rows > body_room;
+    if width < MIN_WIDTH || body_room == 0 || (overflow && body_room < 2) {
+        app.approval_ui.shown_in_full.set(false);
+        chrome::draw_notice(
+            frame,
+            &format!(
+                "Terminal too small to show the call · {} · enlarge it, or n/Esc deny",
+                title(request)
+            ),
+        );
+        return;
+    }
+    app.approval_ui.shown_in_full.set(true);
+    let body_view = if overflow { body_room - 1 } else { body_rows };
+    let max_scroll = usize::from(body_rows.saturating_sub(body_view));
+    app.approval_ui.max_scroll.set(max_scroll);
+    let first = app.approval_ui.scroll.min(max_scroll);
+
+    let height = fixed + body_view + u16::from(overflow);
+    let area = chrome::centered(full, width, height);
+    let block = chrome::frame_block(
+        &title(request),
+        &hints(app.approval_ui.raw, overflow),
+        width,
+    );
+    let inner = chrome::draw_frame(frame, block, area);
+
+    let mut y = inner.y;
+    let mut place = |rows: u16| {
+        let rect = Rect {
+            x: inner.x,
+            y,
+            width: inner.width,
+            height: rows.min(inner.bottom().saturating_sub(y)),
+        };
+        y = y.saturating_add(rows);
+        rect
+    };
+    frame.render_widget(
+        Paragraph::new(context).wrap(Wrap { trim: true }),
+        place(context_rows),
+    );
+    frame.render_widget(
+        Paragraph::new(body)
+            .wrap(Wrap { trim: false })
+            .scroll((u16::try_from(first).unwrap_or(u16::MAX), 0)),
+        place(body_view),
+    );
+    if overflow {
+        let below = max_scroll - first;
+        let marker = if below > 0 {
+            format!("↓ {below} more lines · PgDn")
+        } else {
+            format!("↑ {first} lines above · PgUp")
+        };
+        frame.render_widget(
+            Paragraph::new(gitstatus::truncate_cells(&marker, usize::from(inner.width)))
+                .style(chrome::selected(theme::dim())),
+            place(1),
+        );
+    }
+    place(1);
+    frame.render_widget(
+        Paragraph::new(answers).wrap(Wrap { trim: true }),
+        place(answer_rows),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaji::permission::grants::derive_grant_spec;
+    use rmcp::model::JsonObject;
+    use rmcp::object;
+
+    fn request(tool_name: &str, arguments: JsonObject) -> ToolApprovalRequest {
+        ToolApprovalRequest {
+            id: "r".to_string(),
+            tool_name: tool_name.to_string(),
+            arguments,
+            prompt: None,
+        }
+    }
+
+    /// The `Permission` each answer sends is the one its letter sent before
+    /// the list: the core derives the grant from it and the call alone
+    /// (`apply_grant_decision`), so the recorded grant is unchanged.
+    #[test]
+    fn each_choice_sends_the_permission_its_letter_sent() {
+        let table = [
+            (Choice::Once, "y", Permission::AllowOnce),
+            (Choice::Session, "s", Permission::AllowSession),
+            (Choice::Always, "a", Permission::AlwaysAllow),
+            (Choice::Deny, "n/Esc", Permission::DenyOnce),
+            (Choice::DenyAndExplain, "e", Permission::DenyOnce),
+        ];
+        for (choice, key, permission) in table {
+            assert_eq!(choice.key(), key);
+            assert_eq!(choice.permission(), permission, "{choice:?}");
+            assert_eq!(
+                choice.allows(),
+                matches!(
+                    permission,
+                    Permission::AllowOnce | Permission::AllowSession | Permission::AlwaysAllow
+                )
+            );
+        }
+    }
+
+    /// What the dialog says a grant covers is, byte for byte, the rule the
+    /// core stores for that call.
+    #[test]
+    fn the_scope_shown_is_the_rule_the_core_stores() {
+        let cases = [
+            ("shell", object!({ "command": "cargo test -p kaji-cli" })),
+            ("developer__shell", object!({ "command": "git status" })),
+            (
+                "developer__edit",
+                object!({ "path": "src/a.rs", "before": "a", "after": "b" }),
+            ),
+            ("write", object!({ "path": "notes.md", "content": "x" })),
+            (
+                "process",
+                object!({ "action": "input", "id": "p1", "text": "q\n" }),
+            ),
+        ];
+        for (tool, arguments) in cases {
+            let request = request(tool, arguments.clone());
+            let stored = derive_grant_spec(tool, Some(&arguments))
+                .map(|spec| spec.to_string())
+                .unwrap_or_else(|| format!("every {tool} call"));
+            assert_eq!(request.grant_label(), stored, "{tool}");
+            for choice in [Choice::Session, Choice::Always] {
+                let label = choice_label(choice, &request);
+                assert!(
+                    label.ends_with(&stored),
+                    "{tool}: {label:?} must end on {stored:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_connector_write_offers_no_grant() {
+        let request = request("gitlab_write", object!({ "op": "resolve" }));
+        if request.offers_grants() {
+            return;
+        }
+        assert_eq!(
+            choices(&request),
+            vec![Choice::Once, Choice::Deny, Choice::DenyAndExplain]
+        );
+    }
+
+    #[test]
+    fn the_guard_holds_for_its_whole_window_only() {
+        let mut ui = ApprovalUi::opened_now();
+        assert!(ui.within_guard(TYPE_THROUGH_GUARD));
+        ui.opened = Instant::now().checked_sub(TYPE_THROUGH_GUARD);
+        assert!(!ui.within_guard(TYPE_THROUGH_GUARD));
+        assert!(!ApprovalUi::default().within_guard(TYPE_THROUGH_GUARD));
+    }
+}

@@ -47,10 +47,7 @@ fn checkpoint_boundary(
             payload.get("captured").and_then(|v| v.as_str()) == Some("pre_restore");
         return Ok((boundary_message_id, event.turn_seq, is_pre_restore));
     }
-    bail!(
-        "checkpoint {} introuvable pour la session {session_id}",
-        target.0
-    )
+    bail!("checkpoint {} not found in session {session_id}", target.0)
 }
 
 /// The one message a coupled restore's truncation will keep: the message

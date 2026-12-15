@@ -447,7 +447,7 @@ fn replayed_tool_result(
     let response: ToolResponse = serde_json::from_str(recorded).map_err(|error| {
         ErrorData::new(
             ErrorCode::INTERNAL_ERROR,
-            format!("replay: tool_result illisible pour {tool_call_id} — {error}"),
+            format!("replay: unreadable tool_result for {tool_call_id} — {error}"),
             None,
         )
     })?;

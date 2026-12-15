@@ -6,6 +6,7 @@
 //! Every function that decides what the screen says is pure, so the list,
 //! the tail and the notices are tested at fixed widths without a terminal.
 
+use crate::tui::chrome::{key_hints, Hint};
 use crate::tui::gitstatus;
 use crate::tui::ui::sanitize_for_display;
 use kaji::agents::platform_extensions::developer::process::{
@@ -20,8 +21,16 @@ const NOTICE_COMMAND_CELLS: usize = 32;
 const PAGE: usize = 10;
 const INDENT: &str = "      ";
 
-pub const LIST_FOOTER: &str = "↑↓ select · Enter output · x stop · Esc close";
-pub const TAIL_FOOTER: &str = "↑↓ PgUp PgDn scroll · End follow · x stop · Esc back";
+pub const LIST_HINTS: &[Hint] = &[
+    ("↑↓", "select"),
+    ("Enter", "output"),
+    ("x", "stop"),
+    ("Esc", "close"),
+];
+const TAIL_SCROLL: Hint = ("↑↓ PgUp PgDn", "scroll");
+const TAIL_FOLLOW: Hint = ("End", "follow");
+const TAIL_STOP: Hint = ("x", "stop");
+const TAIL_BACK: Hint = ("Esc", "back");
 
 #[derive(Debug, Default)]
 pub struct ProcsState {
@@ -366,15 +375,21 @@ pub fn tail_lines(tail: &Tail, width: usize, height: usize) -> Vec<String> {
 }
 
 pub fn footer(panel: &ProcsPanel, width: usize) -> String {
-    let text = match (&panel.confirm_stop, &panel.tail) {
-        (Some(id), _) => format!("stop {id}? y: TERM then KILL · other key: keep it"),
+    match (&panel.confirm_stop, &panel.tail) {
+        (Some(id), _) => gitstatus::truncate_cells(
+            &format!("stop {id}? y: TERM then KILL · other key: keep it"),
+            width,
+        ),
         (None, Some(tail)) if tail.scroll > 0 => {
-            format!("{TAIL_FOOTER} · {} newer", tail.scroll)
+            let newer = format!("{} newer", tail.scroll);
+            key_hints(
+                &[TAIL_SCROLL, TAIL_FOLLOW, TAIL_STOP, ("", &newer), TAIL_BACK],
+                width,
+            )
         }
-        (None, Some(_)) => TAIL_FOOTER.to_string(),
-        (None, None) => LIST_FOOTER.to_string(),
-    };
-    gitstatus::truncate_cells(&text, width)
+        (None, Some(_)) => key_hints(&[TAIL_SCROLL, TAIL_FOLLOW, TAIL_STOP, TAIL_BACK], width),
+        (None, None) => key_hints(LIST_HINTS, width),
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +586,32 @@ mod tests {
         let question = footer(&panel, width);
         assert!(question.starts_with("stop p1? y: TERM"), "{question}");
         assert!(gitstatus::display_width(&question) <= width);
+    }
+
+    #[test]
+    fn the_footers_follow_the_shared_hint_pattern() {
+        assert_eq!(
+            footer(&ProcsPanel::default(), 80),
+            "↑↓ select · Enter output · x stop · Esc close"
+        );
+        let mut panel = ProcsPanel {
+            tail: Some(tail(3)),
+            ..ProcsPanel::default()
+        };
+        assert_eq!(
+            footer(&panel, 80),
+            "↑↓ PgUp PgDn scroll · End follow · x stop · Esc back"
+        );
+        panel.tail.as_mut().unwrap().scroll = 4;
+        assert_eq!(
+            footer(&panel, 80),
+            "↑↓ PgUp PgDn scroll · End follow · x stop · 4 newer · Esc back"
+        );
+        assert!(
+            footer(&panel, 20).ends_with("Esc back"),
+            "{}",
+            footer(&panel, 20)
+        );
     }
 
     #[test]

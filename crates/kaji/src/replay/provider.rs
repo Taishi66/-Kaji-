@@ -100,8 +100,8 @@ impl DivergenceLog {
 fn recorded_failure(exchange: &LlmExchange, turn_seq: i64, call_idx: u32) -> ProviderError {
     exchange.error.clone().unwrap_or_else(|| {
         ProviderError::ExecutionError(format!(
-            "replay: l'appel du tour {turn_seq}, appel {call_idx} s'est terminé sur \
-             « {} » à l'enregistrement",
+            "replay: turn {turn_seq}, call {call_idx} ended with \
+             \"{}\" when it was recorded",
             exchange.finish
         ))
     })
@@ -155,8 +155,8 @@ impl Provider for ReplayProvider {
         _tools: &[Tool],
     ) -> Result<(Message, ProviderUsage), ProviderError> {
         Err(ProviderError::ExecutionError(format!(
-            "replay: appel LLM hors boucle au tour {} — le rejeu ne sert que les appels \
-             annoncés par la boucle",
+            "replay: LLM call outside the loop at turn {} — replay only serves the calls \
+             announced by the loop",
             self.position.turn()
         )))
     }
@@ -214,7 +214,7 @@ impl Provider for ReplayProvider {
                 serde_json::from_value::<(Option<Message>, Option<ProviderUsage>)>(chunk.clone())
                     .map_err(|error| {
                         ProviderError::ExecutionError(format!(
-                            "replay: chunk illisible au tour {turn_seq}, appel {call_idx}: {error}"
+                            "replay: unreadable chunk at turn {turn_seq}, call {call_idx}: {error}"
                         ))
                     })
             })
@@ -314,7 +314,7 @@ mod tests {
             .await;
         let error = refused.expect_err("un appel hors boucle ne peut pas être rejoué");
         assert!(
-            error.to_string().contains("hors boucle"),
+            error.to_string().contains("outside the loop"),
             "l'erreur nomme la cause : {error}"
         );
 

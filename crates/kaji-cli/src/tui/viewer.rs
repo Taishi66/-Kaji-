@@ -189,7 +189,7 @@ fn from_reader(display: &str, reader: impl Read, size: u64) -> Result<Viewer> {
     if !utf16 && (bytes.contains(&0) || invalid_utf8(&bytes, truncated)) {
         return Ok(Viewer {
             path: display.to_string(),
-            lines: vec![format!("fichier binaire ({})", human_size(size))],
+            lines: vec![format!("binary file ({})", human_size(size))],
             scroll: 0,
             truncated: false,
             binary: true,
@@ -275,7 +275,7 @@ pub(crate) fn human_size(bytes: u64) -> String {
     } else if bytes >= KO {
         format!("{} KB", bytes / KO)
     } else {
-        format!("{bytes} o")
+        format!("{bytes} B")
     }
 }
 
@@ -472,14 +472,14 @@ mod tests {
         let path = write(&dir, "bin.dat", [0u8, 159, 146, 150]);
         let viewer = load("bin.dat", &path).unwrap();
         assert!(viewer.binary);
-        assert_eq!(viewer.lines, vec!["fichier binaire (4 o)"]);
+        assert_eq!(viewer.lines, vec!["binary file (4 B)"]);
     }
 
     #[test]
     fn a_directory_is_refused_rather_than_read() {
         let dir = tempfile::tempdir().unwrap();
         let err = load("sub/", dir.path()).unwrap_err();
-        assert!(err.to_string().contains("dossier"), "{err}");
+        assert!(err.to_string().contains("a directory, not a file"), "{err}");
     }
 
     #[test]
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn human_size_scales_with_the_file() {
-        assert_eq!(human_size(12), "12 o");
+        assert_eq!(human_size(12), "12 B");
         assert_eq!(human_size(4096), "4 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
     }
