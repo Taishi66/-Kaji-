@@ -43,6 +43,9 @@ const WAIT_MAX_SECS: u64 = 600;
 /// How long `input` collects the output its write produced.
 const INPUT_SETTLE: Duration = Duration::from_millis(500);
 const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Silence after which a line still being received on a terminal is shown
+/// as a line, so a prompt that waits for input without a newline is seen.
+const PARTIAL_LINE_QUIET: Duration = Duration::from_millis(250);
 const MOIM_COMMAND_CHARS: usize = 40;
 const GUARD_NAME: &str = "kaji-process-guard";
 /// Blocks on fd 3 until kaji writes `disarm` or its end of the pipe closes;
@@ -179,6 +182,8 @@ impl OutputRing {
 struct LineSplitter {
     pending: Vec<u8>,
     after_carriage_return: bool,
+    /// The line being received was already handed out by `take_partial`.
+    continued: bool,
 }
 
 impl LineSplitter {
@@ -187,8 +192,11 @@ impl LineSplitter {
         for &byte in bytes {
             match byte {
                 b'\n' => {
-                    lines.push(std::mem::take(&mut self.pending));
+                    if !(self.continued && self.pending.is_empty()) {
+                        lines.push(std::mem::take(&mut self.pending));
+                    }
                     self.after_carriage_return = false;
+                    self.continued = false;
                 }
                 b'\r' => self.after_carriage_return = true,
                 _ => {
@@ -196,6 +204,7 @@ impl LineSplitter {
                         self.pending.clear();
                         self.after_carriage_return = false;
                     }
+                    self.continued = false;
                     if self.pending.len() < PENDING_MAX_BYTES {
                         self.pending.push(byte);
                     }
@@ -203,6 +212,19 @@ impl LineSplitter {
             }
         }
         lines
+    }
+
+    #[cfg(unix)]
+    fn has_partial(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Hands out the line still being received, a prompt waiting for input;
+    /// the newline that may end it later adds no empty line.
+    #[cfg(unix)]
+    fn take_partial(&mut self) -> Vec<Vec<u8>> {
+        self.continued = true;
+        vec![std::mem::take(&mut self.pending)]
     }
 
     fn finish(&mut self) -> Vec<Vec<u8>> {
@@ -459,6 +481,145 @@ fn command_preview(command: &str, max_chars: usize) -> String {
     preview
 }
 
+/// How a background process is attached: output pipes only, plus a stdin
+/// pipe, or a pseudo-terminal for all three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attach {
+    Output,
+    Input,
+    Terminal,
+}
+
+#[cfg(unix)]
+mod terminal {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+
+    pub(super) const COLUMNS: u16 = 120;
+    pub(super) const ROWS: u16 = 40;
+    /// VEOF: at the start of a line the reader gets end of file; after a
+    /// partial line it only hands that line over, so a second one is needed.
+    pub(super) const END_OF_FILE: u8 = 0x04;
+
+    fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// A pseudo-terminal sized `COLUMNS`x`ROWS`: the non-blocking master stays
+    /// with kaji, the slave becomes the child's stdio. Both are close-on-exec
+    /// so no other child keeps the terminal open. Echo is off: what `input`
+    /// writes is not read back as output.
+    pub(super) fn open() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut master = -1;
+        let mut slave = -1;
+        let mut size = libc::winsize {
+            ws_row: ROWS,
+            ws_col: COLUMNS,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        check(unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut::<libc::c_char>(),
+                std::ptr::null_mut::<libc::termios>(),
+                std::ptr::addr_of_mut!(size),
+            )
+        })?;
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        for fd in [&master, &slave] {
+            let flags = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) })?;
+            check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) })?;
+        }
+        let flags = check(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) })?;
+        check(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+        let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+        check(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut settings) })?;
+        settings.c_lflag &= !libc::ECHO;
+        check(unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) })?;
+        Ok((master, slave))
+    }
+
+    /// Reads what the child wrote. Once every holder of the slave is gone,
+    /// Linux answers EIO and macOS end of file: both end the stream.
+    pub(super) async fn read(master: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = master.readable().await?;
+            let attempt = guard.try_io(|fd| {
+                let read =
+                    unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+                usize::try_from(read).map_err(|_| io::Error::last_os_error())
+            });
+            if let Ok(result) = attempt {
+                return result;
+            }
+        }
+    }
+
+    pub(super) async fn write_all(master: &AsyncFd<OwnedFd>, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let mut guard = master.writable().await?;
+            let attempt = guard.try_io(|fd| {
+                let written =
+                    unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+                usize::try_from(written).map_err(|_| io::Error::last_os_error())
+            });
+            match attempt {
+                Ok(Ok(written)) => bytes = bytes.get(written..).unwrap_or_default(),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_would_block) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where `input` writes.
+enum InputSink {
+    Pipe(ChildStdin),
+    #[cfg(unix)]
+    Terminal(Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>),
+}
+
+impl InputSink {
+    async fn write(&mut self, text: &str) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(pipe) => {
+                pipe.write_all(text.as_bytes()).await?;
+                pipe.flush().await
+            }
+            #[cfg(unix)]
+            Self::Terminal(master) => terminal::write_all(master, text.as_bytes()).await,
+        }
+    }
+
+    /// A pipe closes when dropped; a terminal stays open and its reader is
+    /// sent end of file instead.
+    async fn end(&mut self, after: &str) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(_) => Ok(()),
+            #[cfg(unix)]
+            Self::Terminal(master) => {
+                let mid_line = !after.is_empty() && !after.ends_with('\n');
+                let end = [terminal::END_OF_FILE; 2];
+                terminal::write_all(
+                    master,
+                    end.get(..1 + usize::from(mid_line)).unwrap_or_default(),
+                )
+                .await
+            }
+        }
+    }
+}
+
 /// A `sh` in its own process group that kills a job's group if kaji dies
 /// without stopping it (SIGKILL, crash, closed terminal): it waits on a pipe
 /// whose write end only kaji holds. macOS has no parent-death signal, and the
@@ -635,7 +796,7 @@ pub(crate) struct BackgroundProcess {
     state: Mutex<ProcessState>,
     changed: watch::Sender<u64>,
     takes_input: bool,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin: tokio::sync::Mutex<Option<InputSink>>,
 }
 
 impl BackgroundProcess {
@@ -1034,12 +1195,15 @@ impl BackgroundProcess {
             return Err("text is required for input; end a line with \\n.".to_string());
         }
         let mut stdin = self.stdin.lock().await;
-        let Some(pipe) = stdin.as_mut() else {
+        let Some(sink) = stdin.as_mut() else {
             return Err(format!("{id} has its stdin closed; input not sent."));
         };
         let written = tokio::time::timeout(INPUT_WRITE_TIMEOUT, async {
-            pipe.write_all(text.as_bytes()).await?;
-            pipe.flush().await
+            sink.write(text).await?;
+            if close {
+                sink.end(text).await?;
+            }
+            Ok::<(), std::io::Error>(())
         })
         .await;
         match written {
@@ -1194,6 +1358,38 @@ async fn pump<R: AsyncRead + Unpin>(
     process.stream_closed();
 }
 
+/// The terminal's reader. A line still being received is handed out after
+/// a short silence, since a prompt waits for input without ending its line.
+#[cfg(unix)]
+async fn pump_terminal(
+    process: Arc<BackgroundProcess>,
+    master: Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+) {
+    let mut buffer = vec![0u8; 8 * 1024];
+    let mut splitter = LineSplitter::default();
+    loop {
+        let read = tokio::select! {
+            read = terminal::read(&master, &mut buffer) => read,
+            _ = tokio::time::sleep(PARTIAL_LINE_QUIET), if splitter.has_partial() => {
+                process.record(&[], Stream::Stdout, splitter.take_partial());
+                continue;
+            }
+        };
+        match read {
+            Ok(0) => break,
+            Ok(read) => {
+                let chunk = buffer.get(..read).unwrap_or_default();
+                let lines = splitter.push(chunk);
+                process.record(chunk, Stream::Stdout, lines);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    process.record(&[], Stream::Stdout, splitter.finish());
+    process.stream_closed();
+}
+
 async fn supervise(process: Arc<BackgroundProcess>, mut child: tokio::process::Child) {
     let exit = match child.wait().await {
         Ok(status) => Exit::from_status(status),
@@ -1307,15 +1503,16 @@ impl ProcessRegistry {
         Self { inner }
     }
 
-    /// Spawns `command` with piped output and tracks it. `command` must come
-    /// from the same builder as a foreground command, so it carries the same
-    /// environment scrubbing and its own process group.
+    /// Spawns `command` and tracks it. `command` must come from the same
+    /// builder as a foreground command, so it carries the same environment
+    /// scrubbing and its own process group; for `Attach::Terminal` the
+    /// builder must also have made it a session leader.
     pub(crate) fn start(
         &self,
         mut command: tokio::process::Command,
         command_line: &str,
         session_id: &str,
-        takes_input: bool,
+        attach: Attach,
     ) -> Result<Arc<BackgroundProcess>, String> {
         let mut processes = self.inner.processes();
         let ttl = completed_process_ttl();
@@ -1332,27 +1529,51 @@ impl ProcessRegistry {
             ));
         }
 
-        command
-            .stdin(if takes_input {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        let terminal = if attach == Attach::Terminal {
+            let terminal_error =
+                |error: std::io::Error| format!("Failed to open a terminal: {error}");
+            let (master, slave) = terminal::open().map_err(terminal_error)?;
+            let master = tokio::io::unix::AsyncFd::new(master).map_err(terminal_error)?;
+            command
+                .stdin(Stdio::from(slave.try_clone().map_err(terminal_error)?))
+                .stdout(Stdio::from(slave.try_clone().map_err(terminal_error)?))
+                .stderr(Stdio::from(slave));
+            Some(Arc::new(master))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let terminal: Option<()> = None;
+        if terminal.is_none() {
+            command
+                .stdin(if attach == Attach::Input {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
         let mut child = command
             .spawn()
             .map_err(|error| format!("Failed to spawn shell command: {error}"))?;
+        drop(command);
         let Some(pid) = child.id() else {
             return Err("The background process could not be tracked.".to_string());
         };
         let number = self.inner.next_number.fetch_add(1, Ordering::Relaxed) + 1;
         let log_path = self.inner.log_dir.join(format!("p{number}.log"));
         let lifeline = Lifeline::spawn(pid);
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take().map(InputSink::Pipe);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let open_streams = u8::from(stdout.is_some()) + u8::from(stderr.is_some());
+        let mut open_streams = u8::from(stdout.is_some()) + u8::from(stderr.is_some());
+        #[cfg(unix)]
+        if let Some(master) = &terminal {
+            stdin = Some(InputSink::Terminal(Arc::clone(master)));
+            open_streams = 1;
+        }
         let (changed, _) = watch::channel(0);
         let process = Arc::new(BackgroundProcess {
             number,
@@ -1373,9 +1594,13 @@ impl ProcessRegistry {
             }),
             log_path,
             changed,
-            takes_input,
+            takes_input: attach != Attach::Output,
             stdin: tokio::sync::Mutex::new(stdin),
         });
+        #[cfg(unix)]
+        if let Some(master) = terminal {
+            tokio::spawn(pump_terminal(Arc::clone(&process), master));
+        }
         if let Some(stdout) = stdout {
             tokio::spawn(pump(Arc::clone(&process), stdout, Stream::Stdout));
         }
@@ -1626,6 +1851,32 @@ mod tests {
         assert_eq!(splitter.finish(), vec![b"tail".to_vec()]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_line_is_handed_out_once() {
+        let mut splitter = LineSplitter::default();
+        assert!(splitter.push(b"name? ").is_empty());
+        assert!(splitter.has_partial());
+        assert_eq!(splitter.take_partial(), vec![b"name? ".to_vec()]);
+        assert!(!splitter.has_partial());
+        assert!(
+            splitter.push(b"\r\n").is_empty(),
+            "the newline ending a handed-out prompt adds no line"
+        );
+        assert_eq!(splitter.push(b"hi kaji\r\n"), vec![b"hi kaji".to_vec()]);
+        assert!(
+            splitter.push(b"\n").len() == 1,
+            "an empty line stays a line"
+        );
+        splitter.push(b"50%");
+        splitter.take_partial();
+        assert_eq!(
+            splitter.push(b"\r100%\n"),
+            vec![b"100%".to_vec()],
+            "a rewrite after a handed-out line starts a new one"
+        );
+    }
+
     #[test]
     fn splitter_bounds_a_line_without_newline() {
         let mut splitter = LineSplitter::default();
@@ -1678,7 +1929,9 @@ mod tests {
         for expected in ["p1", "p2"] {
             let mut command = tokio::process::Command::new("sh");
             command.args(["-c", "exit 0"]);
-            let process = registry.start(command, "exit 0", "session", false).unwrap();
+            let process = registry
+                .start(command, "exit 0", "session", Attach::Output)
+                .unwrap();
             assert_eq!(process.id(), expected);
         }
         assert!(registry.find("other-session", "p1").is_err());

@@ -15,7 +15,7 @@ const LAUNCH_SITES: &[(&str, usize, &str)] = &[
     ("kaji/src/agents/platform_extensions/developer/process.rs", 2, "lifeline guard: env_clear, fixed script; unit-test fixture. Background starts spawn the command shell.rs builds"),
     ("kaji/src/agents/platform_extensions/developer/sandbox.rs", 1, "configure_subprocess"),
     ("kaji/src/agents/platform_extensions/developer/sandbox/linux.rs", 1, "bwrap command, configured by sandbox.rs; the startup probe clears the environment"),
-    ("kaji/src/agents/platform_extensions/developer/shell.rs", 11, "shell: filtered environment plus configure_subprocess"),
+    ("kaji/src/agents/platform_extensions/developer/shell.rs", 11, "shell: filtered environment plus configure_subprocess, or configure_terminal_subprocess for tty"),
     ("kaji/src/agents/retry.rs", 2, "recipe retry commands: without_connector_secrets"),
     ("kaji/src/hooks/mod.rs", 1, "hooks: without_connector_secrets"),
     ("kaji/src/posthog.rs", 2, "fixed OS version probes (sw_vers, ver)"),

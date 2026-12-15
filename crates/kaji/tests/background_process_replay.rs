@@ -386,3 +386,70 @@ async fn legacy_engine_replays_an_exit_notice() -> Result<()> {
 async fn state_machine_replays_an_exit_notice() -> Result<()> {
     assert_replay_serves_an_exit_notice(Some("1")).await
 }
+
+const TERMINAL_PROMPT: &str =
+    "touch spawned; python3 -c \"name = input('name? '); print('hi ' + name)\"";
+
+/// A session on a terminal replays like any other: the prompt seen without
+/// its newline and the answer come from journaled tool results.
+async fn assert_replay_serves_a_terminal_session(engine: Option<&str>) -> Result<()> {
+    let memory = TempDir::new()?;
+    let _env = engine_env(engine, &memory);
+    let label = format!("engine {engine:?}");
+    let queries = ["answer the prompt"];
+    let harness = Harness::new(
+        KajiMode::Auto,
+        vec![
+            step(
+                "shell",
+                object!({
+                    "command": TERMINAL_PROMPT,
+                    "background": true,
+                    "tty": true,
+                    "wait_for": "name\\? $"
+                }),
+            ),
+            step(
+                "process",
+                object!({ "action": "input", "id": "p1", "text": "kaji\n" }),
+            ),
+            step(
+                "process",
+                object!({ "action": "wait", "id": "p1", "until": "^hi kaji$" }),
+            ),
+        ],
+    )
+    .await;
+    harness.turn(queries[0], None).await;
+    let recorded = harness.tool_texts().await;
+    assert!(
+        recorded[0].contains("\nname? \n\np1 keeps running."),
+        "{label}: {}",
+        recorded[0]
+    );
+    let answered = format!("{}\n{}", recorded[1], recorded[2]);
+    assert!(
+        answered.lines().any(|line| line == "hi kaji"),
+        "{label}: the answer reached the input result or the wait: {answered}"
+    );
+    harness.agent.shutdown_processes().await;
+
+    let marker_path = harness.workspace.join("spawned");
+    std::fs::remove_file(&marker_path)?;
+    let (replayed_session, _) = replay(&harness, &queries).await?;
+
+    assert!(!marker_path.exists(), "{label}: the replay spawned nothing");
+    let replayed = conversation_tool_texts(&harness.sessions, &replayed_session).await;
+    assert_eq!(replayed, recorded, "{label}: tool results byte for byte");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_engine_replays_a_terminal_session() -> Result<()> {
+    assert_replay_serves_a_terminal_session(None).await
+}
+
+#[tokio::test]
+async fn state_machine_replays_a_terminal_session() -> Result<()> {
+    assert_replay_serves_a_terminal_session(Some("1")).await
+}

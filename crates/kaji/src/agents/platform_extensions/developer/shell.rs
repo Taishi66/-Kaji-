@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::tool_execution::{ToolCallNotificationEmitter, INTERRUPTED_RESPONSE};
 use crate::subprocess::configure_subprocess;
 
-use super::process::{ProcessOutput, ProcessParams, ProcessRegistry, ProcessSnapshot};
+use super::process::{Attach, ProcessOutput, ProcessParams, ProcessRegistry, ProcessSnapshot};
 #[cfg(not(windows))]
 use super::process::{WaitOutcome, START_DEFAULT_WAIT_SECS};
 use super::sandbox::{ShellSandbox, WorkspaceSandbox};
@@ -201,6 +201,9 @@ pub struct ShellParams {
     /// background: keep stdin open for input.
     #[serde(default)]
     pub stdin: bool,
+    /// background: run on a 120x40 terminal, for programs that need one; output merged, prompts without newline shown.
+    #[serde(default)]
+    pub tty: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -466,6 +469,9 @@ impl ShellTool {
         if params.stdin {
             return Self::error_result("stdin requires background: true.", None);
         }
+        if params.tty {
+            return Self::error_result("tty requires background: true.", None);
+        }
 
         #[cfg(not(windows))]
         let login_path = self.login_path.get().await;
@@ -646,12 +652,19 @@ impl ShellTool {
             login_path.as_deref(),
             session_id,
             &environment,
+            params.tty,
         );
         let process = match self.processes.start(
             command,
             &params.command,
             session_id.unwrap_or_default(),
-            params.stdin,
+            if params.tty {
+                Attach::Terminal
+            } else if params.stdin {
+                Attach::Input
+            } else {
+                Attach::Output
+            },
         ) {
             Ok(process) => process,
             Err(error) => return Self::error_result(&error, None),
@@ -838,6 +851,7 @@ async fn run_command(
             context.login_path,
             context.session_id,
             &environment,
+            false,
         )
     };
 
@@ -973,6 +987,7 @@ fn build_shell_command(
     login_path: Option<&str>,
     session_id: Option<&str>,
     filtered_environment: &[String],
+    terminal: bool,
 ) -> tokio::process::Command {
     #[cfg(windows)]
     let mut command = {
@@ -1035,6 +1050,13 @@ fn build_shell_command(
     #[cfg(windows)]
     apply_session_environment(&mut command, session_id);
     remove_shell_environment(&mut command, filtered_environment);
+    #[cfg(unix)]
+    if terminal {
+        crate::subprocess::configure_terminal_subprocess(&mut command);
+        return command;
+    }
+    #[cfg(windows)]
+    let _ = terminal;
     configure_subprocess(&mut command);
     command
 }

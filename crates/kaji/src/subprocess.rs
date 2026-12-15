@@ -104,6 +104,24 @@ impl SubprocessExt for std::process::Command {
     }
 }
 
+/// [`configure_subprocess`] for a child whose stdin is a pseudo-terminal: the
+/// child leads a new session, so its process group id is its pid as with
+/// `process_group(0)`, and that terminal becomes its controlling terminal.
+#[cfg(unix)]
+pub fn configure_terminal_subprocess(command: &mut Command) {
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(target_os = "linux")]
+    configure_parent_death_signal(command);
+    command.without_connector_secrets();
+}
+
 #[allow(unused_variables)]
 pub fn configure_subprocess(command: &mut Command) {
     // Isolate subprocess into its own process group so it does not receive
