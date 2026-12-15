@@ -390,7 +390,7 @@ mod tests {
             if width < 80 {
                 let next = &rows[goal + 1];
                 assert!(
-                    next.len() > column && next[..column].trim().is_empty(),
+                    next.chars().count() > column && next.chars().take(column).all(|c| c == ' '),
                     "{width}: {next:?} starts left of column {column}"
                 );
             }
