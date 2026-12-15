@@ -14,7 +14,7 @@ use kaji_mcp::{AutoVisualiserRouter, ComputerControllerServer, TutorialServer};
 
 #[cfg(feature = "telemetry")]
 use crate::commands::configure::configure_telemetry_consent_dialog;
-use crate::commands::configure::handle_configure;
+use crate::commands::configure::{first_run_gate, handle_configure, FirstRun};
 use crate::commands::info::handle_info;
 use crate::commands::metrics::{
     handle_metrics_subcommand, MetricsDimensionArg, MetricsFormat, MetricsWindowArg,
@@ -2387,8 +2387,8 @@ async fn handle_local_models_command(command: LocalModelsCommand) -> Result<()> 
 }
 
 async fn handle_default_session() -> Result<()> {
-    if !Config::global().exists() {
-        return handle_configure().await;
+    if first_run_gate(Config::global(), handle_configure).await? == FirstRun::Stop {
+        return Ok(());
     }
 
     #[cfg(feature = "telemetry")]
