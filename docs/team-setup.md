@@ -161,6 +161,15 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_TELEMETRY_TEAM` | 1 to 64 letters, digits, `-`, `_` or `.`; added to every exported metric as the label `kaji.team` and to traces and logs as the resource attribute `kaji.team` |
 | `extensions` | per extension: `enabled: true/false`, or a full extension entry without secrets |
 
+A provider that accepts the request but sends nothing back is given up on
+after three attempts: the first, then two retries, each bounded by the
+first-byte timeout, 45 s for Ollama (`OLLAMA_FIRST_BYTE_TIMEOUT`) and 60 s for
+the OpenAI-compatible providers (`KAJI_FIRST_BYTE_TIMEOUT`), so about 2 to 3
+minutes in all. Each retry shows in the status line ("no reply from ollama
+for 45s — retry 1 of 2"); the final error names the provider, the wait and
+the attempts. A model that is only slow to load needs a larger first-byte
+timeout; a provider that never answers needs fixing, not a longer wait.
+
 A connector whose `url` the team file sets is **optional** by default: the
 first run asks for its token with a "Skip for now" row, and
 `kaji configure --check` reports a missing token as `warn`. With

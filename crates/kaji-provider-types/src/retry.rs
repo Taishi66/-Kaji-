@@ -81,6 +81,87 @@ impl RetryConfig {
     }
 }
 
+/// How many times an attempt the provider accepted but never answered is
+/// retried: with the default first-byte bounds (45 s for Ollama, 60 s for the
+/// others) the user gets a final answer within about 2 to 3 minutes.
+pub const STALL_RETRIES: usize = 2;
+
+const STALL_MARKER: &str = "The provider accepted the connection but sent nothing for ";
+
+/// An attempt the provider accepted and then left silent for `waited`.
+/// `setting` names the variable that sets the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stall {
+    pub waited: Duration,
+    pub setting: &'static str,
+}
+
+/// The error of one silent attempt, retried like any network error.
+pub fn stall_error(stall: Stall) -> ProviderError {
+    ProviderError::NetworkError(format!(
+        "{STALL_MARKER}{}s (bound: {}).",
+        stall.waited.as_secs(),
+        stall.setting
+    ))
+}
+
+/// The bound and its setting, when `error` is a silent attempt.
+pub fn as_stall(error: &ProviderError) -> Option<(u64, String)> {
+    let ProviderError::NetworkError(message) = error else {
+        return None;
+    };
+    let rest = message.strip_prefix(STALL_MARKER)?;
+    let (secs, rest) = rest.split_once("s (bound: ")?;
+    let setting = rest.strip_suffix(").")?;
+    Some((secs.parse().ok()?, setting.to_string()))
+}
+
+/// What the user reads once the silent attempts are given up: what happened,
+/// how long it took, and the two real ways out, the provider first.
+pub fn stall_given_up(
+    provider: &str,
+    attempts: usize,
+    waited_secs: u64,
+    setting: &str,
+) -> ProviderError {
+    let total = attempts as u64 * waited_secs;
+    let total = if total >= 120 {
+        format!("about {} min", (total + 30) / 60)
+    } else {
+        format!("{total}s")
+    };
+    ProviderError::NetworkError(format!(
+        "{provider} accepted the connection but sent no reply: {attempts} attempts, {waited_secs}s each, {total} without a byte. \
+         Check that {provider} is running and can serve this model (a model that is not pulled or a provider that is stuck answers like this). \
+         If the model only needs longer to start, raise {setting} (now {waited_secs}s)."
+    ))
+}
+
+/// One silent attempt about to be retried, as the user is told of it.
+#[derive(Debug, Clone, Copy)]
+pub struct StallNotice<'a> {
+    pub provider: &'a str,
+    pub waited: Duration,
+    /// 1 for the first retry.
+    pub retry: usize,
+    pub retries: usize,
+}
+
+pub type StallObserver = fn(&StallNotice<'_>);
+
+static STALL_OBSERVER: std::sync::OnceLock<StallObserver> = std::sync::OnceLock::new();
+
+/// Installs the process-wide stall observer. The first one installed stays.
+pub fn set_stall_observer(observer: StallObserver) {
+    let _ = STALL_OBSERVER.set(observer);
+}
+
+fn notify_stall(notice: &StallNotice<'_>) {
+    if let Some(observer) = STALL_OBSERVER.get() {
+        observer(notice);
+    }
+}
+
 /// Told of each provider retry: the provider name and the error kind
 /// (`ProviderError::telemetry_type`). Never given the error message.
 pub type RetryObserver = fn(&str, &'static str);
@@ -212,12 +293,30 @@ impl<P: Provider> ProviderRetry for P {
         T: Send,
     {
         let mut attempts = 0;
+        let mut stall_retries = 0;
         let mut auth_retried = false;
 
         loop {
             return match operation().await {
                 Ok(result) => Ok(result),
                 Err(error) => {
+                    if let Some((waited_secs, setting)) = as_stall(&error) {
+                        if stall_retries >= STALL_RETRIES.min(config.max_retries) {
+                            return Err(stall_given_up(
+                                self.get_name(),
+                                stall_retries + 1,
+                                waited_secs,
+                                &setting,
+                            ));
+                        }
+                        stall_retries += 1;
+                        notify_stall(&StallNotice {
+                            provider: self.get_name(),
+                            waited: Duration::from_secs(waited_secs),
+                            retry: stall_retries,
+                            retries: STALL_RETRIES.min(config.max_retries),
+                        });
+                    }
                     // Auth retry is separate from transient-error retries: we get
                     // at most 1 credential refresh, independent of max_retries.
                     if matches!(error, ProviderError::Authentication(_)) && !auth_retried {

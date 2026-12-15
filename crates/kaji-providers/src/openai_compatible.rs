@@ -247,7 +247,8 @@ pub const DEFAULT_FIRST_BYTE_TIMEOUT_SECS: u64 = 60;
 #[derive(Clone, Copy, Debug)]
 pub struct FirstByteTimeout {
     pub duration: Duration,
-    pub advice: &'static str,
+    /// The variable that sets `duration`, named when the provider stays silent.
+    pub setting: &'static str,
 }
 
 /// `KAJI_FIRST_BYTE_TIMEOUT` (seconds), shared by every streaming provider
@@ -260,7 +261,7 @@ pub fn first_byte_timeout() -> FirstByteTimeout {
         .unwrap_or(DEFAULT_FIRST_BYTE_TIMEOUT_SECS);
     FirstByteTimeout {
         duration: Duration::from_secs(secs),
-        advice: "Set KAJI_FIRST_BYTE_TIMEOUT (seconds) to wait longer.",
+        setting: "KAJI_FIRST_BYTE_TIMEOUT",
     }
 }
 
@@ -291,11 +292,10 @@ pub async fn send_streaming(
     tokio::time::timeout(timeout.duration, first_chunk)
         .await
         .unwrap_or_else(|_| {
-            Err(ProviderError::NetworkError(format!(
-                "The provider sent no response within {}s. {}",
-                timeout.duration.as_secs(),
-                timeout.advice
-            )))
+            Err(crate::retry::stall_error(crate::retry::Stall {
+                waited: timeout.duration,
+                setting: timeout.setting,
+            }))
         })
 }
 
@@ -414,7 +414,7 @@ mod tests {
 
         match send_streaming(timeout_of(5), silent).await {
             Err(ProviderError::NetworkError(message)) => {
-                assert!(message.contains("no response within 5s"), "{message}");
+                assert!(message.contains("sent nothing for 5s"), "{message}");
                 assert!(message.contains("KAJI_FIRST_BYTE_TIMEOUT"), "{message}");
             }
             Err(other) => panic!("expected a retryable network error, got {other:?}"),

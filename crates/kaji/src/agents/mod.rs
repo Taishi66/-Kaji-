@@ -14,6 +14,7 @@ pub mod moim;
 pub mod platform_extensions;
 pub mod platform_tools;
 pub mod prompt_manager;
+pub mod provider_stall;
 pub mod reply_parts;
 pub mod retry;
 mod schedule_tool;

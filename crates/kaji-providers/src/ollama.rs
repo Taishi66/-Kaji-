@@ -430,8 +430,7 @@ impl Provider for OllamaProvider {
 
         let first_byte_timeout = FirstByteTimeout {
             duration: Duration::from_secs(self.options.first_byte_timeout_secs),
-            advice: "If this keeps happening, try increasing OLLAMA_FIRST_BYTE_TIMEOUT; on older \
-                     Ollama builds that don't support stream_options, set OLLAMA_STREAM_USAGE=false.",
+            setting: "OLLAMA_FIRST_BYTE_TIMEOUT",
         };
         let response = self
             .with_retry(|| {
@@ -777,6 +776,61 @@ mod tests {
         assert!(
             payload.get("stream_options").is_none(),
             "stream_options should be removed when OLLAMA_STREAM_USAGE=false"
+        );
+    }
+
+    /// A provider that accepts the connection and never answers is retried
+    /// twice, then given up with a message that says what happened: reachable
+    /// but silent, for how long, how many attempts, and the two ways out.
+    /// It used to be retried ten times, about ten minutes at the defaults.
+    #[tokio::test]
+    async fn a_silent_server_is_given_up_after_three_attempts() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3600)))
+            .mount(&server)
+            .await;
+        let api_client = ApiClient::new_with_tls(server.uri(), AuthMethod::NoAuth, None).unwrap();
+        let provider = OllamaProviderBuilder::new(api_client)
+            .options(OllamaOptions {
+                first_byte_timeout_secs: 1,
+                ..OllamaOptions::default()
+            })
+            .build();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(40),
+            provider.stream(
+                &ModelConfig::new("m"),
+                "system",
+                &[Message::user().with_text("hi")],
+                &[],
+            ),
+        )
+        .await;
+        let attempts = server.received_requests().await.unwrap().len();
+        assert_eq!(attempts, 3, "two retries after the first silent attempt");
+        let Ok(Err(ProviderError::NetworkError(message))) = outcome else {
+            panic!("expected a final network error within the bound");
+        };
+        for expected in [
+            "no reply",
+            "3 attempts",
+            "1s each",
+            "OLLAMA_FIRST_BYTE_TIMEOUT",
+        ] {
+            assert!(
+                message.contains(expected),
+                "{expected:?} missing: {message}"
+            );
+        }
+        assert!(
+            message.find("Check").unwrap_or(usize::MAX) < message.find("raise").unwrap_or(0),
+            "checking the provider comes before raising the timeout: {message}"
         );
     }
 

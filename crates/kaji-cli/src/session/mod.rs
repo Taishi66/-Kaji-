@@ -1449,6 +1449,17 @@ impl CliSession {
             }
         });
         let _drop_handle = AbortOnDropHandle::new(handle);
+        let mut stalls = kaji::agents::provider_stall::subscribe();
+        let _stall_printer = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut last = String::new();
+            while let Ok(stall) = stalls.recv().await {
+                let status = stall.status();
+                if status != last {
+                    eprintln!("kaji: {status} (Ctrl+C cancels)");
+                    last = status;
+                }
+            }
+        }));
 
         let mut stream = self
             .agent
