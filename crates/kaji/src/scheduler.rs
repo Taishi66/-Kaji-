@@ -992,7 +992,6 @@ impl Scheduler {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 /// What the model reads when a scheduled job's call needs an approval.
 pub const SCHEDULED_NO_APPROVER_NOTE: &str = "No one can approve this call: a scheduled job \
      runs with no one to ask, under the configured mode. The call was denied. To let \
@@ -1008,28 +1007,15 @@ fn scheduled_job_mode(config: &Config) -> KajiMode {
 /// No one answers a scheduled job: a call its mode does not allow on its own
 /// is denied at once, never left waiting.
 async fn deny_unattended_confirmations(agent: &Agent, message: &Message) {
-    for content in &message.content {
-        if let crate::conversation::message::MessageContent::ActionRequired(action) = content {
-            if let crate::conversation::message::ActionRequiredData::ToolConfirmation {
-                id, ..
-            } = &action.data
-            {
-                agent
-                    .handle_confirmation_with_note(
-                        id.clone(),
-                        crate::permission::PermissionConfirmation {
-                            principal_type:
-                                crate::permission::permission_confirmation::PrincipalType::Tool,
-                            permission: crate::permission::Permission::DenyOnce,
-                        },
-                        Some(SCHEDULED_NO_APPROVER_NOTE.to_string()),
-                    )
-                    .await;
-            }
-        }
-    }
+    crate::agents::subagent_approval::deny_unanswerable_confirmations(
+        agent,
+        message,
+        SCHEDULED_NO_APPROVER_NOTE,
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_job(
     job: ScheduledJob,
     jobs: Arc<Mutex<JobsMap>>,

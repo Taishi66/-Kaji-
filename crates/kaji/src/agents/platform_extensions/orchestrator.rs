@@ -26,6 +26,13 @@ use tokio_util::sync::CancellationToken;
 
 pub static EXTENSION_NAME: &str = "orchestrator";
 
+/// What the model of an orchestrated agent reads when one of its calls needs
+/// an approval: no one is asked on its behalf.
+pub const ORCHESTRATED_NO_APPROVER_NOTE: &str = "No one can approve this call: an agent \
+     driven by the orchestrator has no one to ask, and never gets more rights than the \
+     session that drives it. The call was denied. To let it run such calls, allow the \
+     tool in the permission settings.";
+
 struct CancelTokenGuard {
     manager: Arc<AgentManager>,
     session_id: String,
@@ -380,8 +387,52 @@ impl OrchestratorClient {
             .join("\n"))
     }
 
+    /// The current mode of the session that calls the orchestrator.
+    async fn caller_mode(&self, caller_session_id: &str) -> KajiMode {
+        crate::agents::subagent_approval::inherited_mode(
+            &self.context.session_manager,
+            caller_session_id,
+        )
+        .await
+    }
+
+    /// An agent started here runs under the configured mode, team lock
+    /// included, and never under one more permissive than its caller's.
+    async fn new_agent_mode(&self, caller_session_id: &str) -> KajiMode {
+        crate::agents::subagent_approval::stricter(
+            Config::global().get_kaji_mode().unwrap_or_default(),
+            self.caller_mode(caller_session_id).await,
+        )
+    }
+
+    /// An agent driven from here never has more rights than its caller has
+    /// now: a session whose mode allows more is not driven.
+    async fn check_drivable(
+        &self,
+        caller_session_id: &str,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let caller = self.caller_mode(caller_session_id).await;
+        let target = self
+            .context
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|e| format!("Failed to read session '{}': {}", session_id, e))?
+            .kaji_mode;
+        if crate::agents::subagent_approval::stricter(target, caller) == target {
+            return Ok(());
+        }
+        Err(format!(
+            "Session '{session_id}' runs in {target} mode, which allows more than this session's \
+             {caller} mode: an agent driven from here never gets more rights than the session \
+             that drives it. Switch that session to {caller} mode, or a stricter one, first."
+        ))
+    }
+
     async fn handle_start_agent(
         &self,
+        caller_session_id: &str,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, String> {
         let args = arguments.ok_or("Missing arguments")?;
@@ -413,7 +464,7 @@ impl OrchestratorClient {
             return Err(format!("'{}' is not a directory", working_dir));
         }
 
-        let mode = KajiMode::default();
+        let mode = self.new_agent_mode(caller_session_id).await;
 
         let session = self
             .context
@@ -458,6 +509,8 @@ impl OrchestratorClient {
         if session_id == parent_session_id {
             return Err("Cannot send a message to the orchestrator's own session".into());
         }
+
+        self.check_drivable(parent_session_id, &session_id).await?;
 
         let manager = self.get_agent_manager().await?;
 
@@ -520,6 +573,12 @@ impl OrchestratorClient {
                 event = stream.next() => {
                     match event {
                         Some(Ok(AgentEvent::Message(msg))) => {
+                            crate::agents::subagent_approval::deny_unanswerable_confirmations(
+                                &agent,
+                                &msg,
+                                ORCHESTRATED_NO_APPROVER_NOTE,
+                            )
+                            .await;
                             let text = msg.as_concat_text();
                             if !text.is_empty() {
                                 response_parts.push(text);
@@ -645,7 +704,7 @@ impl McpClientTrait for OrchestratorClient {
         let result = match name {
             "list_sessions" => self.handle_list_sessions(arguments).await,
             "view_session" => self.handle_view_session(&ctx.session_id, arguments).await,
-            "start_agent" => self.handle_start_agent(arguments).await,
+            "start_agent" => self.handle_start_agent(&ctx.session_id, arguments).await,
             "send_message" => {
                 self.handle_send_message(&ctx.session_id, &cancel_token, arguments)
                     .await
@@ -712,5 +771,80 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].as_concat_text(), "visible first");
         assert_eq!(messages[1].as_concat_text(), "visible last");
+    }
+
+    fn client(data: &std::path::Path) -> OrchestratorClient {
+        OrchestratorClient::new(PlatformExtensionContext {
+            extension_manager: None,
+            session_manager: Arc::new(crate::session::SessionManager::new(data.to_path_buf())),
+            scheduler: None,
+            session: None,
+            use_login_shell_path: false,
+        })
+        .unwrap()
+    }
+
+    async fn session_in(
+        client: &OrchestratorClient,
+        dir: &std::path::Path,
+        mode: KajiMode,
+    ) -> String {
+        client
+            .context
+            .session_manager
+            .create_session(dir.to_path_buf(), "s".to_string(), SessionType::User, mode)
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_started_agent_takes_the_configured_mode_and_never_more_than_its_caller() {
+        let data = tempfile::tempdir().unwrap();
+        let client = client(data.path());
+        let auto_caller = session_in(&client, data.path(), KajiMode::Auto).await;
+        let approve_caller = session_in(&client, data.path(), KajiMode::Approve).await;
+        {
+            let _env = env_lock::lock_env([("KAJI_MODE", Some("approve"))]);
+            assert_eq!(
+                client.new_agent_mode(&auto_caller).await,
+                KajiMode::Approve,
+                "an agent started here takes the configured mode, not auto"
+            );
+        }
+        {
+            let _env = env_lock::lock_env([("KAJI_MODE", Some("auto"))]);
+            assert_eq!(
+                client.new_agent_mode(&approve_caller).await,
+                KajiMode::Approve,
+                "an agent started here never gets more rights than its caller"
+            );
+            assert_eq!(client.new_agent_mode(&auto_caller).await, KajiMode::Auto);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_allows_more_than_its_caller_is_not_driven() {
+        let data = tempfile::tempdir().unwrap();
+        let client = client(data.path());
+        let caller = session_in(&client, data.path(), KajiMode::Approve).await;
+        let wider = session_in(&client, data.path(), KajiMode::Auto).await;
+        let mut arguments = JsonObject::new();
+        arguments.insert("session_id".into(), wider.clone().into());
+        arguments.insert("message".into(), "run the deploy".into());
+
+        let refusal = client
+            .handle_send_message(&caller, &CancellationToken::new(), Some(arguments))
+            .await
+            .unwrap_err();
+
+        assert!(
+            refusal.contains("never gets more rights than the session that drives it"),
+            "{refusal}"
+        );
+        assert!(client.check_drivable(&caller, &caller).await.is_ok());
+        let stricter = session_in(&client, data.path(), KajiMode::Chat).await;
+        assert!(client.check_drivable(&caller, &stricter).await.is_ok());
     }
 }

@@ -168,6 +168,34 @@ pub async fn follow_parent_mode(
     *current.lock().await
 }
 
+/// Denies at once every call in `message` that waits for an approval, with
+/// `note` for the model: used where no one can be asked, so that no call is
+/// left waiting forever.
+pub async fn deny_unanswerable_confirmations(
+    agent: &crate::agents::Agent,
+    message: &crate::conversation::message::Message,
+    note: &str,
+) {
+    use crate::conversation::message::{ActionRequiredData, MessageContent};
+    for content in &message.content {
+        if let MessageContent::ActionRequired(action) = content {
+            if let ActionRequiredData::ToolConfirmation { id, .. } = &action.data {
+                agent
+                    .handle_confirmation_with_note(
+                        id.clone(),
+                        crate::permission::PermissionConfirmation {
+                            principal_type:
+                                crate::permission::permission_confirmation::PrincipalType::Tool,
+                            permission: Permission::DenyOnce,
+                        },
+                        Some(note.to_string()),
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
 /// The configuration of a delegated agent's own `Agent`: it runs under the
 /// mode of its session, which took its parent's when it was created. Every
 /// place that starts a delegated agent builds it here, so none can pass a
