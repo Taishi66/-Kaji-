@@ -10,10 +10,11 @@ pub mod providers;
 pub mod search_path;
 pub mod signup_openrouter;
 pub mod signup_tetrate;
+pub mod team;
 pub mod tls;
 
 pub use crate::agents::ExtensionConfig;
-pub use base::{merge_config_values, Config, ConfigError};
+pub use base::{merge_config_values, Config, ConfigError, ValueOrigin};
 pub use declarative_providers::DeclarativeProviderConfig;
 pub use experiments::ExperimentManager;
 pub use extensions::{

@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
@@ -18,15 +18,40 @@ const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ShellSandbox {
+pub enum ShellSandbox {
     #[default]
     Off,
     Workspace,
 }
 
 impl ShellSandbox {
+    /// The mode in force: a value the team file locks, else the environment
+    /// variable, else the config files, else off.
     pub(crate) fn from_env() -> Result<Self> {
-        Self::parse(std::env::var_os(SANDBOX_ENV).as_deref())
+        let config = crate::config::Config::global();
+        Self::resolve(
+            config.locked_string(SANDBOX_ENV).map(OsString::from),
+            std::env::var_os(SANDBOX_ENV),
+            config
+                .get_param_from_files::<String>(SANDBOX_ENV)
+                .ok()
+                .map(OsString::from),
+        )
+    }
+
+    fn resolve(
+        locked: Option<OsString>,
+        env: Option<OsString>,
+        file: Option<OsString>,
+    ) -> Result<Self> {
+        Self::parse(locked.or(env).or(file).as_deref())
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Workspace => "workspace",
+        }
     }
 
     fn parse(value: Option<&OsStr>) -> Result<Self> {
@@ -36,6 +61,24 @@ impl ShellSandbox {
             _ => bail!("{SANDBOX_ENV} must be off or workspace"),
         }
     }
+}
+
+/// The shell sandbox mode configured for this process.
+pub fn configured_mode() -> Result<ShellSandbox> {
+    ShellSandbox::from_env()
+}
+
+/// Builds a workspace sandbox around a throwaway project directory, so a
+/// check can tell whether this machine can run sandboxed commands at all.
+pub fn check_workspace_sandbox() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if !Path::new("/usr/bin/sandbox-exec").exists() {
+        bail!("/usr/bin/sandbox-exec is missing");
+    }
+    let project = tempfile::Builder::new()
+        .prefix("kaji-sandbox-check-")
+        .tempdir()?;
+    WorkspaceSandbox::prepare(Some(project.path())).map(|_| ())
 }
 
 pub(crate) struct WorkspaceSandbox {
@@ -180,6 +223,28 @@ mod tests {
         for invalid in ["", "on", "false", "workspace "] {
             assert!(ShellSandbox::parse(Some(OsStr::new(invalid))).is_err());
         }
+    }
+
+    #[test]
+    fn a_locked_mode_wins_over_the_environment_which_wins_over_the_file() {
+        let value = |text: &str| Some(OsString::from(text));
+        assert_eq!(
+            ShellSandbox::resolve(value("workspace"), value("off"), value("off")).unwrap(),
+            ShellSandbox::Workspace
+        );
+        assert_eq!(
+            ShellSandbox::resolve(None, value("off"), value("workspace")).unwrap(),
+            ShellSandbox::Off
+        );
+        assert_eq!(
+            ShellSandbox::resolve(None, None, value("workspace")).unwrap(),
+            ShellSandbox::Workspace
+        );
+        assert_eq!(
+            ShellSandbox::resolve(None, None, None).unwrap(),
+            ShellSandbox::Off
+        );
+        assert!(ShellSandbox::resolve(None, None, value("on")).is_err());
     }
 
     #[test]

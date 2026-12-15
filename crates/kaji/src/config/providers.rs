@@ -63,6 +63,9 @@ pub fn set_provider_entry(
 }
 
 pub fn get_active_provider(config: &Config) -> Option<String> {
+    if let Some(locked) = config.locked_string("KAJI_PROVIDER") {
+        return Some(locked);
+    }
     if let Ok(val) = env::var("KAJI_PROVIDER") {
         return Some(val);
     }
@@ -73,6 +76,9 @@ pub fn get_active_provider(config: &Config) -> Option<String> {
 }
 
 pub fn get_active_model(config: &Config) -> Option<String> {
+    if let Some(locked) = config.locked_string("KAJI_MODEL") {
+        return Some(locked);
+    }
     if let Ok(val) = env::var("KAJI_MODEL") {
         return Some(val);
     }
@@ -86,7 +92,22 @@ pub fn get_active_model(config: &Config) -> Option<String> {
     config.get_param::<String>("KAJI_MODEL").ok()
 }
 
+/// Refuses a provider or model other than the one the team file locks.
+fn refuse_locked_choice(config: &Config, key: &str, wanted: &str) -> Result<(), ConfigError> {
+    match (config.team(), config.locked_string(key)) {
+        (Some(team), Some(locked)) if locked != wanted => Err(ConfigError::Locked {
+            key: key.to_string(),
+            path: team.path.display().to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 pub fn set_active_provider(config: &Config, name: &str, model: &str) -> Result<(), ConfigError> {
+    refuse_locked_choice(config, "KAJI_PROVIDER", name)?;
+    if !model.is_empty() {
+        refuse_locked_choice(config, "KAJI_MODEL", model)?;
+    }
     config.set_param(ACTIVE_PROVIDER_KEY, name)?;
     let entry = ProviderEntry {
         enabled: true,

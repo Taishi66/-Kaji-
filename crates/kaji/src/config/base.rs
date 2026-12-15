@@ -1,4 +1,5 @@
 use crate::config::paths::Paths;
+use crate::config::team::{self, TeamConfig, TeamConfigError};
 use crate::config::KajiMode;
 use fs2::FileExt;
 use kaji_providers::thinking::ThinkingEffort;
@@ -60,6 +61,8 @@ pub enum ConfigError {
     LockError(String),
     #[error("Secret stored using file-based fallback")]
     FallbackToFileStorage,
+    #[error("{key} is locked by the team file {path}")]
+    Locked { key: String, path: String },
 }
 
 impl From<serde_json::Error> for ConfigError {
@@ -135,6 +138,26 @@ pub struct Config {
     secrets: SecretStorage,
     guard: Mutex<()>,
     secrets_cache: Arc<Mutex<Option<HashMap<String, Value>>>>,
+    team: TeamState,
+    /// How many of `config_paths` rank below the team defaults (the system file).
+    team_rank: usize,
+}
+
+enum TeamState {
+    None,
+    Loaded(TeamConfig),
+    Invalid(TeamConfigError),
+}
+
+/// Where the effective value of a key comes from, highest precedence first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueOrigin {
+    TeamLocked,
+    Environment,
+    User,
+    File(PathBuf),
+    TeamDefault,
+    System,
 }
 
 enum SecretStorage {
@@ -222,6 +245,8 @@ impl Default for Config {
             },
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            team: TeamState::None,
+            team_rank: 0,
         };
 
         let keyring_disabled = env::var("KAJI_DISABLE_KEYRING").is_ok()
@@ -229,11 +254,21 @@ impl Default for Config {
                 .get_param::<serde_yaml::Value>("KAJI_DISABLE_KEYRING")
                 .is_ok_and(|v| keyring_disabled_value(&v));
         let secrets = secret_storage(&config_dir, keyring_disabled, default_keyring_service());
+        let team = match team::load_team_config() {
+            Ok(Some(team)) => TeamState::Loaded(team),
+            Ok(None) => TeamState::None,
+            Err(error) => {
+                tracing::error!("{error}");
+                TeamState::Invalid(error)
+            }
+        };
         Self {
             config_paths,
             secrets,
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            team,
+            team_rank: 1,
         }
     }
 }
@@ -323,13 +358,14 @@ fn keyring_disabled_value(value: &serde_yaml::Value) -> bool {
 
 const EXTENSIONS_KEY: &str = "extensions";
 const PROVIDERS_KEY: &str = "providers";
+const CONNECTORS_KEY: &str = crate::config::connectors::CONNECTORS_CONFIG_KEY;
 
 pub fn merge_config_values(base: &mut Mapping, overlay: Mapping) {
     let extensions_key = serde_yaml::Value::String(EXTENSIONS_KEY.to_string());
     let providers_key = serde_yaml::Value::String(PROVIDERS_KEY.to_string());
-
+    let connectors_key = serde_yaml::Value::String(CONNECTORS_KEY.to_string());
     for (key, overlay_value) in overlay {
-        if key == extensions_key {
+        if key == extensions_key || key == connectors_key {
             let base_ext = base
                 .entry(key.clone())
                 .or_insert_with(|| serde_yaml::Value::Mapping(Mapping::new()));
@@ -452,6 +488,8 @@ impl Config {
             secrets,
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            team: TeamState::None,
+            team_rank: 0,
         })
     }
 
@@ -470,6 +508,8 @@ impl Config {
             },
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            team: TeamState::None,
+            team_rank: 0,
         })
     }
 
@@ -484,7 +524,63 @@ impl Config {
             },
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            team: TeamState::None,
+            team_rank: 0,
         })
+    }
+
+    /// Uses `team` as the team file: its defaults rank above every config
+    /// path but the last one (the user's file), its locked values above all.
+    pub fn with_team(mut self, team: TeamConfig) -> Self {
+        self.team_rank = self.config_paths.len().saturating_sub(1);
+        self.team = TeamState::Loaded(team);
+        self
+    }
+
+    pub fn team(&self) -> Option<&TeamConfig> {
+        match &self.team {
+            TeamState::Loaded(team) => Some(team),
+            _ => None,
+        }
+    }
+
+    /// The team file exists but was refused; nothing of it applies.
+    pub fn team_error(&self) -> Option<&TeamConfigError> {
+        match &self.team {
+            TeamState::Invalid(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The value the team file locks for a top-level key.
+    pub fn locked_value(&self, key: &str) -> Option<&serde_yaml::Value> {
+        self.team()?.locked_value(key)
+    }
+
+    pub fn locked_string(&self, key: &str) -> Option<String> {
+        match self.locked_value(key)? {
+            serde_yaml::Value::String(text) => Some(text.clone()),
+            serde_yaml::Value::Bool(flag) => Some(flag.to_string()),
+            serde_yaml::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn is_locked(&self, path: &[&str]) -> bool {
+        self.team().is_some_and(|team| team.is_locked(path))
+    }
+
+    /// Writing a key the team file locks as a whole is an error; a section
+    /// locked in part (connectors, extensions) can be written, its locked
+    /// fields still win on reading.
+    fn refuse_locked(&self, key: &str) -> Result<(), ConfigError> {
+        match (self.team(), self.locked_value(key)) {
+            (Some(team), Some(value)) if !value.is_mapping() => Err(ConfigError::Locked {
+                key: key.to_string(),
+                path: team.path.display().to_string(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     fn write_path(&self) -> &PathBuf {
@@ -533,7 +629,10 @@ impl Config {
     fn load(&self) -> Result<Mapping, ConfigError> {
         let mut merged = Mapping::new();
 
-        for path in &self.config_paths {
+        for (index, path) in self.config_paths.iter().enumerate() {
+            if index == self.team_rank {
+                self.merge_team_defaults(&mut merged);
+            }
             if !path.exists() {
                 continue;
             }
@@ -551,9 +650,73 @@ impl Config {
             }
         }
 
+        if self.team_rank >= self.config_paths.len() {
+            self.merge_team_defaults(&mut merged);
+        }
         crate::config::migrations::run_read_migrations(&mut merged);
+        if let Some(team) = self.team() {
+            team::deep_merge(&mut merged, team.locked_layer());
+        }
 
         Ok(merged)
+    }
+
+    fn merge_team_defaults(&self, merged: &mut Mapping) {
+        if let Some(team) = self.team() {
+            merge_config_values(merged, team.defaults_layer());
+        }
+    }
+
+    fn read_layer(path: &Path) -> Option<Mapping> {
+        let content = std::fs::read_to_string(path).ok()?;
+        parse_yaml_content(&content).ok()
+    }
+
+    /// Which layer gives `path` (dotted, e.g. `connectors.gitlab.url`) its
+    /// effective value. The environment counts for top-level keys only.
+    pub fn value_origin(&self, path: &[&str]) -> Option<ValueOrigin> {
+        let team = self.team();
+        if team.is_some_and(|team| team.is_locked(path)) {
+            return Some(ValueOrigin::TeamLocked);
+        }
+        if let [key] = path {
+            if env::var_os(key.to_uppercase()).is_some() {
+                return Some(ValueOrigin::Environment);
+            }
+        }
+        let in_team_defaults =
+            || team.is_some_and(|team| team::lookup(&team.defaults_layer(), path).is_some());
+        let count = self.config_paths.len();
+        for (index, file) in self.config_paths.iter().enumerate().rev() {
+            let found =
+                Self::read_layer(file).is_some_and(|layer| team::lookup(&layer, path).is_some());
+            if found {
+                return Some(if index + 1 == count {
+                    ValueOrigin::User
+                } else if index == 0 && self.team_rank > 0 {
+                    ValueOrigin::System
+                } else {
+                    ValueOrigin::File(file.clone())
+                });
+            }
+            if index == self.team_rank && in_team_defaults() {
+                return Some(ValueOrigin::TeamDefault);
+            }
+        }
+        None
+    }
+
+    /// A value from the user's own file only, without the team, system or
+    /// environment layers.
+    pub fn get_user_param<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<T, ConfigError> {
+        let values = self.load_write_config()?;
+        let value = values
+            .get(key)
+            .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
+        Ok(serde_yaml::from_value(value.clone())?)
     }
 
     pub fn all_values(&self) -> Result<HashMap<String, Value>, ConfigError> {
@@ -768,6 +931,9 @@ impl Config {
     /// - The value cannot be deserialized into the requested type
     /// - There is an error reading the config file
     pub fn get_param<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<T, ConfigError> {
+        if self.is_locked(&[key]) {
+            return self.get_param_from_files(key);
+        }
         let env_key = key.to_uppercase();
         if let Ok(val) = env::var(&env_key) {
             let value = Self::parse_env_value(&val)?;
@@ -811,6 +977,7 @@ impl Config {
         V: Serialize,
         F: FnOnce(T) -> V,
     {
+        self.refuse_locked(key)?;
         let _guard = self.guard.lock().unwrap();
         let mut values = self.load_write_config()?;
         let current: T = values
@@ -836,6 +1003,7 @@ impl Config {
     /// - There is an error reading or writing the config file
     /// - There is an error serializing the value
     pub fn set_param<V: Serialize>(&self, key: &str, value: V) -> Result<(), ConfigError> {
+        self.refuse_locked(key)?;
         let _guard = self.guard.lock().unwrap();
         let mut values = self.load_write_config()?;
         values.insert(serde_yaml::to_value(key)?, serde_yaml::to_value(value)?);
@@ -846,6 +1014,9 @@ impl Config {
     pub fn set_param_values(&self, updates: &[(String, Value)]) -> Result<(), ConfigError> {
         if updates.is_empty() {
             return Ok(());
+        }
+        for (key, _) in updates {
+            self.refuse_locked(key)?;
         }
 
         let _guard = self.guard.lock().unwrap();
@@ -870,6 +1041,7 @@ impl Config {
     /// - There is an error reading or writing the config file
     /// - There is an error serializing the value
     pub fn delete(&self, key: &str) -> Result<(), ConfigError> {
+        self.refuse_locked(key)?;
         // Lock before reading to prevent race condition.
         let _guard = self.guard.lock().unwrap();
 

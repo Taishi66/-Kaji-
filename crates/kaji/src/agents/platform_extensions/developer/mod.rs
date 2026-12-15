@@ -1,7 +1,7 @@
 pub mod edit;
 pub mod image;
 pub mod process;
-mod sandbox;
+pub mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
 pub mod tree;

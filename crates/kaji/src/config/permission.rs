@@ -63,6 +63,8 @@ impl PermissionConfig {
 pub struct PermissionManager {
     config_path: PathBuf,
     permission_map: RwLock<HashMap<String, PermissionConfig>>,
+    /// `never_allow` rules of the team file: always enforced, never written.
+    team_never_allow: Vec<String>,
 }
 
 // Constants representing specific permission categories
@@ -91,9 +93,14 @@ impl PermissionManager {
             fs::create_dir_all(&config_dir).expect("Failed to create config directory");
             HashMap::new()
         };
+        let team_never_allow = crate::config::Config::global()
+            .team()
+            .map(|team| team.never_allow())
+            .unwrap_or_default();
         let manager = PermissionManager {
             config_path: permission_path,
             permission_map: RwLock::new(permission_map),
+            team_never_allow,
         };
         let fallback = manager.whole_tool_fallback_denials();
         if !fallback.is_empty() {
@@ -109,6 +116,33 @@ impl PermissionManager {
         Arc::clone(&PERMISSION_MANAGER)
     }
 
+    /// Adds `never_allow` rules that hold whatever the user's file says.
+    pub fn with_team_never_allow(mut self, rules: Vec<String>) -> Self {
+        self.team_never_allow = rules;
+        self
+    }
+
+    pub fn team_never_allow(&self) -> &[String] {
+        &self.team_never_allow
+    }
+
+    fn denial_rules(&self) -> Vec<GrantRule> {
+        let mut rules = self.rules_of(|config| &config.never_allow);
+        rules.extend(
+            self.team_never_allow
+                .iter()
+                .map(|rule| GrantRule::parse(rule)),
+        );
+        rules
+    }
+
+    fn team_denies_tool(&self, principal_name: &str) -> bool {
+        self.team_never_allow
+            .iter()
+            .map(|rule| GrantRule::parse(rule))
+            .any(|rule| rule.tool_name == principal_name && rule.spec.is_none())
+    }
+
     /// Returns a list of all the names (keys) in the permission map.
     pub fn get_permission_names(&self) -> Vec<String> {
         self.permission_map
@@ -122,6 +156,9 @@ impl PermissionManager {
     /// Retrieves the user permission level for a specific tool. Per-call grants report
     /// as `AlwaysAllow` so that a configuration UI can see, and revoke, them.
     pub fn get_user_permission(&self, principal_name: &str) -> Option<PermissionLevel> {
+        if self.team_denies_tool(principal_name) {
+            return Some(PermissionLevel::NeverAllow);
+        }
         let level = self.get_permission(USER_PERMISSION, principal_name);
         if level == Some(PermissionLevel::NeverAllow) {
             return level;
@@ -142,7 +179,7 @@ impl PermissionManager {
                 .iter()
                 .any(|rule| rule.tool_name == principal_name && rule.spec.is_none())
         };
-        if covers_the_tool(|config| &config.never_allow) {
+        if covers_the_tool(|config| &config.never_allow) || self.team_denies_tool(principal_name) {
             return Some(PermissionLevel::NeverAllow);
         }
         if covers_the_tool(|config| &config.always_allow) {
@@ -251,14 +288,14 @@ impl PermissionManager {
         arguments: Option<&JsonObject>,
         working_dir: Option<&Path>,
     ) -> bool {
-        let rules = self.rules_of(|config| &config.never_allow);
+        let rules = self.denial_rules();
         call_denied_by_any(&rules, tool_name, arguments, working_dir)
     }
 
     /// The `never_allow` entries naming an argument their tool does not expose: each
     /// denies the tool as a whole.
     pub fn whole_tool_fallback_denials(&self) -> Vec<String> {
-        self.rules_of(|config| &config.never_allow)
+        self.denial_rules()
             .into_iter()
             .filter(|rule| rule.spec.is_some() && !evaluates_argument(&rule.tool_name))
             .map(|rule| rule.to_string())
@@ -268,12 +305,9 @@ impl PermissionManager {
     pub(crate) fn has_path_denials(&self, tool_name: &str) -> bool {
         let tool_name = canonical_tool_name(tool_name);
         is_path_tool(&tool_name)
-            && self
-                .rules_of(|config| &config.never_allow)
-                .iter()
-                .any(|rule| {
-                    canonical_tool_name(&rule.tool_name) == tool_name && rule.spec.is_some()
-                })
+            && self.denial_rules().iter().any(|rule| {
+                canonical_tool_name(&rule.tool_name) == tool_name && rule.spec.is_some()
+            })
     }
 
     fn rules_of(&self, list: impl Fn(&PermissionConfig) -> &Vec<String>) -> Vec<GrantRule> {

@@ -192,8 +192,25 @@ fn set_extension_enabled_with_config(config: &Config, key: &str, enabled: bool) 
         updated = true;
         ExtensionMutation::Upsert(key.to_string(), Box::new(entry.clone()))
     });
+    if updated || !get_extensions_map_with_config(config).contains_key(key) {
+        return updated;
+    }
 
-    updated
+    // Defined in another layer (the team file): the user's file keeps only
+    // the switch, merged field by field over that definition.
+    let result = config.update_param::<Mapping, Mapping, _>(EXTENSIONS_CONFIG_KEY, |mut raw| {
+        let mut switch = Mapping::new();
+        switch.insert("enabled".into(), enabled.into());
+        raw.insert(key.into(), serde_yaml::Value::Mapping(switch));
+        raw
+    });
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            warn!("Failed to save extensions config: {}", error);
+            false
+        }
+    }
 }
 
 pub fn get_all_extensions() -> Vec<ExtensionEntry> {
