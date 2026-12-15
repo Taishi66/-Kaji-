@@ -76,12 +76,36 @@ const LOOPS: [Loop; 2] = [Loop::Legacy, Loop::StateMachine];
 enum Scenario {
     McpTool,
     BackgroundProcess,
+    /// A `tty: true` start that reads a line typed through `process input`.
+    Terminal,
 }
 
 impl Scenario {
     fn steps(self) -> Vec<(&'static str, JsonObject)> {
         match self {
             Scenario::McpTool => vec![(TOOL, object!({ "note": ARGUMENT_SENTINEL }))],
+            Scenario::Terminal => vec![
+                (
+                    "shell",
+                    object!({
+                        "command": format!(
+                            ": {COMMAND_SENTINEL}; echo ready; read -r line; echo \"got $line\"; sleep 30"
+                        ),
+                        "background": true,
+                        "tty": true,
+                        "wait_for": "^ready$",
+                    }),
+                ),
+                (
+                    "process",
+                    object!({ "action": "input", "id": "p1", "text": format!("{ARGUMENT_SENTINEL}\n") }),
+                ),
+                (
+                    "process",
+                    object!({ "action": "wait", "id": "p1", "until": "^got ", "timeout_secs": 10 }),
+                ),
+                ("process", object!({ "action": "stop", "id": "p1" })),
+            ],
             Scenario::BackgroundProcess => vec![
                 (
                     "shell",
@@ -249,7 +273,7 @@ async fn collect_turn(agent_loop: Loop, capture: bool, scenario: Scenario) -> Ve
         Scenario::McpTool => {
             ExtensionConfig::streamable_http("mcp-fixture", &mcp.url, "MCP fixture", 30_u64)
         }
-        Scenario::BackgroundProcess => ExtensionConfig::Platform {
+        Scenario::BackgroundProcess | Scenario::Terminal => ExtensionConfig::Platform {
             name: "developer".into(),
             description: String::new(),
             display_name: None,
@@ -449,6 +473,55 @@ async fn metric_labels_stay_on_the_allowlist() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_start_is_counted_and_its_text_reaches_no_metric() {
+    let allowed: BTreeSet<&str> = LABEL_ALLOWLIST.iter().copied().collect();
+    for capture in [false, true] {
+        for agent_loop in LOOPS {
+            let points = collect_turn(agent_loop, capture, Scenario::Terminal).await;
+            let label = format!("{agent_loop:?} capture={capture}");
+            assert_eq!(
+                points_of(
+                    &points,
+                    telemetry_metrics::BACKGROUND_PROCESSES_STARTED.name
+                )
+                .len(),
+                1,
+                "{label}: {points:?}"
+            );
+            let tools: BTreeSet<&str> = points_of(&points, telemetry_metrics::TOOL_DURATION.name)
+                .iter()
+                .filter_map(|point| {
+                    point
+                        .attributes
+                        .get(telemetry_metrics::OUTCOME)
+                        .map(String::as_str)
+                })
+                .collect();
+            assert_eq!(tools, BTreeSet::from(["ok"]), "{label}: {points:?}");
+            for point in &points {
+                assert!(
+                    point
+                        .keys()
+                        .iter()
+                        .all(|key| allowed.contains(key.as_str())),
+                    "{label}: {point:?}"
+                );
+                for text in point.texts() {
+                    for sentinel in SENTINELS {
+                        assert!(
+                            !text.contains(sentinel),
+                            "{label}: {sentinel} reached {} in {text}",
+                            point.metric
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_content_reaches_a_metric_whatever_the_switch() {
     for capture in [false, true] {
@@ -459,7 +532,7 @@ async fn no_content_reaches_a_metric_whatever_the_switch() {
                     points.iter().map(|point| point.metric.as_str()).collect();
                 let expected = match scenario {
                     Scenario::McpTool => telemetry_metrics::TOOL_DURATION.name,
-                    Scenario::BackgroundProcess => {
+                    Scenario::BackgroundProcess | Scenario::Terminal => {
                         telemetry_metrics::BACKGROUND_PROCESSES_STARTED.name
                     }
                 };

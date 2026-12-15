@@ -72,6 +72,26 @@ async fn no_child_inherits_a_connector_token() {
         "unset:unset"
     );
 
+    let terminal = shell
+        .shell(ShellParams {
+            command: PROBE.to_owned(),
+            background: true,
+            tty: true,
+            wait_for: Some(":".to_owned()),
+            ..Default::default()
+        })
+        .await;
+    let terminal_text = terminal
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+        .collect::<String>();
+    assert_ne!(terminal.is_error, Some(true), "{terminal_text}");
+    assert!(
+        terminal_text.contains("unset:unset") && !terminal_text.contains("fake-"),
+        "a terminal start goes through configure_terminal_subprocess: {terminal_text}"
+    );
+
     #[cfg(target_os = "linux")]
     {
         let running = shell

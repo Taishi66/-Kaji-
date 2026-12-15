@@ -81,6 +81,8 @@ enum Scenario {
     McpTool,
     BackgroundProcess,
     BackgroundInput,
+    /// `BackgroundInput` on a pseudo-terminal (`tty: true`).
+    TerminalInput,
 }
 
 impl Scenario {
@@ -113,7 +115,7 @@ impl Scenario {
                     Duration::ZERO,
                 ),
             ],
-            Scenario::BackgroundInput => vec![
+            Scenario::BackgroundInput | Scenario::TerminalInput => vec![
                 (
                     "shell",
                     object!({
@@ -122,7 +124,8 @@ impl Scenario {
                              echo waitout-$((60000+1111)); sleep 30"
                         ),
                         "background": true,
-                        "stdin": true,
+                        "stdin": matches!(self, Scenario::BackgroundInput),
+                        "tty": matches!(self, Scenario::TerminalInput),
                         "wait_for": "^ready$",
                     }),
                     Duration::ZERO,
@@ -191,6 +194,9 @@ struct Exported {
     /// Every string an OTLP backend would receive from the log records.
     log_texts: Vec<String>,
     log_records: usize,
+    /// What `/ps` shows of the session's background processes, read through
+    /// the developer's view while the export is recording.
+    ps_view: Vec<String>,
 }
 
 impl Exported {
@@ -342,13 +348,15 @@ async fn export_turn_with_team(
         Scenario::McpTool => {
             ExtensionConfig::streamable_http("mcp-fixture", &mcp.url, "MCP fixture", 30_u64)
         }
-        Scenario::BackgroundProcess | Scenario::BackgroundInput => ExtensionConfig::Platform {
-            name: "developer".into(),
-            description: String::new(),
-            display_name: None,
-            bundled: None,
-            available_tools: Vec::new(),
-        },
+        Scenario::BackgroundProcess | Scenario::BackgroundInput | Scenario::TerminalInput => {
+            ExtensionConfig::Platform {
+                name: "developer".into(),
+                description: String::new(),
+                display_name: None,
+                bundled: None,
+                available_tools: Vec::new(),
+            }
+        }
     };
     agent.add_extension(extension, &session.id).await.unwrap();
 
@@ -368,6 +376,18 @@ async fn export_turn_with_team(
     let events: Vec<_> = stream.collect().await;
     assert!(events.iter().all(Result::is_ok), "turn failed: {events:?}");
     tracing::warn!(target: "kaji::otel_content_test", "free text {}", PROMPT_SENTINEL);
+
+    let mut ps_view = Vec::new();
+    for process in agent.process_snapshot(&session.id).await {
+        ps_view.push(process.command.clone());
+        ps_view.extend(process.last_line.clone());
+        if let Some(output) = agent
+            .process_output(&session.id, &process.id, 0, 2000)
+            .await
+        {
+            ps_view.extend(output.lines);
+        }
+    }
 
     drop(agent);
     drop(subscriber_guard);
@@ -395,6 +415,7 @@ async fn export_turn_with_team(
         spans: span_exporter.get_finished_spans().unwrap(),
         log_texts,
         log_records: logs.len(),
+        ps_view,
     }
 }
 
@@ -617,6 +638,56 @@ async fn process_input_and_wait_stay_out_of_otlp_export_by_default() {
                 "{state_machine:?}: {sentinel} exported in {leaks:?}"
             );
         }
+    }
+}
+
+/// On a pseudo-terminal too, the command, the text typed through `process
+/// input`, the output and what `/ps` shows of them stay out of the export.
+/// The `/ps` view and, with the switch on, the tool spans hold them, so the
+/// check is not vacuous.
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_input_output_and_the_ps_view_stay_out_of_otlp_export_by_default() {
+    for state_machine in LOOPS {
+        let exported = export_turn(state_machine, None, Scenario::TerminalInput).await;
+        assert_eq!(
+            tool_names(&exported),
+            [
+                Some("shell"),
+                Some("process"),
+                Some("process"),
+                Some("process")
+            ]
+            .map(|name| name.map(String::from)),
+            "{state_machine:?}"
+        );
+        for sentinel in [INPUT_COMMAND_SENTINEL, WAIT_OUTPUT_SENTINEL] {
+            assert!(
+                exported.ps_view.iter().any(|line| line.contains(sentinel)),
+                "{state_machine:?}: {sentinel} missing from the /ps view {:?}",
+                exported.ps_view
+            );
+        }
+        for sentinel in INPUT_SENTINELS {
+            let leaks = leaks(&exported, sentinel);
+            assert!(
+                leaks.is_empty(),
+                "{state_machine:?}: {sentinel} exported in {leaks:?}"
+            );
+        }
+
+        let exported = export_turn(state_machine, Some("true"), Scenario::TerminalInput).await;
+        let arguments: Vec<String> = exported
+            .tool_spans()
+            .iter()
+            .filter_map(|span| attribute(span, "gen_ai.tool.call.arguments"))
+            .collect();
+        assert!(
+            arguments
+                .iter()
+                .any(|argument| argument.contains(INPUT_TEXT_SENTINEL)),
+            "{state_machine:?}: {arguments:?}"
+        );
     }
 }
 

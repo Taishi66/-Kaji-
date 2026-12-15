@@ -95,6 +95,25 @@ mod unix {
             stdout,
             "a background start scrubs the same environment as a foreground command"
         );
+        let terminal = tool.shell(ShellParams {
+            command: "printf 'parent:%s:%s:%s:%s:%s\\n' \"${OPENAI_API_KEY-unset}\" \"${FIXTURE_PROVIDER_KEY-unset}\" \"${BASH_ENV-unset}\" \"${ENV-unset}\" \"$KAJI_SECURITY_DEV_VARIABLE\"; /bin/sh -c 'printf \"child:%s:%s\\n\" \"${OPENAI_API_KEY-unset}\" \"${FIXTURE_PROVIDER_KEY-unset}\"'".to_owned(),
+            background: true,
+            tty: true,
+            wait_for: Some("^child:".to_owned()),
+            ..Default::default()
+        }).await;
+        let terminal_text = terminal
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect::<String>();
+        assert_ne!(terminal.is_error, Some(true), "{terminal_text}");
+        for line in stdout.lines() {
+            assert!(
+                terminal_text.contains(line),
+                "a terminal start scrubs the same environment: {line} missing from {terminal_text}"
+            );
+        }
         #[cfg(target_os = "linux")]
         {
             let running = tool

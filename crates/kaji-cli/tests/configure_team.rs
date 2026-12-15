@@ -508,3 +508,53 @@ fn the_check_fails_an_unreadable_ca_and_a_bad_telemetry_endpoint() {
         .unwrap();
     assert_eq!(ca_item(&config).status, Status::Ok);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_background_processes_leave_the_check_unchanged() {
+    use kaji::agents::platform_extensions::developer::process::{ProcessAction, ProcessParams};
+    use kaji::agents::platform_extensions::developer::shell::{ShellParams, ShellTool};
+    use kaji_cli::commands::configure::check::{run_check, CheckOptions};
+    use tokio_util::sync::CancellationToken;
+
+    let _env = env_lock::lock_env([
+        ("KAJI_SHELL_SANDBOX", None::<&str>),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", None),
+    ]);
+    let (dir, config) = file_config_with_team();
+    let offline = CheckOptions { offline: true };
+    let before = run_check(&config, offline).await.render_text();
+
+    let tool = ShellTool::new(false).unwrap();
+    for tty in [false, true] {
+        let result = tool
+            .shell_with_cwd(
+                ShellParams {
+                    command: "echo ready; sleep 300".to_string(),
+                    background: true,
+                    tty,
+                    wait_for: Some("^ready$".to_string()),
+                    ..Default::default()
+                },
+                Some(dir.path()),
+                Some("check-session"),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_ne!(result.is_error, Some(true), "tty={tty}: {result:?}");
+    }
+    let during = run_check(&config, offline).await.render_text();
+
+    for id in ["p1", "p2"] {
+        tool.process(
+            ProcessParams {
+                action: ProcessAction::Stop,
+                id: Some(id.to_string()),
+                ..Default::default()
+            },
+            Some("check-session"),
+        )
+        .await;
+    }
+    assert_eq!(during, before);
+}
