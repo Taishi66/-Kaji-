@@ -373,6 +373,8 @@ fn hub_fixture() -> HubStatus {
             capture_from_env: false,
             disabled_by_env: false,
             team: None,
+            capture_locked: false,
+            endpoint_locked: false,
         },
         network: NetworkStatus {
             ca_cert: None,
@@ -453,7 +455,11 @@ fn connector_fixture() -> Vec<ConnectorStatus> {
 
 #[test]
 fn connectors_screen_at_80_columns() {
-    let rendered = render_plain(&connectors::connectors_screen(&connector_fixture(), 80));
+    let rendered = render_plain(&connectors::connectors_screen(
+        &connector_fixture(),
+        80,
+        &[],
+    ));
     assert_eq!(
         rendered,
         "\
@@ -467,7 +473,11 @@ fn connectors_screen_at_80_columns() {
     );
     assert_eq!(
         rendered,
-        render_plain(&connectors::connectors_screen(&connector_fixture(), 60))
+        render_plain(&connectors::connectors_screen(
+            &connector_fixture(),
+            60,
+            &[]
+        ))
     );
 }
 

@@ -750,7 +750,9 @@ async fn connectors_dialog() -> anyhow::Result<()> {
     loop {
         let (_, columns) = terminal_size();
         let statuses = connectors::current_statuses(config);
-        let ConnectorChoice::Edit(kind) = pick(&connectors::connectors_screen(&statuses, columns))?
+        let locked = team::HubLocks::read(config).connectors;
+        let ConnectorChoice::Edit(kind) =
+            pick(&connectors::connectors_screen(&statuses, columns, &locked))?
         else {
             return Ok(());
         };
@@ -777,7 +779,7 @@ async fn connectors_dialog() -> anyhow::Result<()> {
                 }
             },
             ConnectorAction::Edit => {
-                let locked = team::HubLocks::read(config).connectors.contains(&kind);
+                let locked = locked.contains(&kind);
                 if locked {
                     let _ = cliclack::log::info(format!(
                         "The {} address is set by the team file; only your {} can be changed here",
@@ -837,6 +839,16 @@ fn telemetry_settings_dialog() -> anyhow::Result<()> {
         let (_, columns) = terminal_size();
         let status = settings::telemetry_status(config, &kaji::telemetry_policy::startup_env);
         match pick(&settings::telemetry_screen(&status, columns))? {
+            TelemetryChoice::Endpoint if status.endpoint_locked => {
+                let _ = cliclack::log::warning(
+                    "The OTLP endpoint is locked by the team file; ask whoever maintains it to change it",
+                );
+            }
+            TelemetryChoice::Capture if status.capture_locked => {
+                let _ = cliclack::log::warning(
+                    "Message content export is locked by the team file; ask whoever maintains it to change it",
+                );
+            }
             TelemetryChoice::Endpoint => {
                 if status.endpoint_from_env {
                     let _ = cliclack::log::info(

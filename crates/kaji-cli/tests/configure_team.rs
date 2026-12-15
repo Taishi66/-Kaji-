@@ -293,6 +293,8 @@ fn hub_fixture() -> HubStatus {
             capture_from_env: false,
             disabled_by_env: false,
             team: None,
+            capture_locked: false,
+            endpoint_locked: false,
         },
         network: NetworkStatus {
             ca_cert: None,
@@ -801,4 +803,39 @@ fn a_sandbox_that_cannot_start_says_why_and_what_an_administrator_can_do() {
         fix.contains("kaji configure set KAJI_SHELL_SANDBOX off"),
         "{fix}"
     );
+}
+
+#[test]
+fn locked_telemetry_and_connector_rows_say_so_before_they_are_opened() {
+    use kaji_cli::commands::configure::settings::{
+        capture_state, telemetry_screen, telemetry_status,
+    };
+    let (_dir, config) = config_with_team(
+        "\
+locked:
+  otel_instrumentation_genai_capture_message_content: false
+  connectors:
+    gitlab:
+      url: https://gitlab.example.test
+",
+    );
+    let status = telemetry_status(&config, &|_| None);
+    assert!(capture_state(&status).contains("locked"), "{status:?}");
+    let telemetry = telemetry_screen(&status, 80).labels().join("\n");
+    assert!(telemetry.contains("locked"), "{telemetry}");
+
+    let mut hub = hub_fixture();
+    hub.telemetry = status;
+    let hub_text = hub_screen(&hub, 80).labels().join("\n");
+    assert!(hub_text.contains("content locked"), "{hub_text}");
+
+    let statuses = connectors::current_statuses(&config);
+    let list = connectors::connectors_screen(&statuses, 80, &[ConnectorKind::GitLab])
+        .labels()
+        .join("\n");
+    let gitlab = list
+        .lines()
+        .find(|line| line.starts_with("GitLab"))
+        .unwrap();
+    assert!(gitlab.ends_with("· locked"), "{list}");
 }

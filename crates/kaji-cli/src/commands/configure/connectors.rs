@@ -483,17 +483,22 @@ pub enum ConnectorChoice {
 }
 
 /// The connectors list: one row per connector with its address and token status.
-pub fn connectors_screen(statuses: &[ConnectorStatus], columns: usize) -> Screen<ConnectorChoice> {
+pub fn connectors_screen(
+    statuses: &[ConnectorStatus],
+    columns: usize,
+    locked: &[ConnectorKind],
+) -> Screen<ConnectorChoice> {
     let total = label_width(columns);
     let rows: Vec<Row<ConnectorChoice>> = statuses
         .iter()
         .map(|status| {
+            let mut text = state(status, None);
+            if locked.contains(&status.kind) {
+                text.push_str(" · locked");
+            }
             row(
                 ConnectorChoice::Edit(status.kind),
-                layout(
-                    &[(status.kind.label(), 10), (state(status, None).as_str(), 0)],
-                    total,
-                ),
+                layout(&[(status.kind.label(), 10), (text.as_str(), 0)], total),
             )
         })
         .collect();
