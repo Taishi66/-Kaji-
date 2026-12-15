@@ -664,3 +664,31 @@ fn doctor_fails_on_a_machine_that_is_not_set_up() {
         describe(&doctor)
     );
 }
+
+#[cfg(feature = "otel")]
+#[test]
+fn with_the_content_switch_off_the_log_export_keeps_only_warnings_and_errors() {
+    let machine = Machine::new(fake_server());
+    let output = machine
+        .command(&["run", "-t", "hi"])
+        .env("OTEL_TRACES_EXPORTER", "console")
+        .env("OTEL_METRICS_EXPORTER", "console")
+        .env("OTEL_LOGS_EXPORTER", "console")
+        .env(
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+            "false",
+        )
+        .output()
+        .unwrap();
+    let exported = stdout(&output);
+    let severities: Vec<&str> = exported
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("SeverityText: "))
+        .collect();
+    assert!(
+        severities
+            .iter()
+            .all(|severity| *severity == "\"WARN\"" || *severity == "\"ERROR\""),
+        "{severities:?}\n{exported}"
+    );
+}

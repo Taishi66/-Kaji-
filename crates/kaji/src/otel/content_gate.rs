@@ -130,8 +130,13 @@ impl Logger for ContentFreeLogger {
         self.0.emit(record.0);
     }
 
+    /// Repeats the level and target rule of the layer filter: the per-layer
+    /// filter alone lets INFO through once the traces and metrics layers sit
+    /// beside it under the global dispatcher.
     fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
-        self.0.event_enabled(level, target, name)
+        level >= Severity::Warn
+            && target.starts_with("kaji")
+            && self.0.event_enabled(level, target, name)
     }
 }
 
