@@ -25,6 +25,7 @@ pub struct SecretTransaction<'a> {
     previous: Vec<(String, Option<Value>)>,
     config_file: PathBuf,
     config_before: Option<Vec<u8>>,
+    created_files: Vec<PathBuf>,
     committed: bool,
 }
 
@@ -37,6 +38,7 @@ impl<'a> SecretTransaction<'a> {
             previous: Vec::new(),
             config_file,
             config_before,
+            created_files: Vec::new(),
             committed: false,
         }
     }
@@ -75,6 +77,15 @@ impl<'a> SecretTransaction<'a> {
         }
     }
 
+    /// A custom provider was just created: its definition file and its key
+    /// go away on rollback.
+    pub fn created_provider(&mut self, definition: PathBuf, secret: &str) {
+        self.created_files.push(definition);
+        if !self.previous.iter().any(|(name, _)| name == secret) {
+            self.previous.push((secret.to_string(), None));
+        }
+    }
+
     pub fn touched_keys(&self) -> Vec<&str> {
         self.previous
             .iter()
@@ -89,6 +100,13 @@ impl<'a> SecretTransaction<'a> {
     /// Undoes everything written so far; the transaction stays open.
     pub fn rollback(&mut self) {
         self.restore_config_file();
+        for file in self.created_files.drain(..) {
+            if let Err(error) = std::fs::remove_file(&file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, file = %file.display(), "could not remove a created file");
+                }
+            }
+        }
         for (key, before) in self.previous.drain(..).rev() {
             let result = match before {
                 Some(value) => self.config.set_secret(&key, &value),
