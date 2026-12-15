@@ -64,9 +64,25 @@ pub struct ForgeState {
     /// mémoire le tick suivant les rendrait à la liste dont on vient de les
     /// sortir.
     retired: HashSet<String>,
+    /// Delegated tasks known only from their tool notifications: a
+    /// synchronous delegate never appears in the background snapshot, so its
+    /// absence there does not mean it finished. It ends with the turn.
+    inline: HashSet<String>,
 }
 
 impl ForgeState {
+    /// The turn that ran the synchronous delegates is over: they are too.
+    pub fn finish_inline(&mut self) {
+        for id in std::mem::take(&mut self.inline) {
+            if let Some(task) = self.tasks.get_mut(&id) {
+                if task.status == ForgeStatus::Running {
+                    task.status = ForgeStatus::Done;
+                    task.current_tool = None;
+                }
+            }
+        }
+    }
+
     /// Le snapshot fait autorité sur le statut. Une tâche annulée localement
     /// ne repasse pas `Running` le temps que summon la retire, et une tâche
     /// `Running` qui disparaît du snapshot finit `Done` — aucune ligne ne
@@ -79,6 +95,7 @@ impl ForgeState {
             if self.retired.contains(&entry.id) {
                 continue;
             }
+            self.inline.remove(&entry.id);
             match self.tasks.get_mut(&entry.id) {
                 Some(task) => {
                     task.description = entry.description;
@@ -110,7 +127,10 @@ impl ForgeState {
         }
 
         for task in self.tasks.values_mut() {
-            if task.status == ForgeStatus::Running && !seen.contains(&task.id) {
+            if task.status == ForgeStatus::Running
+                && !seen.contains(&task.id)
+                && !self.inline.contains(&task.id)
+            {
                 task.status = ForgeStatus::Done;
                 task.current_tool = None;
             }
@@ -131,17 +151,20 @@ impl ForgeState {
         }
         match self.tasks.get_mut(subagent_id) {
             Some(task) => task.current_tool = Some(tool_name.to_string()),
-            None => self.insert(ForgeTask {
-                id: subagent_id.to_string(),
-                description: subagent_id.to_string(),
-                status: ForgeStatus::Running,
-                current_tool: Some(tool_name.to_string()),
-                elapsed_secs: 0,
-                turns: 0,
-                result: None,
-                error: None,
-                seq: 0,
-            }),
+            None => {
+                self.inline.insert(subagent_id.to_string());
+                self.insert(ForgeTask {
+                    id: subagent_id.to_string(),
+                    description: format!("delegated task · session {subagent_id}"),
+                    status: ForgeStatus::Running,
+                    current_tool: Some(tool_name.to_string()),
+                    elapsed_secs: 0,
+                    turns: 0,
+                    result: None,
+                    error: None,
+                    seq: 0,
+                })
+            }
         }
     }
 
@@ -246,6 +269,21 @@ fn reconciled_status(status: SubagentTaskStatus) -> ForgeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synchronous delegate shows only through its tool notifications: it
+    /// stays running while the background snapshot ticks, and ends with the
+    /// turn. It used to read "done" at the first tick.
+    #[test]
+    fn a_synchronous_delegate_runs_until_its_turn_ends() {
+        let mut forge = ForgeState::default();
+        forge.apply_tool_notification("20261215_3", "shell");
+        forge.apply_snapshot(Vec::new());
+        let task = &forge.tasks["20261215_3"];
+        assert_eq!(task.status, ForgeStatus::Running);
+        assert!(task.description.contains("delegated task"), "{task:?}");
+        forge.finish_inline();
+        assert_eq!(forge.tasks["20261215_3"].status, ForgeStatus::Done);
+    }
 
     fn ids(state: &ForgeState) -> Vec<&str> {
         state
@@ -412,7 +450,7 @@ mod tests {
         let mut state = ForgeState::default();
         state.apply_tool_notification("t1", "developer__shell");
 
-        assert_eq!(state.tasks["t1"].description, "t1");
+        assert_eq!(state.tasks["t1"].description, "delegated task · session t1");
         assert_eq!(state.tasks["t1"].status, ForgeStatus::Running);
 
         state.apply_snapshot(vec![snapshot("t1", SubagentTaskStatus::Running)]);

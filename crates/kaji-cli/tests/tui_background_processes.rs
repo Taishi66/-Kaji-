@@ -329,7 +329,7 @@ async fn assert_the_developer_sees_and_stops_processes(engine: Option<&str>) {
         "{label}"
     );
     assert!(
-        screen(&app, 80, 20).contains("stop p1? y: TERM then KILL"),
+        screen(&app, 80, 20).contains("stop p1? y: stop it · other key: keep it"),
         "{label}"
     );
     let events_before = session.event_count().await;

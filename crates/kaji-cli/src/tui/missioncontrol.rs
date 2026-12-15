@@ -541,7 +541,7 @@ pub fn scene(app: &App, now: Instant) -> Scene {
 
 fn confirm_question(confirm: &Confirm) -> String {
     match confirm {
-        Confirm::StopProcess(id) => format!("stop {id}? y: TERM then KILL · other key: keep it"),
+        Confirm::StopProcess(id) => format!("stop {id}? y: stop it · other key: keep it"),
         Confirm::StopTurn => "stop the current turn? y: stop · other key: keep it".to_string(),
     }
 }

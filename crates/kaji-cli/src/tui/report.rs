@@ -16,20 +16,21 @@ const CONTEXT_GAUGE_WIDTH: usize = 30;
 const CONTEXT_CATEGORY_GAUGE_WIDTH: usize = 10;
 const CONTEXT_LABEL_WIDTH: usize = 10;
 
-/// Espace fine insécable — séparateur de milliers à la française.
-const THIN_SPACE: char = '\u{202f}';
+/// A comma, not a space: the chat wraps on spaces, and a thin space split
+/// `76 800` across two lines.
+const THOUSANDS: char = ',';
 
 const DOCKER_COL_CAPS: [usize; 4] = [22, 30, 22, 26];
 
-/// Formate un compte de tokens avec séparateur de milliers `THIN_SPACE`
-/// (ex. `139 286`).
+/// Formate un compte de tokens avec séparateur de milliers `THOUSANDS`
+/// (e.g. `139,286`).
 pub fn fmt_tokens(n: u64) -> String {
     let digits = n.to_string();
     let len = digits.len();
     let mut out = String::with_capacity(len + len / 3);
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (len - i).is_multiple_of(3) {
-            out.push(THIN_SPACE);
+            out.push(THOUSANDS);
         }
         out.push(c);
     }
@@ -726,11 +727,11 @@ mod tests {
         assert_eq!(fmt_tokens(0), "0");
         assert_eq!(fmt_tokens(20), "20");
         assert_eq!(fmt_tokens(999), "999");
-        assert_eq!(fmt_tokens(1_314), "1\u{202f}314");
-        assert_eq!(fmt_tokens(34_242), "34\u{202f}242");
-        assert_eq!(fmt_tokens(139_286), "139\u{202f}286");
-        assert_eq!(fmt_tokens(9_904), "9\u{202f}904");
-        assert_eq!(fmt_tokens(1_000_000), "1\u{202f}000\u{202f}000");
+        assert_eq!(fmt_tokens(1_314), "1,314");
+        assert_eq!(fmt_tokens(34_242), "34,242");
+        assert_eq!(fmt_tokens(139_286), "139,286");
+        assert_eq!(fmt_tokens(9_904), "9,904");
+        assert_eq!(fmt_tokens(1_000_000), "1,000,000");
     }
 
     #[test]
@@ -815,12 +816,9 @@ mod tests {
         );
         assert_eq!(
             text[5],
-            " 5h        32\u{202f}928     1\u{202f}314   34\u{202f}242   n/a  23 % of 7d"
+            " 5h        32,928     1,314   34,242   n/a  23 % of 7d"
         );
-        assert_eq!(
-            text[6],
-            " 7d       139\u{202f}286     9\u{202f}904  149\u{202f}190   n/a  —"
-        );
+        assert_eq!(text[6], " 7d       139,286     9,904  149,190   n/a  —");
         assert_eq!(text[7], "cost unavailable: provider has no pricing");
         assert_eq!(text.len(), 8);
     }
@@ -856,7 +854,7 @@ mod tests {
             .find(|l| l.contains("budget 5h"))
             .expect("budget line present");
         assert!(gauge_line.contains("43 %"));
-        assert!(gauge_line.contains("34\u{202f}242 / 80\u{202f}000 tokens"));
+        assert!(gauge_line.contains("34,242 / 80,000 tokens"));
     }
 
     #[test]
@@ -895,7 +893,7 @@ mod tests {
         let line = condense_line(&totals).expect("line present");
         assert_eq!(
             plain_text(&line),
-            "condensed: 3 results · ~1\u{202f}000 tok of history not sent (cumulative, est.)"
+            "condensed: 3 results · ~1,000 tok of history not sent (cumulative, est.)"
         );
     }
 
@@ -924,21 +922,18 @@ mod tests {
         assert_eq!(text[1], "");
         assert_eq!(
             text[2],
-            " [███░░░░░░░░░░░░░░░░░░░░░░░░░░░] 20\u{202f}100 / 200\u{202f}000 (10 %) · auto-compact at 120\u{202f}000 (60 %)"
+            " [███░░░░░░░░░░░░░░░░░░░░░░░░░░░] 20,100 / 200,000 (10 %) · auto-compact at 120,000 (60 %)"
         );
         assert_eq!(text[3], "");
-        assert_eq!(text[4], " system        4\u{202f}200   2 %  [░░░░░░░░░░]");
-        assert_eq!(text[5], " hints         1\u{202f}100   1 %  [░░░░░░░░░░]");
+        assert_eq!(text[4], " system        4,200   2 %  [░░░░░░░░░░]");
+        assert_eq!(text[5], " hints         1,100   1 %  [░░░░░░░░░░]");
         assert_eq!(text[6], " skills            —");
-        assert_eq!(text[7], " tools         3\u{202f}300   2 %  [░░░░░░░░░░]");
-        assert_eq!(text[8], " mcp           2\u{202f}500   1 %  [░░░░░░░░░░]");
+        assert_eq!(text[7], " tools         3,300   2 %  [░░░░░░░░░░]");
+        assert_eq!(text[8], " mcp           2,500   1 %  [░░░░░░░░░░]");
         assert_eq!(text[9], " memory            —");
-        assert_eq!(text[10], " messages      9\u{202f}000   5 %  [░░░░░░░░░░]");
-        assert_eq!(text[11], " free        179\u{202f}900");
-        assert_eq!(
-            text[12],
-            "last total reported by the provider: 18\u{202f}742"
-        );
+        assert_eq!(text[10], " messages      9,000   5 %  [░░░░░░░░░░]");
+        assert_eq!(text[11], " free        179,900");
+        assert_eq!(text[12], "last total reported by the provider: 18,742");
         assert_eq!(
             text[13],
             "o200k tokenizer estimate — exact figures come from the provider"
@@ -958,7 +953,7 @@ mod tests {
 
         assert_eq!(
             text[2],
-            " [███░░░░░░░░░░░░░░░░░░░░░░░░░░░] 20\u{202f}100 / 200\u{202f}000 (10 %) · auto-compact off"
+            " [███░░░░░░░░░░░░░░░░░░░░░░░░░░░] 20,100 / 200,000 (10 %) · auto-compact off"
         );
     }
 

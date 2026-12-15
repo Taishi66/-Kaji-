@@ -1987,16 +1987,13 @@ mod tests {
             (0..24).filter(|&y| buffer[(4, y)].symbol() == "/").count(),
             10
         );
-        assert!(content.contains("▸ /help"), "{content}");
-        assert!(!content.contains("/sdd"), "{content}");
+        let last = app.palette_matches().last().expect("commands").name;
+        assert!(content.contains(&format!("▸ {last}")), "{content}");
+        assert!(!content.contains("/help"), "{content}");
         assert!(
             content.contains(&format!("{0}/{0}", app::COMMANDS.len())),
             "{content}"
         );
-        assert!(matches!(
-            app.on_event(&key(KeyCode::Enter)),
-            app::Action::Help
-        ));
     }
 
     #[test]
@@ -3798,7 +3795,7 @@ mod tests {
         assert_eq!(tail, PROCESS_TAIL_80, "got:\n{screen}");
         assert!(
             screen.lines().nth(10).is_some_and(|row| {
-                row.contains(" stop p1? y: TERM then KILL · other key: keep it ─")
+                row.contains(" stop p1? y: stop it · other key: keep it ─")
                     && row.trim_end().ends_with("──╯")
             }),
             "the question sits in the bottom border, like every footer: {screen}"

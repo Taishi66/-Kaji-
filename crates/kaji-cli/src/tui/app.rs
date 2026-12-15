@@ -516,6 +516,9 @@ pub enum Action {
     ProcessStop(String),
 }
 
+/// What a newcomer opening the palette with a bare `/` needs first.
+const FIRST_IN_PALETTE: [&str; 2] = ["/help", "/quit"];
+
 /// Where a command sits in `/help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandGroup {
@@ -643,7 +646,11 @@ pub const COMMANDS: &[Command] = &[
         group: CommandGroup::Session,
         desc: "bring back a snapshot — /restore <id> (ids from /checkpoints)",
         shortcut: None,
-        run: |app| write_into_composer(app, "/restore"),
+        run: |app| {
+            write_into_composer(app, "/restore");
+            app.push_system("/restore <id>: pick an id from this list");
+            Action::Checkpoints
+        },
     },
     Command {
         name: "/clear",
@@ -848,7 +855,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/doctor",
         aliases: &[],
         group: CommandGroup::Settings,
-        desc: "check that the kaji setup works",
+        desc: "ask the model to diagnose kaji; sends it your recent CLI log",
         shortcut: None,
         run: |_| Action::Submit("/doctor".to_string()),
     },
@@ -3546,6 +3553,21 @@ impl App {
         self.input_cursor = 0;
     }
 
+    /// Ctrl+U (`to_start`) and Ctrl+K: delete from the caret to the start or
+    /// the end of the composer, as a shell line editor does.
+    fn input_kill(&mut self, to_start: bool) {
+        self.exit_history_navigation();
+        self.reset_palette_selection();
+        let at = self.input_cursor_byte();
+        if to_start {
+            self.input.replace_range(..at, "");
+            self.input_cursor = 0;
+        } else {
+            self.input.truncate(at);
+        }
+        self.update_mention_matches();
+    }
+
     fn input_cursor_end(&mut self) {
         self.input_cursor = self.input.chars().count();
     }
@@ -4071,7 +4093,16 @@ impl App {
             .iter()
             .filter(|c| c.starts_with(trimmed))
             .partition(|c| c.answers_to(trimmed));
-        exact.into_iter().chain(others).collect()
+        let mut matches: Vec<_> = exact.into_iter().chain(others).collect();
+        if trimmed == "/" {
+            matches.sort_by_key(|c| {
+                FIRST_IN_PALETTE
+                    .iter()
+                    .position(|first| *first == c.name)
+                    .unwrap_or(FIRST_IN_PALETTE.len())
+            });
+        }
+        matches
     }
 
     /// The palette is on screen: no modal is stealing the keyboard, and the
@@ -4352,6 +4383,13 @@ impl App {
         // le `y` d'une question d'annulation affichée accordait la permission
         // d'outil restée dessous.
         match self.active_modal() {
+            Some(Modal::ToolApproval)
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('t') =>
+            {
+                self.toggle_mission_control();
+                return Action::None;
+            }
             Some(Modal::ToolApproval) => return self.approval_key(key),
             Some(Modal::Gate) => {
                 return match key.code {
@@ -4470,6 +4508,21 @@ impl App {
             // couvre le besoin.
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input_cursor_home();
+                Action::None
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.input_kill(true);
+                Action::None
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.input_kill(false);
+                Action::None
+            }
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 Action::None
             }
             // Le caret du composer : ←/→ n'étaient câblés nulle part ici, une
@@ -4638,8 +4691,8 @@ impl App {
                     self.push_history(&text);
                     if let Some(arg) = restore_command_arg(&text) {
                         if arg.is_empty() {
-                            self.push_system("usage: /restore <id>");
-                            return Action::None;
+                            self.push_system("/restore <id>: pick an id from this list");
+                            return Action::Checkpoints;
                         }
                         // premortem PM6: the store's bare-repo index is not
                         // safe under concurrent git ops — refuse rather than
@@ -4886,6 +4939,7 @@ impl App {
             AgentEvent::McpNotification((_, notification)) => {
                 self.apply_mcp_notification(notification)
             }
+            AgentEvent::HistoryReplaced(conversation) if conversation.messages().is_empty() => {}
             AgentEvent::HistoryReplaced(_) => self.push_system("— history compacted —"),
         }
     }
@@ -4923,6 +4977,9 @@ impl App {
         let output = i64::from(usage.usage.output_tokens.unwrap_or(0));
         self.tokens_turn_in += input;
         self.tokens_turn_out += output;
+        if input > 0 && (self.turn_active || self.turn_pending) {
+            self.context_used = usize::try_from(input + output).ok();
+        }
         self.last_call = Some(LastCall {
             input_tokens: input,
             output_tokens: output,
@@ -7834,6 +7891,17 @@ mod tests {
         app.on_event(&key(KeyCode::Char('/')));
         assert!(app.palette_visible());
         assert_eq!(app.palette_matches().len(), COMMANDS.len());
+        let first: Vec<_> = app
+            .palette_matches()
+            .iter()
+            .take(2)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            first,
+            vec!["/help", "/quit"],
+            "a bare / leads with help and quit"
+        );
         app.on_event(&key(KeyCode::Char('s')));
         let names: Vec<_> = app.palette_matches().iter().map(|c| c.name).collect();
         assert_eq!(
@@ -8084,7 +8152,9 @@ mod tests {
     fn history_replaced_adds_system_notice() {
         let mut app = App::new(None);
         app.apply_agent_event(&kaji::agents::AgentEvent::HistoryReplaced(
-            kaji::conversation::Conversation::default(),
+            kaji::conversation::Conversation::new_unvalidated(vec![
+                Message::user().with_text("summary of the earlier turns")
+            ]),
         ));
         assert!(app.chat.iter().any(|l| l.text.contains("compact")));
     }
@@ -8810,6 +8880,11 @@ mod tests {
         app.apply_agent_event(&AgentEvent::Usage(usage.clone()));
         assert_eq!(app.tokens_turn_in, 10);
         assert_eq!(app.tokens_turn_out, 4);
+        assert_eq!(
+            app.context_used,
+            Some(14),
+            "the context in use follows each model call, not only the turn end"
+        );
         assert_eq!(app.tokens_total_in, 0);
         assert_eq!(app.tokens_total_out, 0);
 
@@ -12110,7 +12185,10 @@ mod tests {
             .apply_tool_notification("task_7", "developer__shell");
         app.focus = Focus::Forge;
         app.on_event(&key(KeyCode::Enter));
-        assert_eq!(app.viewer.as_ref().expect("fiche").path, "遣 task_7");
+        assert_eq!(
+            app.viewer.as_ref().expect("fiche").path,
+            "遣 delegated task · session task_7"
+        );
 
         app.forge.apply_snapshot(vec![snapshot(
             "task_7",

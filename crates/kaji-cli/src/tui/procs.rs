@@ -377,7 +377,7 @@ pub fn tail_lines(tail: &Tail, width: usize, height: usize) -> Vec<String> {
 pub fn footer(panel: &ProcsPanel, width: usize) -> String {
     match (&panel.confirm_stop, &panel.tail) {
         (Some(id), _) => gitstatus::truncate_cells(
-            &format!("stop {id}? y: TERM then KILL · other key: keep it"),
+            &format!("stop {id}? y: stop it · other key: keep it"),
             width,
         ),
         (None, Some(tail)) if tail.scroll > 0 => {
@@ -584,7 +584,7 @@ mod tests {
         assert!(gitstatus::display_width(&footer(&panel, width)) <= width);
         panel.confirm_stop = Some("p1".to_string());
         let question = footer(&panel, width);
-        assert!(question.starts_with("stop p1? y: TERM"), "{question}");
+        assert!(question.starts_with("stop p1? y: stop it"), "{question}");
         assert!(gitstatus::display_width(&question) <= width);
     }
 

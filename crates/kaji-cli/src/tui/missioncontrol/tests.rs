@@ -868,7 +868,7 @@ fn a_pending_confirmation_takes_the_footer() {
 
     assert_eq!(
         footer_text(&scene, 0, 80),
-        "stop p1? y: TERM then KILL · other key: keep it"
+        "stop p1? y: stop it · other key: keep it"
     );
 }
 

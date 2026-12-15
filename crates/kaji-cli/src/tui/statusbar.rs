@@ -165,10 +165,10 @@ impl LiveFigures {
                 (((used as f64 / limit as f64) * 100.0).round() as u64).min(999)
             ),
             (Some(used), None) => format!(
-                "ctx ≈{}/?{stale}",
+                "ctx ≈{}{stale}",
                 metric_count(i64::try_from(used).unwrap_or(i64::MAX))
             ),
-            _ => format!("ctx {}", if app.context_refreshing { "…" } else { "?" }),
+            _ => format!("ctx {}", if app.context_refreshing { "…" } else { "n/a" }),
         };
         let last = app.last_call.map(|call| {
             let cache = call
@@ -715,11 +715,11 @@ mod tests {
         assert_eq!(figures.procs.as_deref(), Some("2 procs"));
 
         app.model = "deepseek-v4.1-flash".to_string();
+        app.apply_agent_event(&usage_event(None));
         app.context_used = Some(4096);
         app.context_limit = Some(128000);
         app.context_refreshing = false;
         app.cost_total = Some(0.0012);
-        app.apply_agent_event(&usage_event(None));
         assert_eq!(
             text(&render_telemetry(&app, 80)),
             "deepseek-v4.1-flash · ctx 3% · $0.0012 · shell 0s · 2 procs"
@@ -777,7 +777,11 @@ mod tests {
         app.model = "local".to_string();
         app.context_used = Some(1000);
         app.context_refreshing = false;
-        assert!(text(&render_telemetry(&app, 120)).contains("ctx ≈1.0k/?"));
+        let telemetry = text(&render_telemetry(&app, 120));
+        assert!(telemetry.contains("ctx ≈1.0k "), "{telemetry}");
+        app.context_used = None;
+        let telemetry = text(&render_telemetry(&app, 120));
+        assert!(telemetry.contains("ctx n/a"), "{telemetry}");
     }
 
     fn app_at(dir: &str) -> App {
