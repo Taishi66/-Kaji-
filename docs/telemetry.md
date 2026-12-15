@@ -51,10 +51,10 @@ only:
   `session.id` / `session.agent_type` / `session.user`. The message body and
   every other field are removed, because messages can quote prompts, commands
   and file paths.
-- **Metrics** carry counters whose attributes are bounded labels (session
-  type, exit type, tool name, recipe name, command name, security action).
-  Durations, token totals and request or finding identifiers are not metric
-  labels.
+- **Metrics** carry numbers and the bounded labels listed under
+  [Team metrics](#team-metrics). The content switch does not change them: no
+  metric ever carries prompt, reply, tool argument, tool output, command or
+  path text, a raw user name, or a session or request id.
 
 With the switch set to `true`, spans additionally carry the prompt and reply
 (`gen_ai.input.messages`, `gen_ai.output.messages`), tool arguments and results
@@ -63,9 +63,104 @@ in full at the configured level from every crate. Only enable it on a collector
 that is allowed to store source code and conversations.
 
 Both agent loops (the legacy loop and `KAJI_STATE_MACHINE=1`) produce the same
-tool span: name `execute_tool`, attributes `gen_ai.tool.name`,
-`gen_ai.tool.call.id`, and `error.type` when the call failed (`tool_error`,
-`tool_execution_error`, `hook_denied`).
+spans, so summing `gen_ai.usage.*` over spans counts each call once:
+
+- one `invoke_agent` span per turn (`reply`), carrying `session.user`,
+  `session.agent_type`, `gen_ai.conversation.id`, `gen_ai.provider.name`,
+  `gen_ai.request.model` and the turn's token totals;
+- one `chat` span per model call, carrying that call's tokens, and
+  `error.type` when the call failed. The state machine wraps it in an
+  `inference` span that carries no usage;
+- one `execute_tool` span per tool call: `gen_ai.tool.name`,
+  `gen_ai.tool.call.id`, and `error.type` when the call failed (`tool_error`,
+  `tool_execution_error`, `hook_denied`).
+
+### Team metrics
+
+Metrics for an IT department: what kaji costs, which models a team uses, how
+fast they answer, how often tools fail and how often a permission is denied.
+A ready collector, OpenShift manifests and Grafana dashboard live in
+[`deploy/telemetry/`](../deploy/telemetry/README.md).
+
+Names follow the OpenTelemetry GenAI semantic conventions, release v0.1.0 of
+`open-telemetry/semantic-conventions-genai` (status Development), where one
+exists; the `kaji.*` instruments have no convention. Durations use the
+advised buckets (0.01 s to 81.92 s, doubling). Both agent loops emit every
+instrument at the same points; replayed turns emit nothing.
+
+| Instrument | Type | Unit | Labels besides the common ones |
+|---|---|---|---|
+| `gen_ai.client.inference.usage.input_tokens` | counter | `{token}` | operation, provider, response model, token modality |
+| `gen_ai.client.inference.usage.output_tokens` | counter | `{token}` | same |
+| `gen_ai.client.inference.usage.cache_read.input_tokens` | counter | `{token}` | same |
+| `gen_ai.client.inference.usage.cache_write.input_tokens` | counter | `{token}` | same |
+| `gen_ai.client.inference.duration` | histogram | `s` | operation, provider, request model, response model, `error.type` on failure |
+| `gen_ai.client.inference.time_to_first_chunk` | histogram | `s` | operation, provider, request model, response model |
+| `gen_ai.execute_tool.duration` | histogram | `s` | operation, tool name, `kaji.outcome`, `error.type` unless ok |
+| `kaji.cost.usd` | counter (f64) | `{USD}` | operation, provider, response model, `kaji.cost.source` |
+| `kaji.provider.retries` | counter | `{retry}` | provider, `error.type` |
+| `kaji.compactions` | counter | `{compaction}` | `kaji.outcome` (`ok`, `error`) |
+| `kaji.permission.decisions` | counter | `{decision}` | `kaji.permission.mode`, `kaji.permission.decision` |
+| `kaji.sessions.opened` | counter | `{session}` | none |
+| `kaji.sessions.closed` | counter | `{session}` | none |
+| `kaji.background_processes.started` | counter | `{process}` | none |
+
+Common labels on every point: `kaji.version`, `user.hash`,
+`kaji.project.hash`, `kaji.agent.loop` (`legacy`, `state_machine`; absent on retries,
+sessions and background processes), and `kaji.team` when a team is set.
+
+Label values:
+
+- `gen_ai.operation.name`: `chat` or `execute_tool`.
+  `gen_ai.token.modality`: `unknown` (providers report no split by modality).
+- `kaji.outcome` for tools: `ok`, `error`, `interrupted` (cancelled, or the
+  turn ended before the result), `denied` (a hook or the user refused it).
+- `kaji.permission.decision`: `allowed`, `denied`, `asked`.
+  `kaji.permission.mode`: `auto`, `approve`, `smart_approve`, `chat`.
+- `kaji.cost.source`: `provider_reported`, `estimated` (priced from the
+  pricing table), or `unknown`: the model has no price, the point is `0` and
+  says so rather than passing for a free call.
+- `error.type`: the provider error kind (`rate_limited`, `server_error`, …),
+  `interrupted` for a model call cut short, the tool outcome for tools.
+
+Sessions: one per agent instance, so subagents and scheduled runs count.
+Active sessions are `opened - closed`; a process killed with `SIGKILL` never
+reports its close.
+
+**Team label.** Set `KAJI_TELEMETRY_TEAM` or the config key
+`kaji_telemetry_team` (trimmed, at most 64 characters) to add `kaji.team` to
+every point. It is a metric label rather than a resource attribute such as
+`service.namespace` so that it survives the collector's resource filtering and
+reaches Prometheus as `kaji_team`.
+
+**Guarantees, and how they are checked.**
+
+- The label allowlist (`LABEL_ALLOWLIST` in
+  `crates/kaji/src/telemetry_metrics.rs`) is the only source of label keys;
+  `otel_metrics_test` fails if a point carries any other key, in either loop.
+- The same test puts a sentinel string in the prompt, the MCP tool
+  arguments and output, and a background command, with the content switch
+  off and on, and fails if it reaches any metric name, description, unit,
+  label or label value.
+- `otel_metrics_test` also runs one scripted turn through each loop and
+  fails if the two loops differ in instruments or label keys.
+- The collector in `deploy/telemetry/` keeps only these labels again
+  (`keep_keys`), and drops every resource attribute except `service.name`
+  and `service.namespace`.
+
+Older counters emitted through `tracing` (`kaji.session_starts`,
+`kaji.tool_calls`, `kaji.recipe_runs`, `kaji.prompt_injection_*`, …) are still
+exported. They carry their own labels (session type, recipe or command name,
+security action, and the event's static message), which the allowlist above
+does not cover; the kit's collector reduces them to the allowlist.
+
+**Settings hub.** The Telemetry row of `kaji configure` shows and sets the
+OTLP endpoint (`otel_exporter_otlp_endpoint`) and the content switch
+(`otel_instrumentation_genai_capture_message_content`); an environment
+variable of the same name wins and is shown as such. The row turns team
+metrics on or off together with the other signals: they go wherever the
+endpoint points. The content switch has no effect on metrics. The team label
+is not on the row; set it in the config file or the environment.
 
 ### Identity attributes
 
@@ -78,6 +173,7 @@ Every signal carries these resource attributes:
 | `host.name` | machine host name |
 | `user.hash` | first 16 hex characters of SHA-256 over the OS login (`$USER`, then `$LOGNAME`). Stable for a login, never the login itself. |
 | `kaji.project.hash` | same hash over the git root of the directory kaji was started in (the directory itself outside a repository). The same repository cloned at two paths yields two values. |
+| `service.instance.id` | random per process, so a collector can add up the counters of many kaji processes. Never a metric label. |
 
 These are pseudonyms, not anonymisation: anyone who can guess a login or a path
 can recompute its hash. Add team or environment labels with
