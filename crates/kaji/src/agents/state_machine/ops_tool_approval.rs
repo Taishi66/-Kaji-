@@ -193,6 +193,7 @@ impl Operation for ToolApprovalOperation<'_> {
                 let action_required = emit.message(action_required).await;
                 effects.push(action_required.into());
 
+                let mut live_answer = None;
                 if let Some(answer) = replayed_answer {
                     effects.push(emit.message(answer).await.into());
                 } else if let Some(confirmation_rx) = confirmation_rx {
@@ -203,6 +204,7 @@ impl Operation for ToolApprovalOperation<'_> {
                             "Confirmation channel closed for request {}", request.id
                         ))?,
                     };
+                    live_answer = Some(confirmation.permission.clone());
                     let answer = Message::user()
                         .with_content(MessageContent::action_required_tool_confirmation_response(
                             request.id.clone(),
@@ -212,19 +214,29 @@ impl Operation for ToolApprovalOperation<'_> {
                     effects.push(emit.message(answer).await.into());
                 }
 
-                if let Some(finding_id) =
-                    get_security_finding_id_from_results(&request.id, &inspection_results)
-                {
+                if let (Some(finding_id), Some(permission)) = (
+                    get_security_finding_id_from_results(&request.id, &inspection_results),
+                    live_answer,
+                ) {
+                    let action = if permission.allows_execution() {
+                        "ALLOW"
+                    } else {
+                        "BLOCK"
+                    };
                     tracing::info!(
                         monotonic_counter.kaji.prompt_injection_user_decisions = 1,
-                        security.event_type = "approval_request",
-                        "security finding: approval request counted"
+                        security.event_type = "user_decision",
+                        security.action = action,
+                        user.decision = ?permission,
+                        "security finding: user decision counted"
                     );
                     tracing::info!(
-                        security.event_type = "approval_request",
+                        security.event_type = "user_decision",
+                        security.action = action,
                         security.finding_id = %finding_id,
                         tool.request_id = %request.id,
-                        "security finding: approval requested"
+                        user.decision = ?permission,
+                        "security finding: user decision"
                     );
                 }
             }

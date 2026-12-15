@@ -104,6 +104,19 @@ pub(super) fn chat_span(
     )
 }
 
+/// Wraps one inference step of the state machine. The model call inside it
+/// has its own `chat` span, shared with the legacy loop, which carries the
+/// usage: this one carries none, so the call is counted once.
+fn inference_span(session_id: &str) -> tracing::Span {
+    tracing::info_span!(
+        target: "kaji::state_machine",
+        "inference",
+        "kaji.chat.purpose" = "inference",
+        "error.type" = tracing::field::Empty,
+        session.id = %session_id,
+    )
+}
+
 pub(super) fn record_chat_usage(span: &tracing::Span, usage: &ProviderUsage) {
     span.record("gen_ai.response.model", usage.model.as_str());
     if let Some(tokens) = usage.usage.input_tokens {
@@ -451,12 +464,7 @@ impl Inference for InferenceRunner<'_> {
             return not_applicable();
         }
 
-        let span = chat_span(
-            self.provider.as_ref(),
-            &self.model_config,
-            &session.id,
-            "inference",
-        );
+        let span = inference_span(&session.id);
 
         async {
             #[cfg(feature = "code-mode")]
@@ -652,7 +660,6 @@ impl Inference for InferenceRunner<'_> {
                         if let Some(usage) =
                             crate::agents::reply_parts::usage_after_cancel(&mut stream).await
                         {
-                            record_chat_usage(&tracing::Span::current(), &usage);
                             usage_effects.push(StateEffect::RecordUsage(usage));
                         }
                         break;
@@ -668,8 +675,6 @@ impl Inference for InferenceRunner<'_> {
                             }
                         };
                         if let Some(usage) = usage_opt {
-                            let span = tracing::Span::current();
-                            record_chat_usage(&span, &usage);
                             usage_effects.push(StateEffect::RecordUsage(usage));
                         }
                         if let Some(mut chunk) = msg_opt {
@@ -731,7 +736,6 @@ impl Inference for InferenceRunner<'_> {
                         &tools,
                     )
                     .await?;
-                    record_chat_usage(&tracing::Span::current(), &usage);
                     usage_effects.push(StateEffect::RecordUsage(usage));
                 }
             }

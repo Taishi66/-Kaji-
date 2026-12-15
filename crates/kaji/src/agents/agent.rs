@@ -2548,6 +2548,8 @@ impl Agent {
         }
 
         let model_config = self.model_config_for_session(&session_id).await?;
+        let model_config_name = model_config.model_name.clone();
+        let provider_name = provider.get_name().to_string();
 
         let context_limit = provider
             .get_context_limit(&model_config)
@@ -2563,6 +2565,8 @@ impl Agent {
             steer_queue,
         );
         let reply_span = tracing::Span::current();
+        reply_span.record("gen_ai.request.model", model_config_name.as_str());
+        reply_span.record("gen_ai.provider.name", provider_name.as_str());
 
         Ok(Box::pin(
             event_stream(cancel, self.idgen.clone(), move |emit| async move {
@@ -2763,7 +2767,13 @@ impl Agent {
             trace_input,
             trace_output = tracing::field::Empty,
             session.id = %session_config.id,
+            session.user = %crate::telemetry_policy::user_hash(),
+            session.host = %crate::session_context::session_host(),
+            session.agent_type = "kaji",
             gen_ai.operation.name = "invoke_agent",
+            gen_ai.conversation.id = %session_config.id,
+            gen_ai.provider.name = tracing::field::Empty,
+            gen_ai.request.model = tracing::field::Empty,
             gen_ai.input.messages = tracing::field::Empty,
             gen_ai.output.messages = tracing::field::Empty,
             gen_ai.usage.input_tokens = tracing::field::Empty,
@@ -3425,15 +3435,14 @@ impl Agent {
             session.user = %crate::telemetry_policy::user_hash(),
             session.host = %crate::session_context::session_host(),
             session.agent_type = "kaji",
-            gen_ai.operation.name = "invoke_agent",
             gen_ai.conversation.id = %session_config.id,
             gen_ai.request.model = %model_config.model_name,
             gen_ai.provider.name = %provider_name,
             gen_ai.input.messages = tracing::field::Empty,
             gen_ai.output.messages = tracing::field::Empty,
-            gen_ai.usage.input_tokens = tracing::field::Empty,
-            gen_ai.usage.output_tokens = tracing::field::Empty,
         );
+        reply_span.record("gen_ai.request.model", model_config.model_name.as_str());
+        reply_span.record("gen_ai.provider.name", provider_name.as_str());
         if gen_ai_telemetry::capture_message_content() {
             if let Some(last_user_msg) = conversation
                 .messages()
@@ -4633,7 +4642,6 @@ impl Agent {
                     reply_span.record("gen_ai.output.messages", output_json.as_str());
                 }
             }
-            gen_ai_telemetry::record_usage(&tracing::Span::current(), &turn_total_usage);
             gen_ai_telemetry::record_usage(&reply_span, &turn_total_usage);
 
             if !stop_hook_handled_for_exit {
