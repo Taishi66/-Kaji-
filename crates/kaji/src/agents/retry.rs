@@ -7,6 +7,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::agents::platform_extensions::developer::sandbox::{sandboxed_output, ShellSandbox};
 use crate::subprocess::SubprocessExt;
 
 use crate::agents::types::SessionConfig;
@@ -230,7 +231,10 @@ pub async fn execute_shell_command(
         "Executing shell command with timeout {:?}: {}",
         timeout, command
     );
-    let _ = working_dir;
+
+    if ShellSandbox::from_env()? == ShellSandbox::Workspace {
+        return sandboxed_output(working_dir, command, timeout).await;
+    }
 
     let future = async {
         let mut cmd = if cfg!(target_os = "windows") {
