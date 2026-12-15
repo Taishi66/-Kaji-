@@ -95,6 +95,40 @@ mod unix {
             stdout,
             "a background start scrubs the same environment as a foreground command"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let running = tool
+                .shell(ShellParams {
+                    command: "sleep 300".to_owned(),
+                    background: true,
+                    timeout_secs: Some(0),
+                    ..Default::default()
+                })
+                .await;
+            let header = running
+                .content
+                .iter()
+                .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+                .collect::<String>();
+            let pgid = header
+                .split("pid ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .expect("a pid in the header");
+            let guards = Command::new("pgrep")
+                .args(["-f", &format!("kaji-process-guard {pgid}$")])
+                .output()
+                .unwrap();
+            let guard = String::from_utf8_lossy(&guards.stdout).trim().to_owned();
+            assert!(!guard.is_empty(), "the job has a lifeline guard");
+            let environment = std::fs::read(format!("/proc/{guard}/environ")).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&environment),
+                "PATH=/usr/bin:/bin\0",
+                "the lifeline guard starts from an empty environment"
+            );
+            tool.shutdown_processes().await;
+        }
         assert_eq!(
             std::env::var("OPENAI_API_KEY").unwrap(),
             "fake-parent-provider-key"
