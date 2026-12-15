@@ -190,9 +190,8 @@ mod tests {
         F: FnOnce(),
     {
         let root = TempDir::new().unwrap();
-        std::env::set_var("KAJI_PATH_ROOT", root.path());
+        let _env = env_lock::lock_env([("KAJI_PATH_ROOT", Some(root.path().to_str().unwrap()))]);
         test();
-        std::env::remove_var("KAJI_PATH_ROOT");
     }
 
     #[test]

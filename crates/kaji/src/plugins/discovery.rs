@@ -340,13 +340,11 @@ mod tests {
             r#"{"enabledPlugins":["demo"]}"#,
         );
 
-        let prev = std::env::var("KAJI_PATH_ROOT").ok();
-        unsafe { std::env::set_var("KAJI_PATH_ROOT", fake_home.path()) };
-        let found = discover(project);
-        match prev {
-            Some(v) => unsafe { std::env::set_var("KAJI_PATH_ROOT", v) },
-            None => unsafe { std::env::remove_var("KAJI_PATH_ROOT") },
-        }
+        let found = {
+            let _env =
+                env_lock::lock_env([("KAJI_PATH_ROOT", Some(fake_home.path().to_str().unwrap()))]);
+            discover(project)
+        };
 
         assert!(
             found.iter().any(|p| p.name == "demo"),
