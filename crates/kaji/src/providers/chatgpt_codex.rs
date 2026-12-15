@@ -331,11 +331,9 @@ fn get_cache_path() -> PathBuf {
 
 impl TokenCache {
     pub(crate) fn new() -> Self {
-        let cache_path = get_cache_path();
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        Self {
+            cache_path: get_cache_path(),
         }
-        Self { cache_path }
     }
 
     fn load(&self) -> Option<TokenData> {
@@ -1059,6 +1057,16 @@ impl Provider for ChatGptCodexProvider {
 mod tests {
     use super::*;
     use crate::conversation::message::Message;
+
+    /// Looking at the token cache, as every first run does, leaves no empty
+    /// directory behind: the directory appears with the first saved token.
+    #[test]
+    fn a_token_cache_creates_nothing_until_it_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let _env = env_lock::lock_env([("KAJI_PATH_ROOT", Some(root.path().to_str().unwrap()))]);
+        assert!(!TokenCache::new().has_token());
+        assert!(!get_cache_path().parent().unwrap().exists());
+    }
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use kaji_test_support::TEST_IMAGE_B64;
     use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ErrorData};

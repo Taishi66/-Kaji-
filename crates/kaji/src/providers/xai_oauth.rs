@@ -108,11 +108,9 @@ fn get_cache_path() -> PathBuf {
 
 impl TokenCache {
     pub(crate) fn new() -> Self {
-        let cache_path = get_cache_path();
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        Self {
+            cache_path: get_cache_path(),
         }
-        Self { cache_path }
     }
 
     fn load(&self) -> Option<TokenData> {

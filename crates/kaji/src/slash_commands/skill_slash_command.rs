@@ -33,11 +33,21 @@ pub fn format_installed_skills(working_dir: Option<&Path>) -> String {
             };
             output.push_str(&format!(
                 "- **{}**{}: {}\n",
-                skill.name, kind_label, skill.description
+                skill.name,
+                kind_label,
+                user_summary(&skill.description)
             ));
         }
     }
     output
+}
+
+/// The first sentence of a skill description. The rest is often written for
+/// the model ("You MUST read…"), not for the person listing skills.
+fn user_summary(description: &str) -> &str {
+    description
+        .split_once(". ")
+        .map_or(description, |(first, _)| first)
 }
 
 pub fn resolve_command(
@@ -86,6 +96,16 @@ mod tests {
     use kaji_sdk_types::custom_requests::SourceType;
     use std::collections::HashMap;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_skill_is_listed_with_its_first_sentence_only() {
+        let description = "Reference kaji documentation to explain kaji features. You MUST read the relevant kaji docs before answering.";
+        assert_eq!(
+            user_summary(description),
+            "Reference kaji documentation to explain kaji features"
+        );
+        assert_eq!(user_summary("Formats code"), "Formats code");
+    }
 
     #[test]
     fn commands_from_sources_marks_entries_as_skill() {
