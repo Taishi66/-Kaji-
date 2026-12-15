@@ -12,6 +12,7 @@ const LAUNCH_SITES: &[(&str, usize, &str)] = &[
     ("kaji/src/acp/provider.rs", 1, "ACP agent: configure_subprocess"),
     ("kaji/src/acp/response_builder.rs", 1, "AvailableCommand::new, not a process"),
     ("kaji/src/agents/extension_manager.rs", 4, "MCP stdio, docker, uvx: child_process_client runs configure_subprocess"),
+    ("kaji/src/agents/platform_extensions/developer/process.rs", 1, "unit-test fixture; background starts spawn the command shell.rs builds"),
     ("kaji/src/agents/platform_extensions/developer/sandbox.rs", 1, "configure_subprocess"),
     ("kaji/src/agents/platform_extensions/developer/sandbox/linux.rs", 1, "bwrap command, configured by sandbox.rs; the startup probe clears the environment"),
     ("kaji/src/agents/platform_extensions/developer/shell.rs", 11, "shell: filtered environment plus configure_subprocess"),
