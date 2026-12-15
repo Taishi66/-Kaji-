@@ -18,10 +18,10 @@ use kaji::config::extensions::{
 };
 use kaji::config::paths::Paths;
 use kaji::config::permission::PermissionLevel;
+use kaji::config::signup_openrouter::OpenRouterAuth;
 use kaji::config::signup_tetrate::TetrateAuth;
 use kaji::config::{
-    configure_tetrate, Config, ConfigError, ExperimentManager, ExtensionEntry, KajiMode,
-    PermissionManager,
+    Config, ConfigError, ExperimentManager, ExtensionEntry, KajiMode, PermissionManager,
 };
 use kaji::metrics::pricing::ConfiguredPrices;
 use kaji::metrics::PriceBook;
@@ -812,11 +812,6 @@ fn key_needs_input(config: &Config, key: &ConfigKey, reenter: bool) -> bool {
     reenter || !stored
 }
 
-enum KeysOutcome {
-    Continue,
-    SignedUpInBrowser,
-}
-
 async fn configure_provider_keys(
     config: &Config,
     txn: &mut SecretTransaction<'_>,
@@ -824,7 +819,7 @@ async fn configure_provider_keys(
     detection: &rows::Detection,
     reenter: bool,
     columns: usize,
-) -> anyhow::Result<KeysOutcome> {
+) -> anyhow::Result<()> {
     let context = KeyContext {
         provider_name: &metadata.name,
         display_name: &metadata.display_name,
@@ -851,17 +846,19 @@ async fn configure_provider_keys(
             .any(|key| key.secret && key_needs_input(config, key, reenter))
         && sign_up_in_browser(&metadata.display_name)?
     {
-        let result = match metadata.name.as_str() {
-            "openrouter" => handle_openrouter_auth().await,
-            _ => handle_tetrate_auth().await,
-        };
-        return match result {
-            Ok(()) => Ok(KeysOutcome::SignedUpInBrowser),
-            Err(error) => {
-                let _ = cliclack::log::error(format!("Browser sign-in failed: {error}"));
-                Ok(KeysOutcome::Continue)
+        let secret_key = primary.iter().find(|key| key.secret);
+        match (browser_sign_up_key(&metadata.name).await, secret_key) {
+            (Ok(api_key), Some(key)) => {
+                store_secret(txn, &key.name, &api_key)?;
+                let _ =
+                    cliclack::log::success("Signed in: kaji tests the new key before saving it");
+                return Ok(());
             }
-        };
+            (Ok(_), None) => {}
+            (Err(error), _) => {
+                let _ = cliclack::log::error(format!("Browser sign-in failed: {error}"));
+            }
+        }
     }
 
     for key in &primary {
@@ -882,7 +879,16 @@ async fn configure_provider_keys(
             configure_single_key(config, txn, &context, key, reenter).await?;
         }
     }
-    Ok(KeysOutcome::Continue)
+    Ok(())
+}
+
+/// Runs the browser sign-up and returns the key it created, without saving it.
+async fn browser_sign_up_key(provider_name: &str) -> anyhow::Result<String> {
+    if provider_name == "openrouter" {
+        OpenRouterAuth::new()?.complete_flow().await
+    } else {
+        TetrateAuth::new()?.complete_flow().await
+    }
 }
 
 fn sign_up_in_browser(display_name: &str) -> anyhow::Result<bool> {
@@ -1177,12 +1183,7 @@ async fn setup_provider(
     let mut reenter = false;
 
     'keys: loop {
-        if let KeysOutcome::SignedUpInBrowser =
-            configure_provider_keys(config, &mut txn, metadata, detection, reenter, columns).await?
-        {
-            txn.commit();
-            return Ok(ProviderSetup::Saved);
-        }
+        configure_provider_keys(config, &mut txn, metadata, detection, reenter, columns).await?;
         let provider = create(provider_name, Vec::new()).await?;
 
         'models: loop {
@@ -2311,165 +2312,6 @@ pub fn configure_max_turns_dialog() -> anyhow::Result<()> {
         "Set maximum turns to {} - kaji will ask for input after {} consecutive actions",
         max_turns, max_turns
     ))?;
-
-    Ok(())
-}
-
-/// Handle OpenRouter authentication
-pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
-    use kaji::config::{configure_openrouter, signup_openrouter::OpenRouterAuth};
-    use kaji::conversation::message::Message;
-    use kaji::providers::create;
-
-    // Use the OpenRouter authentication flow
-    let mut auth_flow = OpenRouterAuth::new()?;
-    let api_key = auth_flow.complete_flow().await?;
-    println!("\nAuthentication complete!");
-
-    // Get config instance
-    let config = Config::global();
-
-    // Use the existing configure_openrouter function to set everything up
-    println!("\nConfiguring OpenRouter...");
-    configure_openrouter(config, api_key)?;
-
-    println!("✓ OpenRouter configuration complete");
-    println!("✓ Models configured successfully");
-
-    // Test configuration - get the model that was configured
-    println!("\nTesting configuration...");
-    let configured_model: String = config.get_kaji_model()?;
-    let model_config =
-        match kaji::model_config::model_config_from_user_config("openrouter", &configured_model) {
-            Ok(config) => config,
-            Err(e) => {
-                eprintln!("⚠️  Invalid model configuration: {}", e);
-                eprintln!("Your settings have been saved. Please check your model configuration.");
-                return Ok(());
-            }
-        };
-
-    match create("openrouter", Vec::new()).await {
-        Ok(provider) => {
-            let test_result = provider
-                .complete(
-                    &model_config,
-                    "You are kaji, an AI assistant.",
-                    &[Message::user().with_text("Say 'Configuration test successful!'")],
-                    &[],
-                )
-                .await;
-
-            match test_result {
-                Ok(_) => {
-                    println!("✓ Configuration test passed!");
-
-                    // Enable the developer extension by default if not already enabled
-                    let entries = get_all_extensions();
-                    let has_developer = entries
-                        .iter()
-                        .any(|e| e.config.name() == "developer" && e.enabled);
-
-                    if !has_developer {
-                        set_extension(ExtensionEntry {
-                            enabled: true,
-                            config: ExtensionConfig::Platform {
-                                name: "developer".to_string(),
-                                description: "Developer extension".to_string(),
-                                display_name: Some(kaji::config::DEFAULT_DISPLAY_NAME.to_string()),
-                                bundled: Some(true),
-                                available_tools: Vec::new(),
-                            },
-                        });
-                        println!("✓ Developer extension enabled");
-                    }
-
-                    cliclack::outro("OpenRouter setup complete! You can now use kaji.")?;
-                }
-                Err(e) => {
-                    eprintln!("⚠️  Configuration test failed: {}", e);
-                    eprintln!(
-                        "Your settings have been saved, but there may be an issue with the connection."
-                    );
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("⚠️  Failed to create provider for testing: {}", e);
-            eprintln!("Your settings have been saved. Please check your configuration.");
-        }
-    }
-    Ok(())
-}
-
-pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
-    let mut auth_flow = TetrateAuth::new()?;
-    let api_key = auth_flow.complete_flow().await?;
-
-    println!("\nAuthentication complete!");
-
-    let config = Config::global();
-
-    println!("\nConfiguring Tetrate Agent Router Service...");
-    configure_tetrate(config, api_key)?;
-
-    println!("✓ Tetrate Agent Router Service configuration complete");
-    println!("✓ Models configured successfully");
-
-    // Test configuration
-    println!("\nTesting configuration...");
-    let configured_model: String = config.get_kaji_model()?;
-    if let Err(e) = kaji::model_config::model_config_from_user_config("tetrate", &configured_model)
-    {
-        eprintln!("⚠️  Invalid model configuration: {}", e);
-        eprintln!("Your settings have been saved. Please check your model configuration.");
-        return Ok(());
-    }
-
-    match create("tetrate", Vec::new()).await {
-        Ok(provider) => {
-            let test_result = provider.fetch_supported_models().await;
-
-            match test_result {
-                Ok(_) => {
-                    println!("✓ Configuration test passed!");
-
-                    let entries = get_all_extensions();
-                    let has_developer = entries
-                        .iter()
-                        .any(|e| e.config.name() == "developer" && e.enabled);
-
-                    if !has_developer {
-                        set_extension(ExtensionEntry {
-                            enabled: true,
-                            config: ExtensionConfig::Platform {
-                                name: "developer".to_string(),
-                                description: "Developer extension".to_string(),
-                                display_name: Some(kaji::config::DEFAULT_DISPLAY_NAME.to_string()),
-                                bundled: Some(true),
-                                available_tools: Vec::new(),
-                            },
-                        });
-                        println!("✓ Developer extension enabled");
-                    }
-
-                    cliclack::outro(
-                        "Tetrate Agent Router Service setup complete! You can now use kaji.",
-                    )?;
-                }
-                Err(e) => {
-                    eprintln!("⚠️  Configuration test failed: {}", e);
-                    eprintln!(
-                        "Your settings have been saved, but there may be an issue with the connection."
-                    );
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("⚠️  Failed to create provider for testing: {}", e);
-            eprintln!("Your settings have been saved. Please check your configuration.");
-        }
-    }
 
     Ok(())
 }
