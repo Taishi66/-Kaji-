@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-const PROTECTED: [&str; 4] = [".git", ".kaji", ".agents", ".codex"];
+use super::PROTECTED;
 
 pub(super) struct LinuxSandbox {
     guards: WorkspaceGuards,

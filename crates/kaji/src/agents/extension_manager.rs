@@ -2028,6 +2028,17 @@ impl ExtensionManager {
             }
         }
 
+        if let Some(refusal) =
+            crate::agents::platform_extensions::developer::sandbox::tool_call_refusal(
+                &resolved.extension_name,
+                &resolved.actual_tool_name,
+                tool_call.arguments.as_ref(),
+                ctx.working_dir.as_deref(),
+            )
+        {
+            return Err(ErrorData::new(ErrorCode::INVALID_REQUEST, refusal, None));
+        }
+
         let arguments = tool_call.arguments.clone();
         let client = resolved.client.clone();
         let hydration_client = client.clone();

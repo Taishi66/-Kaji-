@@ -1,16 +1,20 @@
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use anyhow::Context;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod policy;
+
+pub(crate) use policy::tool_call_refusal;
 
 pub(crate) const SANDBOX_ENV: &str = "KAJI_SHELL_SANDBOX";
+
+/// Project metadata the sandboxed shell can read but never write.
+pub(crate) const PROTECTED: [&str; 4] = [".git", ".kaji", ".agents", ".codex"];
 
 #[cfg(target_os = "macos")]
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
@@ -109,23 +113,7 @@ impl WorkspaceSandbox {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            let working_dir = working_dir
-                .filter(|path| path.is_absolute())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "workspace shell sandbox requires an absolute session working directory"
-                    )
-                })?;
-            let workspace = working_dir
-                .canonicalize()
-                .context("cannot resolve shell sandbox workspace")?;
-            let home = std::env::var_os("HOME").ok_or_else(|| {
-                anyhow::anyhow!("workspace shell sandbox requires a home directory")
-            })?;
-            let home = PathBuf::from(home)
-                .canonicalize()
-                .context("cannot resolve home directory for shell sandbox")?;
-            validate_workspace(&workspace, &home)?;
+            let workspace = resolve_workspace(working_dir)?;
             let scratch = tempfile::Builder::new().prefix("kaji-shell-").tempdir()?;
             std::fs::create_dir(scratch.path().join("home"))?;
             std::fs::create_dir(scratch.path().join("tmp"))?;
@@ -195,7 +183,58 @@ impl WorkspaceSandbox {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+/// The canonical project directory a sandboxed command may write to.
+pub(crate) fn resolve_workspace(working_dir: Option<&Path>) -> Result<PathBuf> {
+    let working_dir = working_dir
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "workspace shell sandbox requires an absolute session working directory"
+            )
+        })?;
+    let workspace = working_dir
+        .canonicalize()
+        .context("cannot resolve shell sandbox workspace")?;
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| anyhow::anyhow!("workspace shell sandbox requires a home directory"))?;
+    let home = PathBuf::from(home)
+        .canonicalize()
+        .context("cannot resolve home directory for shell sandbox")?;
+    validate_workspace(&workspace, &home)?;
+    Ok(workspace)
+}
+
+/// Runs `command_line` to completion inside a fresh workspace sandbox, for
+/// commands kaji starts on the model's behalf outside the shell tool.
+pub(crate) async fn sandboxed_output(
+    working_dir: &Path,
+    command_line: &str,
+    timeout: Duration,
+) -> Result<Output> {
+    let directory = working_dir.to_path_buf();
+    let sandbox =
+        tokio::task::spawn_blocking(move || WorkspaceSandbox::prepare(Some(&directory))).await??;
+    let mut command = sandbox.command(command_line, None)?;
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn()?;
+    sandbox.child_started();
+    #[cfg(unix)]
+    let process_group = child.id();
+    let output = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    #[cfg(unix)]
+    if let Some(pid) = process_group {
+        crate::subprocess::kill_process_group(pid);
+    }
+    sandbox.child_reaped();
+    match output {
+        Ok(output) => Ok(output?),
+        Err(_) => bail!("sandboxed command timed out after {timeout:?}: {command_line}"),
+    }
+}
+
 fn validate_workspace(workspace: &Path, home: &Path) -> Result<()> {
     if !workspace.is_dir() || workspace.parent().is_none() || home.starts_with(workspace) {
         bail!(
