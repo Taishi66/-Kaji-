@@ -23,117 +23,94 @@ use kaji::config::{
     configure_tetrate, Config, ConfigError, ExperimentManager, ExtensionEntry, KajiMode,
     PermissionManager,
 };
+use kaji::metrics::pricing::ConfiguredPrices;
+use kaji::metrics::PriceBook;
 #[cfg(feature = "telemetry")]
 use kaji::posthog::{get_telemetry_choice, TELEMETRY_ENABLED_KEY};
-use kaji::providers::base::ConfigKey;
+use kaji::providers::base::{ConfigKey, Provider, ProviderMetadata, ProviderType};
 use kaji::providers::provider_test::test_provider_configuration;
 use kaji::providers::{create, providers, retry_operation, RetryConfig};
 use kaji::session::SessionType;
 use kaji_providers::thinking::ThinkingEffort;
+use recovery::{
+    classify_setup_error, describe_setup_error, recovery_screen, FailureStage, Recovery,
+    SecretLocation, SecretTransaction, SetupErrorKind,
+};
+use rows::{
+    ModelCatalog, ModelChoice, ModelFacts, ProviderChoice, ProviderInfo, ProviderKind, Readiness,
+    Screen, Suggestion, ValueChoice,
+};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 
 // useful for light themes where there is no discernible colour contrast between
 // cursor-selected and cursor-unselected items.
 const MULTISELECT_VISIBILITY_HINT: &str = "<";
-const MAX_PROVIDER_ROWS: usize = 10;
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 
-type ProviderItem = (String, String, String);
-
-#[derive(Clone, PartialEq, Eq)]
-enum ProviderChoice {
-    Provider(String),
-    Search,
-    SearchAgain,
-}
-
-fn provider_choice_items(items: &[ProviderItem]) -> Vec<(ProviderChoice, String, String)> {
-    items
-        .iter()
-        .map(|(name, label, hint)| {
-            (
-                ProviderChoice::Provider(name.clone()),
-                label.clone(),
-                hint.clone(),
-            )
+fn terminal_size() -> (usize, usize) {
+    console::Term::stdout()
+        .size_checked()
+        .map_or((24, rows::DEFAULT_COLUMNS), |(height, width)| {
+            (height as usize, width as usize)
         })
-        .collect()
 }
 
-fn move_selected_item_into_view<T>(
-    items: &mut Vec<T>,
-    selected_index: Option<usize>,
-    visible_rows: usize,
-) {
-    if let Some(index) = selected_index.filter(|&index| index >= visible_rows) {
-        let selected = items.remove(index);
-        items.insert(0, selected);
-    }
-}
-
-fn fuzzy_filter_provider_items(items: &[ProviderItem], query: &str) -> Vec<ProviderItem> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return items.to_vec();
-    }
-
-    let query_words: Vec<_> = query.split_whitespace().collect();
-    let mut scored_items: Vec<_> = items
+/// Shows a prepared screen; its default row is pre-selected.
+fn pick<V: Clone + Eq>(screen: &Screen<V>) -> std::io::Result<V> {
+    let items: Vec<(V, &str, &str)> = screen
+        .rows
         .iter()
-        .filter_map(|item| {
-            let label = item.1.to_lowercase();
-            let similarity = strsim::jaro_winkler(&label, &query);
-            let word_match_bonus =
-                query_words.iter().all(|word| label.contains(*word)) as u8 as f64;
-            let score = similarity + word_match_bonus;
-            (score > 0.6).then_some((score, item))
-        })
+        .map(|row| (row.value.clone(), row.label.as_str(), row.hint.as_str()))
         .collect();
-
-    scored_items.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored_items
-        .into_iter()
-        .map(|(_, item)| item.clone())
-        .collect()
+    let mut select = cliclack::select(&screen.prompt)
+        .items(&items)
+        .initial_value(screen.default.clone());
+    if let Some(max_rows) = screen.max_rows {
+        select = select.max_rows(max_rows);
+    }
+    select.interact()
 }
 
-fn search_provider_dialog(provider_items: &[ProviderItem]) -> anyhow::Result<String> {
-    let mut query = String::new();
-
-    loop {
-        let input: String = cliclack::input("Search model providers")
-            .placeholder("e.g., OpenAI, Anthropic, local")
-            .default_input(&query)
-            .interact()?;
-        query = input.trim().to_string();
-
-        let filtered_items = fuzzy_filter_provider_items(provider_items, &query);
-        if filtered_items.is_empty() {
-            cliclack::log::warning("No matching providers. Try a different search term.")?;
-            continue;
-        }
-
-        let mut items = provider_choice_items(&filtered_items);
-        items.push((
-            ProviderChoice::SearchAgain,
-            "Search again...".to_string(),
-            "Enter a different search term".to_string(),
-        ));
-
-        match cliclack::select("Which model provider should we use?")
-            .items(&items)
-            .max_rows(MAX_PROVIDER_ROWS)
-            .interact()?
-        {
-            ProviderChoice::SearchAgain => continue,
-            ProviderChoice::Provider(name) => return Ok(name),
-            ProviderChoice::Search => {
-                unreachable!("Search entry is not added to the results list")
-            }
-        }
+fn pick_value(
+    screen: &Screen<ValueChoice>,
+    manual: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    match pick(screen)? {
+        ValueChoice::Value(value) => Ok(value),
+        ValueChoice::Manual => manual(),
     }
+}
+
+fn prompt_text(prompt: &str, placeholder: &str) -> anyhow::Result<String> {
+    let value: String = cliclack::input(prompt)
+        .placeholder(placeholder)
+        .validate(|input: &String| {
+            if input.trim().is_empty() {
+                Err("Please enter a value")
+            } else {
+                Ok(())
+            }
+        })
+        .interact()?;
+    Ok(value.trim().to_string())
+}
+
+fn prompt_number<T: std::str::FromStr>(prompt: &str, placeholder: &str) -> anyhow::Result<T> {
+    let value: String = cliclack::input(prompt)
+        .placeholder(placeholder)
+        .validate(|input: &String| match input.trim().parse::<T>() {
+            Ok(_) => Ok(()),
+            Err(_) => Err("Please enter a whole number"),
+        })
+        .interact()?;
+    value
+        .trim()
+        .parse::<T>()
+        .map_err(|_| anyhow::anyhow!("invalid number: {value}"))
 }
 
 struct CursorRestoreGuard;
@@ -231,66 +208,60 @@ async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     println!("{}", style("Welcome to kaji! Let's get you set up.").dim());
     println!(
         "{}",
-        style("  you can rerun this command later to update your configuration").dim()
+        style("  run 'kaji configure' later to change anything chosen here").dim()
     );
     println!();
 
     #[cfg(feature = "telemetry")]
     configure_telemetry_consent_dialog()?;
 
-    println!();
-    cliclack::intro(style(" kaji-configure ").on_cyan().black())?;
-
-    let setup_method = cliclack::select("How would you like to set up your provider?")
-        .item(
-            "openrouter",
-            "OpenRouter Login (Recommended)",
-            "Sign in with OpenRouter to automatically configure models",
-        )
-        .item(
-            "tetrate",
-            "Tetrate Agent Router Service Login",
-            "Sign in with Tetrate Agent Router Service to automatically configure models",
-        )
-        .item(
-            "manual",
-            "Manual Configuration",
-            "Choose a provider and enter credentials manually",
-        )
-        .interact()?;
-
-    match setup_method {
-        "openrouter" => {
-            if let Err(e) = handle_openrouter_auth().await {
-                let _ = config.clear();
-                println!(
-                    "\n  {} OpenRouter authentication failed: {} \n  Please try again or use manual configuration",
-                    style("Error").red().italic(),
-                    e,
-                );
-            }
-        }
-        "tetrate" => {
-            if let Err(e) = handle_tetrate_auth().await {
-                let _ = config.clear();
-                println!(
-                    "\n  {} Tetrate Agent Router Service authentication failed: {} \n  Please try again or use manual configuration",
-                    style("Error").red().italic(),
-                    e,
-                );
-            }
-        }
-        "manual" => handle_manual_provider_setup(config).await,
-        _ => unreachable!(),
-    }
+    cliclack::intro(format!(
+        "{} {}",
+        style(" kaji setup ").on_cyan().black(),
+        style("鍛冶").dim()
+    ))?;
+    handle_manual_provider_setup(config).await;
     Ok(())
+}
+
+/// True once a provider and a model are both resolvable.
+pub fn setup_complete(config: &Config) -> bool {
+    config.get_kaji_provider().is_ok() && config.get_kaji_model().is_ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRun {
+    /// A configuration already exists: start normally.
+    NotNeeded,
+    /// Setup just finished with a working provider: go straight on to the session.
+    Continue,
+    /// Setup was left unfinished: stop here.
+    Stop,
+}
+
+/// Runs `setup` when no configuration exists yet and says whether the
+/// session can start right after it, without asking the user to rerun kaji.
+pub async fn first_run_gate<F, Fut>(config: &Config, setup: F) -> anyhow::Result<FirstRun>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    if config.exists() {
+        return Ok(FirstRun::NotNeeded);
+    }
+    setup().await?;
+    Ok(if setup_complete(config) {
+        FirstRun::Continue
+    } else {
+        FirstRun::Stop
+    })
 }
 
 async fn handle_manual_provider_setup(config: &Config) {
     match configure_provider_dialog().await {
         Ok(true) => {
             println!(
-                "\n  {}: Run '{}' again to adjust your config or add extensions",
+                "\n  {}: run '{}' to change providers or add extensions",
                 style("Tip").green().italic(),
                 style("kaji configure").cyan()
             );
@@ -477,522 +448,839 @@ async fn handle_oauth_configuration(provider_name: &str, key_name: &str) -> anyh
     }
 }
 
-const UNLISTED_MODEL_KEY: &str = "__unlisted__";
+/// The provider registry with the setup data the screens need.
+pub struct ProviderInventory {
+    pub providers: Vec<(ProviderMetadata, ProviderType)>,
+    pub infos: Vec<ProviderInfo>,
+}
 
-fn interactive_model_search(
-    models: &[String],
-    provider_meta: &kaji::providers::base::ProviderMetadata,
-) -> anyhow::Result<String> {
-    const MAX_VISIBLE: usize = 30;
-    let mut query = String::new();
-
-    loop {
-        let _ = cliclack::clear_screen();
-
-        let _ = cliclack::log::info(format!(
-            "🔍 {} models available. Type to filter.",
-            models.len()
-        ));
-
-        let input: String = cliclack::input("Filtering models, press Enter to search")
-            .placeholder("e.g., gpt, sonnet, llama, qwen")
-            .default_input(&query)
-            .interact::<String>()?;
-        query = input.trim().to_string();
-
-        let filtered: Vec<String> = if query.is_empty() {
-            models.to_vec()
-        } else {
-            let q = query.to_lowercase();
-            models
-                .iter()
-                .filter(|m| m.to_lowercase().contains(&q))
-                .cloned()
-                .collect()
-        };
-
-        if filtered.is_empty() {
-            let selection = cliclack::select("No matching models. What would you like to do?")
-                .item(
-                    "__new_search__",
-                    "Start a new search...",
-                    "Enter a different search term",
-                )
-                .item(UNLISTED_MODEL_KEY, "Enter a model not listed...", "")
-                .interact()?;
-
-            if selection == UNLISTED_MODEL_KEY {
-                return prompt_unlisted_model(provider_meta);
-            }
-
-            query.clear();
-            continue;
-        }
-
-        let mut items: Vec<(String, String, &str)> = filtered
+impl ProviderInventory {
+    fn metadata(&self, provider_name: &str) -> Option<&ProviderMetadata> {
+        self.providers
             .iter()
-            .take(MAX_VISIBLE)
-            .map(|m| (m.clone(), m.clone(), ""))
-            .collect();
+            .find(|(metadata, _)| metadata.name == provider_name)
+            .map(|(metadata, _)| metadata)
+    }
 
-        if filtered.len() > MAX_VISIBLE {
-            items.insert(
-                0,
-                (
-                    "__refine__".to_string(),
-                    format!(
-                        "Refine search to see more (showing {} of {} results)",
-                        MAX_VISIBLE,
-                        filtered.len()
-                    ),
-                    "Too many matches",
-                ),
-            );
-        } else {
-            items.insert(
-                0,
-                (
-                    "__new_search__".to_string(),
-                    "Start a new search...".to_string(),
-                    "Enter a different search term",
-                ),
-            );
-        }
-
-        items.push((
-            UNLISTED_MODEL_KEY.to_string(),
-            "Enter a model not listed...".to_string(),
-            "",
-        ));
-
-        let selection = cliclack::select("Select a model:")
-            .items(&items)
-            .interact()?;
-
-        if selection == "__refine__" {
-            continue;
-        } else if selection == "__new_search__" {
-            query.clear();
-            continue;
-        } else if selection == UNLISTED_MODEL_KEY {
-            return prompt_unlisted_model(provider_meta);
-        } else {
-            return Ok(selection);
-        }
+    fn info(&self, provider_name: &str) -> Option<&ProviderInfo> {
+        self.infos.iter().find(|info| info.id == provider_name)
     }
 }
 
-fn select_model_from_list(
-    models: &[String],
-    provider_meta: &kaji::providers::base::ProviderMetadata,
-) -> anyhow::Result<String> {
-    const MAX_MODELS: usize = 10;
-
-    // Smart model selection:
-    // If we have more than MAX_MODELS models, show the recommended models with additional search option.
-    // Otherwise, show all models without search.
-    if models.len() > MAX_MODELS {
-        let recommended_models: Vec<String> = provider_meta
-            .known_models
-            .iter()
-            .map(|m| m.name.clone())
-            .filter(|name| models.contains(name))
-            .collect();
-
-        if !recommended_models.is_empty() {
-            let mut model_items: Vec<(String, String, &str)> = recommended_models
+pub async fn load_inventory() -> ProviderInventory {
+    let providers = providers().await;
+    let catalog = kaji::providers::catalog::get_setup_catalog_entries().await;
+    let infos = providers
+        .iter()
+        .map(|(metadata, provider_type)| {
+            let entry = catalog
                 .iter()
-                .map(|m| (m.clone(), m.clone(), "Recommended"))
-                .collect();
-
-            model_items.insert(
-                0,
-                (
-                    "search_all".to_string(),
-                    "Search all models...".to_string(),
-                    "Search complete model list",
-                ),
-            );
-
-            model_items.push((
-                UNLISTED_MODEL_KEY.to_string(),
-                "Enter a model not listed...".to_string(),
-                "",
-            ));
-
-            let selection = cliclack::select("Select a model:")
-                .items(&model_items)
-                .interact()?;
-
-            if selection == "search_all" {
-                interactive_model_search(models, provider_meta)
-            } else if selection == UNLISTED_MODEL_KEY {
-                prompt_unlisted_model(provider_meta)
-            } else {
-                Ok(selection)
-            }
-        } else {
-            interactive_model_search(models, provider_meta)
-        }
-    } else {
-        let mut model_items: Vec<(String, String, &str)> =
-            models.iter().map(|m| (m.clone(), m.clone(), "")).collect();
-
-        model_items.push((
-            UNLISTED_MODEL_KEY.to_string(),
-            "Enter a model not listed...".to_string(),
-            "",
-        ));
-
-        let selection = cliclack::select("Select a model:")
-            .items(&model_items)
-            .interact()?;
-
-        if selection == UNLISTED_MODEL_KEY {
-            prompt_unlisted_model(provider_meta)
-        } else {
-            Ok(selection)
-        }
-    }
-}
-
-fn prompt_unlisted_model(
-    provider_meta: &kaji::providers::base::ProviderMetadata,
-) -> anyhow::Result<String> {
-    let model: String = cliclack::input("Enter the model name:")
-        .placeholder(&provider_meta.default_model)
-        .validate(|input: &String| {
-            if input.trim().is_empty() {
-                Err("Please enter a model name")
-            } else {
-                Ok(())
-            }
+                .find(|entry| entry.provider_id == metadata.name);
+            ProviderInfo::from_metadata(
+                metadata,
+                *provider_type,
+                entry.map(|entry| entry.setup_method),
+                entry.is_some_and(|entry| entry.show_only_when_installed),
+            )
         })
-        .interact()?;
-    Ok(model.trim().to_string())
+        .collect();
+    ProviderInventory { providers, infos }
 }
 
-fn try_store_secret(config: &Config, key_name: &str, value: String) -> anyhow::Result<bool> {
-    match config.set_secret(key_name, &value) {
-        Ok(_) => Ok(true),
-        Err(ConfigError::FallbackToFileStorage) => Ok(true),
-        Err(e) => {
-            cliclack::outro(style(format!(
-                "Failed to store {} securely: {}. Please ensure your system's secure storage is accessible. Alternatively you can run with KAJI_DISABLE_KEYRING=true or set the key in your environment variables",
-                key_name, e
-            )).on_red().white())?;
-            Ok(false)
+pub async fn detect_providers(config: &Config, inventory: &ProviderInventory) -> rows::Detection {
+    detect::detect(config, &inventory.providers, &inventory.infos).await
+}
+
+fn detection_summary(inventory: &ProviderInventory, detection: &rows::Detection) -> String {
+    let ready: Vec<String> = detection
+        .providers
+        .iter()
+        .filter(|(_, readiness)| readiness.is_ready())
+        .filter_map(|(id, _)| inventory.info(id).map(|info| info.display_name.clone()))
+        .collect();
+    if ready.is_empty() {
+        "Nothing set up yet on this machine: pick a provider below".to_string()
+    } else {
+        format!("Ready on this machine: {}", ready.join(", "))
+    }
+}
+
+async fn choose_provider(
+    inventory: &mut ProviderInventory,
+    detection: &rows::Detection,
+    columns: usize,
+    visible: usize,
+) -> anyhow::Result<String> {
+    loop {
+        let screen = rows::provider_screen(&inventory.infos, detection, columns, visible);
+        match pick(&screen)? {
+            ProviderChoice::Provider(name) => return Ok(name),
+            ProviderChoice::CustomEndpoint => {
+                let name = add_custom_provider().await?;
+                kaji::providers::refresh_custom_providers().await?;
+                *inventory = load_inventory().await;
+                return Ok(name);
+            }
+            ProviderChoice::ShowAll => {
+                if let Some(name) = browse_all_providers(inventory, detection, columns, visible)? {
+                    return Ok(name);
+                }
+            }
+            ProviderChoice::Group(_) | ProviderChoice::Back => {}
         }
     }
+}
+
+fn browse_all_providers(
+    inventory: &ProviderInventory,
+    detection: &rows::Detection,
+    columns: usize,
+    visible: usize,
+) -> anyhow::Result<Option<String>> {
+    loop {
+        let groups = rows::provider_groups_screen(&inventory.infos, detection, visible);
+        let ProviderChoice::Group(group) = pick(&groups)? else {
+            return Ok(None);
+        };
+        let members =
+            rows::provider_group_screen(group, &inventory.infos, detection, columns, visible);
+        if let ProviderChoice::Provider(name) = pick(&members)? {
+            return Ok(Some(name));
+        }
+    }
+}
+
+fn key_prompt(display_name: &str, key: &ConfigKey) -> String {
+    let name = key.name.as_str();
+    if key.secret && name.contains("KEY") {
+        format!("Paste your {display_name} API key ({name})")
+    } else if key.secret {
+        format!("Enter {name} for {display_name}")
+    } else if is_address_key(name) {
+        format!("{display_name} server address ({name})")
+    } else if name.ends_with("_COMMAND") {
+        format!("{display_name} command ({name})")
+    } else {
+        format!("{name} for {display_name}")
+    }
+}
+
+fn is_address_key(name: &str) -> bool {
+    name.ends_with("_HOST") || name.ends_with("_URL") || name.ends_with("_ENDPOINT")
+}
+
+/// Values kaji can offer for a non-secret setting: the saved one, what
+/// detection found answering or installed, and the provider default.
+pub fn key_suggestions(
+    key: &ConfigKey,
+    saved: Option<&str>,
+    running_address: Option<&str>,
+    found_command: Option<&str>,
+) -> Vec<Suggestion> {
+    let answers = |value: &str| {
+        running_address.is_some_and(|address| {
+            detect::display_address(&detect::ollama_base_url(value)) == address
+        })
+    };
+    let source = |label: &str, value: &str| {
+        if answers(value) {
+            format!("{label}, answering now")
+        } else {
+            label.to_string()
+        }
+    };
+    let mut suggestions = Vec::new();
+    if let Some(saved) = saved {
+        suggestions.push(Suggestion::new(saved, source("current setting", saved)));
+    }
+    if let Some(found) = found_command {
+        suggestions.push(Suggestion::new(found, "found on this machine"));
+    }
+    if let Some(default) = key.default.as_deref() {
+        suggestions.push(Suggestion::new(default, source("default", default)));
+    }
+    if let Some(address) = running_address {
+        if !saved.into_iter().chain(key.default.as_deref()).any(answers) {
+            suggestions.push(Suggestion::new(
+                format!("http://{address}"),
+                "answering now",
+            ));
+        }
+    }
+    suggestions
+}
+
+fn manual_value_label(name: &str) -> &'static str {
+    if is_address_key(name) {
+        "Enter another address"
+    } else if name.ends_with("_COMMAND") {
+        "Enter another command or path"
+    } else {
+        "Enter another value"
+    }
+}
+
+fn store_secret(
+    txn: &mut SecretTransaction<'_>,
+    key_name: &str,
+    value: &str,
+) -> anyhow::Result<()> {
+    if txn.store(key_name, value)? == SecretLocation::File {
+        let secrets_path = Paths::config_dir().join("secrets.yaml");
+        let _ = cliclack::log::warning(format!(
+            "The system keyring is not available: {key_name} was saved in the plain text file {}",
+            secrets_path.display()
+        ));
+    }
+    Ok(())
+}
+
+struct KeyContext<'a> {
+    provider_name: &'a str,
+    display_name: &'a str,
+    readiness: Option<&'a Readiness>,
+    columns: usize,
 }
 
 async fn configure_single_key(
     config: &Config,
-    provider_name: &str,
-    display_name: &str,
+    txn: &mut SecretTransaction<'_>,
+    context: &KeyContext<'_>,
     key: &ConfigKey,
-) -> anyhow::Result<bool> {
-    let from_env = std::env::var(&key.name).ok();
-
-    match from_env {
-        Some(env_value) => {
-            let _ = cliclack::log::info(format!("{} is set via environment variable", key.name));
-            if cliclack::confirm("Would you like to save this value to your keyring?")
+    reenter: bool,
+) -> anyhow::Result<()> {
+    if let Ok(env_value) = std::env::var(&key.name) {
+        let _ = cliclack::log::info(format!("{} is set in your environment", key.name));
+        if !reenter
+            && cliclack::confirm("Save this value so kaji finds it without the variable?")
                 .initial_value(true)
                 .interact()?
-            {
-                if key.secret {
-                    if !try_store_secret(config, &key.name, env_value)? {
-                        return Ok(false);
-                    }
-                } else {
-                    config.set_param(&key.name, &env_value)?;
-                }
-                let _ = cliclack::log::info(format!("Saved {} to {}", key.name, config.path()));
-            }
-        }
-        None => {
-            let existing: Result<String, _> = if key.secret {
-                config.get_secret(&key.name)
+        {
+            if key.secret {
+                store_secret(txn, &key.name, &env_value)?;
             } else {
-                config.get_param(&key.name)
-            };
+                config.set_param(&key.name, &env_value)?;
+            }
+            let _ = cliclack::log::info(format!("Saved {}", key.name));
+        }
+        return Ok(());
+    }
 
-            match existing {
-                Ok(_) => {
-                    let _ = cliclack::log::info(format!("{} is already configured", key.name));
-                    if cliclack::confirm("Would you like to update this value?").interact()? {
-                        if key.oauth_flow {
-                            handle_oauth_configuration(provider_name, &key.name).await?;
-                        } else {
-                            let value: String = if key.secret {
-                                cliclack::password(format!("Enter new value for {}", key.name))
-                                    .mask('▪')
-                                    .interact()?
-                            } else {
-                                let mut input =
-                                    cliclack::input(format!("Enter new value for {}", key.name));
-                                if key.default.is_some() {
-                                    input = input.default_input(&key.default.clone().unwrap());
-                                }
-                                input.interact()?
-                            };
+    if key.oauth_flow {
+        let signed_in = config.get_secret::<Value>(&key.name).is_ok();
+        let sign_in_again = signed_in
+            && pick(&Screen {
+                prompt: format!("{} is already signed in", context.display_name),
+                rows: vec![
+                    rows::Row {
+                        value: false,
+                        label: "Keep the current sign-in".to_string(),
+                        hint: String::new(),
+                    },
+                    rows::Row {
+                        value: true,
+                        label: "Sign in again".to_string(),
+                        hint: String::new(),
+                    },
+                ],
+                default: reenter,
+                max_rows: None,
+            })?;
+        if !signed_in || sign_in_again {
+            handle_oauth_configuration(context.provider_name, &key.name).await?;
+        }
+        return Ok(());
+    }
 
-                            if key.secret {
-                                if !try_store_secret(config, &key.name, value)? {
-                                    return Ok(false);
-                                }
-                            } else {
-                                config.set_param(&key.name, &value)?;
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    if key.oauth_flow {
-                        handle_oauth_configuration(provider_name, &key.name).await?;
-                    } else if !key.required && key.secret {
-                        if cliclack::confirm(format!(
-                            "Would you like to set {}? (optional)",
-                            key.name
-                        ))
-                        .initial_value(true)
-                        .interact()?
-                        {
-                            let value: String =
-                                cliclack::password(format!("Enter value for {}", key.name))
-                                    .mask('▪')
-                                    .interact()?;
-                            if !try_store_secret(config, &key.name, value)? {
-                                return Ok(false);
-                            }
-                        }
-                    } else {
-                        let prompt = if key.required {
-                            format!(
-                                "Provider {} requires {}, please enter a value",
-                                display_name, key.name
-                            )
-                        } else {
-                            format!("Enter {} (optional, press Enter to skip)", key.name)
-                        };
-
-                        let value: String = if key.secret {
-                            cliclack::password(&prompt).mask('▪').interact()?
-                        } else {
-                            let mut input = cliclack::input(&prompt);
-                            if key.default.is_some() {
-                                input = input.default_input(&key.default.clone().unwrap());
-                            }
-                            if !key.required {
-                                input = input.required(false);
-                            }
-                            input.interact()?
-                        };
-
-                        if value.is_empty() {
-                            return Ok(true);
-                        }
-
-                        if key.secret {
-                            if !try_store_secret(config, &key.name, value)? {
-                                return Ok(false);
-                            }
-                        } else {
-                            config.set_param(&key.name, &value)?;
-                        }
-                    }
-                }
+    if key.secret {
+        let saved = config.get_secret::<Value>(&key.name).is_ok();
+        if saved && !reenter {
+            let keep = pick(&Screen {
+                prompt: format!("{} is already saved", key.name),
+                rows: vec![
+                    rows::Row {
+                        value: true,
+                        label: "Use the saved key".to_string(),
+                        hint: String::new(),
+                    },
+                    rows::Row {
+                        value: false,
+                        label: "Enter a new key".to_string(),
+                        hint: String::new(),
+                    },
+                ],
+                default: true,
+                max_rows: None,
+            })?;
+            if keep {
+                return Ok(());
             }
         }
+        if !key.required
+            && !saved
+            && !cliclack::confirm(format!("Would you like to set {}? (optional)", key.name))
+                .initial_value(false)
+                .interact()?
+        {
+            return Ok(());
+        }
+        let value: String = cliclack::password(key_prompt(context.display_name, key))
+            .mask('▪')
+            .interact()?;
+        if !value.is_empty() {
+            store_secret(txn, &key.name, value.trim())?;
+        }
+        return Ok(());
     }
-    Ok(true)
-}
 
-pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
-    // Get global config instance
-    let config = Config::global();
-
-    // Get all available providers and their metadata
-    let mut available_providers = providers().await;
-
-    // Sort providers alphabetically by display name
-    available_providers.sort_by(|a, b| a.0.display_name.cmp(&b.0.display_name));
-
-    // Get current default provider if it exists
-    let current_provider: Option<String> = config.get_kaji_provider().ok();
-    let current_provider_index = current_provider.as_ref().and_then(|current_provider| {
-        available_providers
-            .iter()
-            .position(|(provider, _)| &provider.name == current_provider)
-    });
-    let visible_provider_rows = if available_providers.len() > MAX_PROVIDER_ROWS {
-        MAX_PROVIDER_ROWS - 1
-    } else {
-        MAX_PROVIDER_ROWS
+    let saved: Option<String> = config.get_param::<String>(&key.name).ok();
+    let running_address = match context.readiness {
+        Some(Readiness::Running { address, .. }) if is_address_key(&key.name) => {
+            Some(address.as_str())
+        }
+        _ => None,
     };
-    move_selected_item_into_view(
-        &mut available_providers,
-        current_provider_index,
-        visible_provider_rows,
+    let found_command = key
+        .name
+        .ends_with("_COMMAND")
+        .then(|| {
+            let command = saved.clone().or_else(|| key.default.clone())?;
+            detect::find_binary(&command, &detect::cli_search_path())
+        })
+        .flatten()
+        .map(|path| path.display().to_string());
+    let suggestions = key_suggestions(
+        key,
+        saved.as_deref(),
+        running_address,
+        found_command.as_deref(),
     );
 
-    // Create selection items from provider metadata
-    let provider_items: Vec<ProviderItem> = available_providers
-        .iter()
-        .map(|(p, _)| {
-            (
-                p.name.clone(),
-                p.display_name.clone(),
-                p.description.clone(),
-            )
-        })
-        .collect();
-
-    let default_provider = current_provider.unwrap_or_default();
-
-    // cliclack 0.5.5 does not reset its private list offset when filtering a
-    // paginated select, so use a separate fuzzy-search step for long lists.
-    let provider_name = if provider_items.len() > MAX_PROVIDER_ROWS {
-        let mut paginated_items = provider_choice_items(&provider_items);
-        paginated_items.insert(
-            MAX_PROVIDER_ROWS - 1,
-            (
-                ProviderChoice::Search,
-                "Search all providers...".to_string(),
-                "Filter the complete provider list".to_string(),
-            ),
-        );
-
-        match cliclack::select("Which model provider should we use?")
-            .initial_value(ProviderChoice::Provider(default_provider.clone()))
-            .items(&paginated_items)
-            .max_rows(MAX_PROVIDER_ROWS)
-            .interact()?
-        {
-            ProviderChoice::Search => search_provider_dialog(&provider_items)?,
-            ProviderChoice::Provider(name) => name,
-            ProviderChoice::SearchAgain => {
-                unreachable!("SearchAgain entry is not added to the paginated list")
-            }
-        }
+    let prompt = key_prompt(context.display_name, key);
+    let value = if suggestions.is_empty() {
+        let prompt = if key.required {
+            prompt.clone()
+        } else {
+            format!("{prompt} (optional, press Enter to skip)")
+        };
+        let value: String = cliclack::input(prompt).required(key.required).interact()?;
+        value.trim().to_string()
     } else {
-        cliclack::select("Which model provider should we use?")
-            .initial_value(default_provider.clone())
-            .items(&provider_items)
-            .filter_mode()
-            .interact()?
+        let screen = rows::value_screen(
+            &prompt,
+            &suggestions,
+            manual_value_label(&key.name),
+            context.columns,
+        );
+        pick_value(&screen, || {
+            prompt_text(&prompt, key.default.as_deref().unwrap_or_default())
+        })?
     };
+    if !value.is_empty() && saved.as_deref() != Some(value.as_str()) {
+        config.set_param(&key.name, &value)?;
+    }
+    Ok(())
+}
 
-    // Get the selected provider's metadata
-    let (provider_meta, _) = available_providers
+fn show_setup_steps(metadata: &ProviderMetadata) {
+    if metadata.setup_steps.is_empty() {
+        return;
+    }
+    let steps = metadata
+        .setup_steps
         .iter()
-        .find(|(p, _)| p.name == provider_name.as_str())
-        .expect("Selected provider must exist in metadata");
+        .enumerate()
+        .map(|(index, step)| {
+            // The steps were written for a form where the key field sits above them.
+            let step = step.replace("paste it above", "paste it below");
+            format!("{}. {step}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = cliclack::note(format!("Setting up {}", metadata.display_name), steps);
+}
 
-    for key in provider_meta
+fn key_needs_input(config: &Config, key: &ConfigKey, reenter: bool) -> bool {
+    if std::env::var(&key.name).is_ok() {
+        return false;
+    }
+    let stored = if key.secret || key.oauth_flow {
+        config.get_secret::<Value>(&key.name).is_ok()
+    } else {
+        config.get_param::<Value>(&key.name).is_ok()
+    };
+    reenter || !stored
+}
+
+enum KeysOutcome {
+    Continue,
+    SignedUpInBrowser,
+}
+
+async fn configure_provider_keys(
+    config: &Config,
+    txn: &mut SecretTransaction<'_>,
+    metadata: &ProviderMetadata,
+    detection: &rows::Detection,
+    reenter: bool,
+    columns: usize,
+) -> anyhow::Result<KeysOutcome> {
+    let context = KeyContext {
+        provider_name: &metadata.name,
+        display_name: &metadata.display_name,
+        readiness: detection.readiness(&metadata.name),
+        columns,
+    };
+    let primary: Vec<&ConfigKey> = metadata
         .config_keys
         .iter()
-        .filter(|k| k.primary || k.oauth_flow)
+        .filter(|key| key.primary || key.oauth_flow)
+        .collect();
+    let not_ready = !context.readiness.is_some_and(Readiness::is_ready);
+    if primary
+        .iter()
+        .any(|key| key.secret && key_needs_input(config, key, reenter))
+        || (not_ready && primary.is_empty())
     {
-        if !configure_single_key(config, &provider_name, &provider_meta.display_name, key).await? {
-            return Ok(false);
-        }
+        show_setup_steps(metadata);
     }
 
-    let non_primary_keys: Vec<_> = provider_meta
+    if matches!(metadata.name.as_str(), "openrouter" | "tetrate")
+        && primary
+            .iter()
+            .any(|key| key.secret && key_needs_input(config, key, reenter))
+        && sign_up_in_browser(&metadata.display_name)?
+    {
+        let result = match metadata.name.as_str() {
+            "openrouter" => handle_openrouter_auth().await,
+            _ => handle_tetrate_auth().await,
+        };
+        return match result {
+            Ok(()) => Ok(KeysOutcome::SignedUpInBrowser),
+            Err(error) => {
+                let _ = cliclack::log::error(format!("Browser sign-in failed: {error}"));
+                Ok(KeysOutcome::Continue)
+            }
+        };
+    }
+
+    for key in &primary {
+        configure_single_key(config, txn, &context, key, reenter).await?;
+    }
+
+    let advanced: Vec<&ConfigKey> = metadata
         .config_keys
         .iter()
-        .filter(|k| !k.primary && !k.oauth_flow)
+        .filter(|key| !key.primary && !key.oauth_flow)
         .collect();
-    if !non_primary_keys.is_empty()
+    if !advanced.is_empty()
         && cliclack::confirm("Would you like to configure advanced settings?")
             .initial_value(false)
             .interact()?
     {
-        for key in non_primary_keys {
-            if !configure_single_key(config, &provider_name, &provider_meta.display_name, key)
-                .await?
-            {
-                return Ok(false);
+        for key in advanced {
+            configure_single_key(config, txn, &context, key, reenter).await?;
+        }
+    }
+    Ok(KeysOutcome::Continue)
+}
+
+fn sign_up_in_browser(display_name: &str) -> anyhow::Result<bool> {
+    Ok(pick(&Screen {
+        prompt: format!("How would you like to connect {display_name}?"),
+        rows: vec![
+            rows::Row {
+                value: false,
+                label: "Paste an API key".to_string(),
+                hint: String::new(),
+            },
+            rows::Row {
+                value: true,
+                label: "Sign in with the browser (creates a key for kaji)".to_string(),
+                hint: String::new(),
+            },
+        ],
+        default: false,
+        max_rows: None,
+    })?)
+}
+
+/// Secret keys kaji stores for this provider and could ask for again: not
+/// set in the environment, not obtained through a sign-in flow.
+fn reenterable_secret_keys(metadata: &ProviderMetadata) -> Vec<&ConfigKey> {
+    metadata
+        .config_keys
+        .iter()
+        .filter(|key| key.secret && !key.oauth_flow && (key.primary || key.required))
+        .filter(|key| std::env::var(&key.name).is_err())
+        .collect()
+}
+
+fn has_editable_settings(metadata: &ProviderMetadata) -> bool {
+    metadata
+        .config_keys
+        .iter()
+        .any(|key| key.primary && !key.oauth_flow && std::env::var(&key.name).is_err())
+}
+
+fn model_facts(
+    prices: &ConfiguredPrices,
+    provider_name: &str,
+    metadata: &ProviderMetadata,
+    model: &str,
+) -> ModelFacts {
+    let canonical = kaji::providers::canonical::maybe_get_canonical_model(provider_name, model);
+    let known_context = metadata
+        .known_models
+        .iter()
+        .find(|known| known.name == model && known.context_limit > 0)
+        .map(|known| known.context_limit);
+    let price = prices
+        .pricing(Some(provider_name), Some(model))
+        .and_then(|pricing| Some((pricing.input?, pricing.output?)));
+    ModelFacts {
+        id: model.to_string(),
+        context: canonical
+            .as_ref()
+            .map(|canonical| canonical.limit.context)
+            .filter(|context| *context > 0)
+            .or(known_context),
+        price,
+        tools: canonical.map(|canonical| canonical.tool_call),
+    }
+}
+
+fn model_catalog(
+    config: &Config,
+    provider_name: &str,
+    metadata: &ProviderMetadata,
+    local: bool,
+    models: &[String],
+) -> ModelCatalog {
+    let prices = ConfiguredPrices::load(config);
+    let current_model = (config.get_kaji_provider().ok().as_deref() == Some(provider_name))
+        .then(|| config.get_kaji_model().ok())
+        .flatten();
+    ModelCatalog {
+        default_model: metadata.default_model.clone(),
+        fast_model: metadata.fast_model.clone(),
+        known_models: metadata
+            .known_models
+            .iter()
+            .map(|known| known.name.clone())
+            .collect(),
+        current_model,
+        local,
+        models: models
+            .iter()
+            .map(|model| model_facts(&prices, provider_name, metadata, model))
+            .collect(),
+    }
+}
+
+fn prompt_unlisted_model(metadata: &ProviderMetadata) -> anyhow::Result<String> {
+    prompt_text("Enter the model id:", &metadata.default_model)
+}
+
+fn pick_model(
+    catalog: &ModelCatalog,
+    metadata: &ProviderMetadata,
+    columns: usize,
+    visible: usize,
+) -> anyhow::Result<String> {
+    loop {
+        match pick(&rows::model_screen(catalog, columns, visible))? {
+            ModelChoice::Model(model) => return Ok(model),
+            ModelChoice::Manual => return prompt_unlisted_model(metadata),
+            ModelChoice::ShowAll => {
+                if let Some(model) = browse_all_models(catalog, metadata, columns, visible)? {
+                    return Ok(model);
+                }
             }
+            ModelChoice::Vendor(_) | ModelChoice::Back => {}
         }
     }
+}
 
-    let spin = spinner();
-    spin.start("Attempting to fetch supported models...");
-    let temp_provider = create(&provider_name, Vec::new()).await?;
-    let models_res = retry_operation(&RetryConfig::default(), || async {
-        temp_provider
-            .fetch_recommended_models(kaji::model_config::global_toolshim())
-            .await
-    })
-    .await;
-    spin.stop(style("Model fetch complete").green());
-
-    // Select a model: on fetch error show styled error and abort; if models available, show list; otherwise free-text input
-    let model: String = match models_res {
-        Err(e) => {
-            // Provider hook error
-            cliclack::outro(style(e.to_string()).on_red().white())?;
-            return Ok(false);
-        }
-        Ok(models) if !models.is_empty() => select_model_from_list(&models, provider_meta)?,
-        Ok(_) => {
-            let default_model =
-                std::env::var("KAJI_MODEL").unwrap_or(provider_meta.default_model.clone());
-            cliclack::input("Enter a model from that provider:")
-                .default_input(&default_model)
-                .interact()?
-        }
-    };
-
-    {
-        let supports_thinking = match temp_provider.fetch_model_info(&model).await {
-            Ok(model_info) => model_info.reasoning,
-            Err(_) => kaji_providers::model::ModelConfig::new(&model).is_reasoning_model(),
+fn browse_all_models(
+    catalog: &ModelCatalog,
+    metadata: &ProviderMetadata,
+    columns: usize,
+    visible: usize,
+) -> anyhow::Result<Option<String>> {
+    if !rows::group_models_by_vendor(catalog) {
+        return match pick(&rows::model_list_screen(catalog, None, columns, visible))? {
+            ModelChoice::Model(model) => Ok(Some(model)),
+            ModelChoice::Manual => prompt_unlisted_model(metadata).map(Some),
+            _ => Ok(None),
         };
-
-        if supports_thinking {
-            let effort: ThinkingEffort = cliclack::select("Select thinking effort:")
-                .item("off", "Off - No extended thinking", "")
-                .item("low", "Low - Better latency, lighter reasoning", "")
-                .item("medium", "Medium - Moderate thinking", "")
-                .item("high", "High - Deep reasoning", "")
-                .item("max", "Max - No constraints on thinking depth", "")
-                .initial_value("off")
-                .interact()?
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid thinking effort"))?;
-            config.set_kaji_thinking_effort(effort)?;
+    }
+    loop {
+        match pick(&rows::model_vendors_screen(catalog, visible))? {
+            ModelChoice::Vendor(vendor) => {
+                match pick(&rows::model_list_screen(
+                    catalog,
+                    Some(&vendor),
+                    columns,
+                    visible,
+                ))? {
+                    ModelChoice::Model(model) => return Ok(Some(model)),
+                    ModelChoice::Manual => return prompt_unlisted_model(metadata).map(Some),
+                    _ => {}
+                }
+            }
+            ModelChoice::Manual => return prompt_unlisted_model(metadata).map(Some),
+            _ => return Ok(None),
         }
     }
+}
 
-    // Test the configuration
-    let spin = spinner();
-    spin.start("Checking your configuration...");
-
-    let toolshim_enabled = std::env::var("KAJI_TOOLSHIM")
-        .map(|val| val == "1" || val.to_lowercase() == "true")
-        .unwrap_or(false);
-    let toolshim_model = std::env::var("KAJI_TOOLSHIM_OLLAMA_MODEL").ok();
-
-    match test_provider_configuration(&provider_name, &model, toolshim_enabled, toolshim_model)
-        .await
-    {
-        Ok(()) => {
-            kaji::config::set_active_provider(config, &provider_name, &model)?;
-            print_config_file_saved()?;
-            Ok(true)
+/// Model choice when the provider cannot list its models.
+fn pick_model_without_list(
+    config: &Config,
+    provider_name: &str,
+    metadata: &ProviderMetadata,
+    columns: usize,
+) -> anyhow::Result<String> {
+    let mut suggestions = Vec::new();
+    if let Ok(model) = std::env::var("KAJI_MODEL") {
+        suggestions.push(Suggestion::new(model, "set in your environment"));
+    }
+    if config.get_kaji_provider().ok().as_deref() == Some(provider_name) {
+        if let Ok(model) = config.get_kaji_model() {
+            suggestions.push(Suggestion::new(model, "current setting"));
         }
-        Err(e) => {
-            spin.stop(style(e.to_string()).red());
-            cliclack::outro(
-                style(format!("Failed to configure provider: {e}"))
-                    .on_red()
-                    .white(),
-            )?;
-            Ok(false)
+    }
+    if !metadata.default_model.is_empty() {
+        suggestions.push(Suggestion::new(
+            metadata.default_model.clone(),
+            "recommended",
+        ));
+    }
+    for known in &metadata.known_models {
+        suggestions.push(Suggestion::new(known.name.clone(), "known model"));
+    }
+    let screen = rows::value_screen(
+        "Which model?",
+        &suggestions,
+        rows::MANUAL_MODEL_LABEL,
+        columns,
+    );
+    pick_value(&screen, || prompt_unlisted_model(metadata))
+}
+
+async fn choose_thinking_effort(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+) -> anyhow::Result<Option<ThinkingEffort>> {
+    let supports_thinking = match provider.fetch_model_info(model).await {
+        Ok(model_info) => model_info.reasoning,
+        Err(_) => kaji_providers::model::ModelConfig::new(model).is_reasoning_model(),
+    };
+    if !supports_thinking {
+        return Ok(None);
+    }
+    let effort: ThinkingEffort = cliclack::select("Select thinking effort:")
+        .item("off", "Off - No extended thinking", "")
+        .item("low", "Low - Better latency, lighter reasoning", "")
+        .item("medium", "Medium - Moderate thinking", "")
+        .item("high", "High - Deep reasoning", "")
+        .item("max", "Max - No constraints on thinking depth", "")
+        .initial_value("off")
+        .interact()?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid thinking effort"))?;
+    Ok(Some(effort))
+}
+
+fn report_failure(
+    stage: FailureStage,
+    error: &str,
+    display_name: &str,
+    metadata: &ProviderMetadata,
+) -> anyhow::Result<(SetupErrorKind, Recovery)> {
+    let kind = classify_setup_error(error);
+    let _ = cliclack::log::error(describe_setup_error(kind, display_name));
+    let _ = cliclack::log::remark(style(error).dim().to_string());
+    let screen = recovery_screen(
+        stage,
+        kind,
+        !reenterable_secret_keys(metadata).is_empty(),
+        has_editable_settings(metadata),
+    );
+    Ok((kind, pick(&screen)?))
+}
+
+fn save_provider(
+    config: &Config,
+    provider_name: &str,
+    model: &str,
+    effort: Option<ThinkingEffort>,
+) -> anyhow::Result<()> {
+    kaji::config::set_active_provider(config, provider_name, model)?;
+    if let Some(effort) = effort {
+        config.set_kaji_thinking_effort(effort)?;
+    }
+    print_config_file_saved()
+}
+
+enum ProviderSetup {
+    Saved,
+    ChooseAnother,
+}
+
+pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
+    let config = Config::global();
+    let (terminal_rows, columns) = terminal_size();
+    let visible = rows::visible_rows(terminal_rows);
+
+    let spin = spinner();
+    spin.start("Looking for providers on this machine...");
+    let mut inventory = load_inventory().await;
+    let detection = detect_providers(config, &inventory).await;
+    spin.stop(detection_summary(&inventory, &detection));
+
+    loop {
+        let provider_name = choose_provider(&mut inventory, &detection, columns, visible).await?;
+        match setup_provider(
+            config,
+            &inventory,
+            &detection,
+            &provider_name,
+            columns,
+            visible,
+        )
+        .await?
+        {
+            ProviderSetup::Saved => return Ok(true),
+            ProviderSetup::ChooseAnother => {}
+        }
+    }
+}
+
+async fn setup_provider(
+    config: &Config,
+    inventory: &ProviderInventory,
+    detection: &rows::Detection,
+    provider_name: &str,
+    columns: usize,
+    visible: usize,
+) -> anyhow::Result<ProviderSetup> {
+    let metadata = inventory
+        .metadata(provider_name)
+        .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider_name}"))?;
+    let local = inventory
+        .info(provider_name)
+        .is_some_and(|info| info.kind == ProviderKind::Local);
+    let display_name = metadata.display_name.as_str();
+    let mut txn = SecretTransaction::new(config);
+    let mut reenter = false;
+
+    'keys: loop {
+        if let KeysOutcome::SignedUpInBrowser =
+            configure_provider_keys(config, &mut txn, metadata, detection, reenter, columns).await?
+        {
+            txn.commit();
+            return Ok(ProviderSetup::Saved);
+        }
+        let provider = create(provider_name, Vec::new()).await?;
+
+        'models: loop {
+            let spin = spinner();
+            spin.start(format!("Asking {display_name} for its models..."));
+            let fetched = retry_operation(&RetryConfig::default(), || async {
+                provider
+                    .fetch_recommended_models(kaji::model_config::global_toolshim())
+                    .await
+            })
+            .await;
+            let models = match fetched {
+                Ok(models) => {
+                    spin.stop(format!("{display_name} answered"));
+                    models
+                }
+                Err(error) => {
+                    spin.error(format!("{display_name} did not list its models"));
+                    let (_, choice) = report_failure(
+                        FailureStage::ModelList,
+                        &error.to_string(),
+                        display_name,
+                        metadata,
+                    )?;
+                    match choice {
+                        Recovery::ReEnterKey => {
+                            reenter = true;
+                            continue 'keys;
+                        }
+                        Recovery::TryAgain => continue 'models,
+                        Recovery::ChooseAnotherProvider => return Ok(ProviderSetup::ChooseAnother),
+                        Recovery::EnterModelManually
+                        | Recovery::PickAnotherModel
+                        | Recovery::SaveAnyway => Vec::new(),
+                    }
+                }
+            };
+            let catalog = model_catalog(config, provider_name, metadata, local, &models);
+
+            'pick: loop {
+                let model = if models.is_empty() {
+                    pick_model_without_list(config, provider_name, metadata, columns)?
+                } else {
+                    pick_model(&catalog, metadata, columns, visible)?
+                };
+                let effort = choose_thinking_effort(&provider, &model).await?;
+
+                loop {
+                    let spin = spinner();
+                    spin.start(format!("Testing {model} with a tool call..."));
+                    let toolshim_enabled = std::env::var("KAJI_TOOLSHIM")
+                        .map(|val| val == "1" || val.to_lowercase() == "true")
+                        .unwrap_or(false);
+                    let toolshim_model = std::env::var("KAJI_TOOLSHIM_OLLAMA_MODEL").ok();
+                    let tested = test_provider_configuration(
+                        provider_name,
+                        &model,
+                        toolshim_enabled,
+                        toolshim_model,
+                    )
+                    .await;
+                    let error = match tested {
+                        Ok(()) => {
+                            spin.stop(format!("{display_name} answered with {model}"));
+                            save_provider(config, provider_name, &model, effort)?;
+                            txn.commit();
+                            return Ok(ProviderSetup::Saved);
+                        }
+                        Err(error) => error,
+                    };
+                    spin.error(format!("The test call to {model} failed"));
+                    let (kind, choice) = report_failure(
+                        FailureStage::Test,
+                        &error.to_string(),
+                        display_name,
+                        metadata,
+                    )?;
+                    if kind == SetupErrorKind::Authentication {
+                        for key in reenterable_secret_keys(metadata) {
+                            txn.mark_rejected(&key.name);
+                        }
+                    }
+                    match choice {
+                        Recovery::ReEnterKey => {
+                            reenter = true;
+                            continue 'keys;
+                        }
+                        Recovery::TryAgain => {}
+                        Recovery::PickAnotherModel | Recovery::EnterModelManually => continue 'pick,
+                        Recovery::ChooseAnotherProvider => return Ok(ProviderSetup::ChooseAnother),
+                        Recovery::SaveAnyway => {
+                            save_provider(config, provider_name, &model, effort)?;
+                            txn.commit();
+                            return Ok(ProviderSetup::Saved);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1060,16 +1348,63 @@ pub fn toggle_extensions_dialog() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Choices for a number setting: `(value, description)`, the first one pre-selected.
+pub fn number_suggestions(options: &[(u64, &str)]) -> Vec<Suggestion> {
+    options
+        .iter()
+        .map(|(value, description)| Suggestion::new(value.to_string(), *description))
+        .collect()
+}
+
+fn pick_number(prompt: &str, options: &[(u64, &str)], manual_label: &str) -> anyhow::Result<u64> {
+    let (_, columns) = terminal_size();
+    let screen = rows::value_screen(prompt, &number_suggestions(options), manual_label, columns);
+    let placeholder = options
+        .first()
+        .map(|(value, _)| value.to_string())
+        .unwrap_or_default();
+    let value = pick_value(&screen, || {
+        prompt_number::<u64>(prompt, &placeholder).map(|value| value.to_string())
+    })?;
+    Ok(value.parse()?)
+}
+
 fn prompt_extension_timeout() -> anyhow::Result<u64> {
-    Ok(
-        cliclack::input("Please set the timeout for this tool (in secs):")
-            .placeholder(&kaji::config::DEFAULT_EXTENSION_TIMEOUT.to_string())
-            .validate(|input: &String| match input.parse::<u64>() {
-                Ok(_) => Ok(()),
-                Err(_) => Err("Please enter a valid timeout"),
-            })
-            .interact()?,
+    let default = kaji::config::DEFAULT_EXTENSION_TIMEOUT;
+    let mut options = vec![(default, "default")];
+    options.extend(
+        [(60, "1 minute"), (600, "10 minutes"), (1800, "30 minutes")]
+            .into_iter()
+            .filter(|(value, _)| *value != default),
+    );
+    pick_number(
+        "Timeout for this extension's tools, in seconds",
+        &options,
+        "Enter another timeout",
     )
+}
+
+const COMMON_HEADER_NAMES: [(&str, &str); 3] = [
+    ("Authorization", "bearer or basic credentials"),
+    ("X-API-Key", "API key header"),
+    ("api-key", "Azure-style key header"),
+];
+
+fn pick_header_name() -> anyhow::Result<String> {
+    let (_, columns) = terminal_size();
+    let suggestions: Vec<Suggestion> = COMMON_HEADER_NAMES
+        .iter()
+        .map(|(name, description)| Suggestion::new(*name, *description))
+        .collect();
+    let screen = rows::value_screen(
+        "Header name",
+        &suggestions,
+        "Enter another header name",
+        columns,
+    );
+    pick_value(&screen, || {
+        prompt_text("Header name:", "x-origin-client-id")
+    })
 }
 
 fn prompt_extension_description() -> anyhow::Result<String> {
@@ -1101,6 +1436,27 @@ fn prompt_extension_name(placeholder: &str) -> anyhow::Result<String> {
             })
             .interact()?,
     )
+}
+
+fn try_store_secret(config: &Config, key_name: &str, value: String) -> anyhow::Result<bool> {
+    match config.set_secret(key_name, &value) {
+        Ok(_) => Ok(true),
+        Err(ConfigError::FallbackToFileStorage) => {
+            let secrets_path = Paths::config_dir().join("secrets.yaml");
+            let _ = cliclack::log::warning(format!(
+                "The system keyring is not available: {key_name} was saved in the plain text file {}",
+                secrets_path.display()
+            ));
+            Ok(true)
+        }
+        Err(e) => {
+            cliclack::outro(style(format!(
+                "Failed to store {} securely: {}. Please ensure your system's secure storage is accessible. Alternatively you can run with KAJI_DISABLE_KEYRING=true or set the key in your environment variables",
+                key_name, e
+            )).on_red().white())?;
+            Ok(false)
+        }
+    }
 }
 
 fn collect_env_vars() -> anyhow::Result<(HashMap<String, String>, Vec<String>)> {
@@ -1142,9 +1498,7 @@ fn collect_headers() -> anyhow::Result<HashMap<String, String>> {
     }
 
     loop {
-        let key: String = cliclack::input("Header name:")
-            .placeholder("Authorization")
-            .interact()?;
+        let key = pick_header_name()?;
 
         let value: String = cliclack::input("Header value:")
             .placeholder("Bearer token123")
@@ -1891,20 +2245,42 @@ pub async fn configure_tool_permissions_dialog() -> anyhow::Result<()> {
 fn configure_recipe_dialog() -> anyhow::Result<()> {
     let key_name = KAJI_RECIPE_GITHUB_REPO_CONFIG_KEY;
     let config = Config::global();
-    let default_recipe_repo = std::env::var(key_name)
+    let current = std::env::var(key_name)
         .ok()
         .or_else(|| config.get_param(key_name).unwrap_or(None));
-    let mut recipe_repo_input =
-        cliclack::input("Enter your kaji recipe GitHub repo (owner/repo): eg: my_org/kaji-recipes")
-            .required(false);
-    if let Some(recipe_repo) = default_recipe_repo {
-        recipe_repo_input = recipe_repo_input.default_input(&recipe_repo);
-    }
-    let input_value: String = recipe_repo_input.interact()?;
-    if input_value.clone().trim().is_empty() {
-        config.delete(key_name)?;
-    } else {
-        config.set_param(key_name, &input_value)?;
+    let prompt = "GitHub repository kaji pulls recipes from (owner/repo)";
+    let ask = || prompt_text(prompt, "my_org/kaji-recipes");
+
+    let Some(current) = current else {
+        config.set_param(key_name, ask()?)?;
+        return Ok(());
+    };
+    let choice = pick(&Screen {
+        prompt: prompt.to_string(),
+        rows: vec![
+            rows::Row {
+                value: "keep",
+                label: format!("Keep {current}"),
+                hint: String::new(),
+            },
+            rows::Row {
+                value: "none",
+                label: "Stop using a recipe repository".to_string(),
+                hint: String::new(),
+            },
+            rows::Row {
+                value: "other",
+                label: "Enter another repository".to_string(),
+                hint: String::new(),
+            },
+        ],
+        default: "keep",
+        max_rows: None,
+    })?;
+    match choice {
+        "none" => config.delete(key_name)?,
+        "other" => config.set_param(key_name, ask()?)?,
+        _ => {}
     }
     Ok(())
 }
@@ -1912,25 +2288,23 @@ fn configure_recipe_dialog() -> anyhow::Result<()> {
 pub fn configure_max_turns_dialog() -> anyhow::Result<()> {
     let config = Config::global();
 
-    let current_max_turns: u32 = config.get_param("KAJI_MAX_TURNS").unwrap_or(1000);
-
-    let max_turns_input: String =
-        cliclack::input("Set maximum number of agent turns without user input:")
-            .placeholder(&current_max_turns.to_string())
-            .default_input(&current_max_turns.to_string())
-            .validate(|input: &String| match input.parse::<u32>() {
-                Ok(value) => {
-                    if value < 1 {
-                        Err("Value must be at least 1")
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(_) => Err("Please enter a valid number"),
-            })
-            .interact()?;
-
-    let max_turns: u32 = max_turns_input.parse()?;
+    let current_max_turns: u64 = config.get_param("KAJI_MAX_TURNS").unwrap_or(1000);
+    let mut options = vec![(current_max_turns, "current setting")];
+    options.extend(
+        [
+            (1000, "default"),
+            (100, "stop sooner"),
+            (25, "check in often"),
+        ]
+        .into_iter()
+        .filter(|(value, _)| *value != current_max_turns),
+    );
+    let max_turns = pick_number(
+        "Maximum number of agent turns without your input",
+        &options,
+        "Enter another number",
+    )?
+    .clamp(1, u64::from(u32::MAX));
     config.set_param("KAJI_MAX_TURNS", max_turns)?;
 
     cliclack::outro(format!(
@@ -2113,14 +2487,7 @@ fn collect_custom_headers() -> anyhow::Result<Option<std::collections::HashMap<S
     let mut custom_headers = std::collections::HashMap::new();
 
     loop {
-        let header_name: String = cliclack::input("Header name:")
-            .placeholder("e.g., x-origin-client-id")
-            .required(false)
-            .interact()?;
-
-        if header_name.is_empty() {
-            break;
-        }
+        let header_name = pick_header_name()?;
 
         let header_value: String = cliclack::password(format!("Value for '{}':", header_name))
             .mask('▪')
@@ -2144,8 +2511,113 @@ fn collect_custom_headers() -> anyhow::Result<Option<std::collections::HashMap<S
     }
 }
 
-fn add_provider() -> anyhow::Result<()> {
-    let config = Config::global();
+/// Addresses offered for a new custom endpoint: local servers kaji knows the
+/// default address of. Anthropic-compatible endpoints have no local default.
+pub fn endpoint_url_suggestions(engine: &str) -> Vec<Suggestion> {
+    match engine {
+        "openai_compatible" => vec![
+            Suggestion::new("http://localhost:11434/v1", "Ollama on this machine"),
+            Suggestion::new("http://localhost:1234/v1", "LM Studio on this machine"),
+            Suggestion::new("http://localhost:4000/v1", "LiteLLM proxy on this machine"),
+        ],
+        "ollama_compatible" => vec![Suggestion::new(
+            detect::OLLAMA_DEFAULT_URL,
+            "Ollama on this machine",
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn is_http_url(input: &str) -> bool {
+    input.starts_with("http://") || input.starts_with("https://")
+}
+
+fn prompt_endpoint_url() -> anyhow::Result<String> {
+    let value: String = cliclack::input("Provider API URL:")
+        .placeholder("https://api.example.com/v1")
+        .validate(|input: &String| {
+            if is_http_url(input.trim()) {
+                Ok(())
+            } else {
+                Err("URL must start with either http:// or https://")
+            }
+        })
+        .interact()?;
+    Ok(value.trim().to_string())
+}
+
+fn prompt_model_list() -> anyhow::Result<Vec<String>> {
+    let models_input: String = cliclack::input("Model ids (separate with commas):")
+        .placeholder("model-a, model-b, model-c")
+        .validate(|input: &String| {
+            if input.trim().is_empty() {
+                Err("Please enter at least one model id")
+            } else {
+                Ok(())
+            }
+        })
+        .interact()?;
+    Ok(models_input
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+const TYPE_OTHER_MODELS: &str = "__type_other_models__";
+
+/// The models a new endpoint serves, listed from the endpoint when it answers;
+/// typing ids stays possible as the last row.
+async fn choose_endpoint_models(
+    engine: &str,
+    api_url: &str,
+    api_key: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let spin = spinner();
+    spin.start("Asking the endpoint for its models...");
+    let listed = detect::fetch_endpoint_models(engine, api_url, api_key).await;
+    let Some(listed) = listed.filter(|models| !models.is_empty()) else {
+        spin.stop("The endpoint did not list its models");
+        return prompt_model_list();
+    };
+    spin.stop(format!("The endpoint serves {} models", listed.len()));
+
+    let mut items: Vec<(String, String, &str)> = listed
+        .iter()
+        .map(|model| (model.clone(), model.clone(), ""))
+        .collect();
+    items.push((
+        TYPE_OTHER_MODELS.to_string(),
+        "Type other model ids".to_string(),
+        "",
+    ));
+    let (terminal_rows, _) = terminal_size();
+    let visible = rows::visible_rows(terminal_rows);
+    let mut prompt =
+        "Which models should kaji offer? (Space to tick, Enter to confirm)".to_string();
+    if items.len() > visible {
+        prompt = format!("{prompt} {}", rows::scroll_note(visible, items.len()));
+    }
+    let chosen: Vec<String> = cliclack::multiselect(prompt)
+        .items(&items)
+        .initial_values(vec![listed[0].clone()])
+        .max_rows(visible)
+        .required(true)
+        .interact()?;
+
+    let mut models: Vec<String> = chosen
+        .iter()
+        .filter(|model| model.as_str() != TYPE_OTHER_MODELS)
+        .cloned()
+        .collect();
+    if chosen.iter().any(|model| model == TYPE_OTHER_MODELS) {
+        models.extend(prompt_model_list()?);
+    }
+    Ok(models)
+}
+
+/// Creates a custom provider from the user's answers and returns its id.
+async fn add_custom_provider() -> anyhow::Result<String> {
     let provider_type = cliclack::select("What type of API is this?")
         .item(
             "openai_compatible",
@@ -2175,16 +2647,14 @@ fn add_provider() -> anyhow::Result<()> {
         })
         .interact()?;
 
-    let api_url: String = cliclack::input("Provider API URL:")
-        .placeholder("https://api.example.com/v1")
-        .validate(|input: &String| {
-            if !input.starts_with("http://") && !input.starts_with("https://") {
-                Err("URL must start with either http:// or https://")
-            } else {
-                Ok(())
-            }
-        })
-        .interact()?;
+    let (_, columns) = terminal_size();
+    let url_screen = rows::value_screen(
+        "Provider API URL",
+        &endpoint_url_suggestions(provider_type),
+        "Enter the API URL",
+        columns,
+    );
+    let api_url = pick_value(&url_screen, prompt_endpoint_url)?;
 
     let requires_auth = cliclack::confirm("Does this provider require authentication?")
         .initial_value(true)
@@ -2196,22 +2666,12 @@ fn add_provider() -> anyhow::Result<()> {
         String::new()
     };
 
-    let models_input: String = cliclack::input("Available models (separate with commas):")
-        .placeholder("model-a, model-b, model-c")
-        .validate(|input: &String| {
-            if input.trim().is_empty() {
-                Err("Please enter at least one model name")
-            } else {
-                Ok(())
-            }
-        })
-        .interact()?;
-
-    let models: Vec<String> = models_input
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let models = choose_endpoint_models(
+        provider_type,
+        &api_url,
+        requires_auth.then_some(api_key.as_str()),
+    )
+    .await?;
 
     let supports_streaming = cliclack::confirm("Does this provider support streaming responses?")
         .initial_value(true)
@@ -2232,7 +2692,7 @@ fn add_provider() -> anyhow::Result<()> {
 
     let provider_config = create_custom_provider(CreateCustomProviderParams {
         engine: provider_type.to_string(),
-        display_name: display_name.clone(),
+        display_name,
         api_url,
         api_key: requires_auth.then_some(api_key),
         models,
@@ -2243,8 +2703,24 @@ fn add_provider() -> anyhow::Result<()> {
         base_path,
         preserves_thinking: None,
     })?;
+    Ok(provider_config.name)
+}
+
+async fn add_provider() -> anyhow::Result<()> {
+    let provider_name = add_custom_provider().await?;
+    kaji::providers::refresh_custom_providers().await?;
+    let custom_providers = kaji::config::declarative_providers::load_custom_providers(
+        &kaji::config::declarative_providers::custom_providers_dir(),
+    )?;
+    let Some(provider_config) = custom_providers
+        .into_iter()
+        .find(|provider| provider.name == provider_name)
+    else {
+        return Ok(());
+    };
 
     if !provider_config.models.is_empty() {
+        let config = Config::global();
         let model_items: Vec<_> = provider_config
             .models
             .iter()
@@ -2259,7 +2735,10 @@ fn add_provider() -> anyhow::Result<()> {
         }
     }
 
-    cliclack::outro(format!("Custom provider added: {}", display_name))?;
+    cliclack::outro(format!(
+        "Custom provider added: {}",
+        provider_config.display_name
+    ))?;
     Ok(())
 }
 
@@ -2311,7 +2790,7 @@ pub async fn configure_custom_provider_dialog() -> anyhow::Result<()> {
         .interact()?;
 
     match action {
-        "add" => add_provider(),
+        "add" => add_provider().await,
         "remove" => remove_provider().await,
         _ => unreachable!(),
     }?;
@@ -2328,61 +2807,4 @@ fn print_config_file_saved() -> anyhow::Result<()> {
         config.path()
     ))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selected_item_inside_visible_window_keeps_order() {
-        let mut items: Vec<_> = (0..MAX_PROVIDER_ROWS + 1).collect();
-        let expected = items.clone();
-
-        move_selected_item_into_view(
-            &mut items,
-            Some(MAX_PROVIDER_ROWS - 2),
-            MAX_PROVIDER_ROWS - 1,
-        );
-
-        assert_eq!(items, expected);
-    }
-
-    #[test]
-    fn selected_item_outside_visible_window_moves_to_front() {
-        let mut items: Vec<_> = (0..MAX_PROVIDER_ROWS + 2).collect();
-
-        move_selected_item_into_view(
-            &mut items,
-            Some(MAX_PROVIDER_ROWS - 1),
-            MAX_PROVIDER_ROWS - 1,
-        );
-
-        assert_eq!(items[0], MAX_PROVIDER_ROWS - 1);
-        assert_eq!(
-            items[1..MAX_PROVIDER_ROWS],
-            (0..MAX_PROVIDER_ROWS - 1).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn fuzzy_provider_filter_keeps_relevant_matches_ranked_first() {
-        let items = vec![
-            (
-                "anthropic".to_string(),
-                "Anthropic".to_string(),
-                String::new(),
-            ),
-            (
-                "openrouter".to_string(),
-                "OpenRouter".to_string(),
-                String::new(),
-            ),
-            ("openai".to_string(), "OpenAI".to_string(), String::new()),
-        ];
-
-        let filtered = fuzzy_filter_provider_items(&items, "open ai");
-
-        assert_eq!(filtered.first().map(|item| item.0.as_str()), Some("openai"));
-    }
 }
