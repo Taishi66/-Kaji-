@@ -313,7 +313,7 @@ impl DiskLog {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Exit {
+pub enum Exit {
     Code(i32),
     Signal(i32),
     Unknown,
@@ -334,7 +334,7 @@ impl Exit {
         Self::Unknown
     }
 
-    fn describe(self) -> String {
+    pub fn describe(self) -> String {
         match self {
             Self::Code(code) => format!("exited {code}"),
             Self::Signal(signal) => format!("killed by {}", signal_name(signal)),
@@ -343,14 +343,69 @@ impl Exit {
     }
 }
 
+/// Who asked a process to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOrigin {
+    Model,
+    User,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessStatus {
+    Running,
+    /// A stop was asked for and the group has not exited yet.
+    Stopping,
+    Exited {
+        exit: Exit,
+        stopped_by: Option<StopOrigin>,
+    },
+}
+
+/// What the developer's process list shows of one background process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessSnapshot {
+    pub id: String,
+    pub command: String,
+    pub pid: u32,
+    pub status: ProcessStatus,
+    pub age: Duration,
+    pub last_line: Option<String>,
+    /// The model has been shown how the process ended.
+    pub exit_reported: bool,
+}
+
+/// Output lines read for the developer; reading them leaves the model's
+/// read cursor where it was.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcessOutput {
+    pub first: u64,
+    pub end: u64,
+    /// Lines asked for that the ring no longer holds.
+    pub dropped: u64,
+    pub lines: Vec<String>,
+}
+
+#[cfg(unix)]
 fn signal_name(signal: i32) -> String {
-    match signal {
-        1 => "SIGHUP".to_string(),
-        2 => "SIGINT".to_string(),
-        9 => "SIGKILL".to_string(),
-        15 => "SIGTERM".to_string(),
-        other => format!("signal {other}"),
-    }
+    let name = match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGTERM => "SIGTERM",
+        other => return format!("signal {other}"),
+    };
+    name.to_string()
+}
+
+#[cfg(not(unix))]
+fn signal_name(signal: i32) -> String {
+    format!("signal {signal}")
 }
 
 #[cfg(unix)]
@@ -480,6 +535,8 @@ struct ProcessState {
     read_cursor: u64,
     group_gone: bool,
     lifeline: Option<Lifeline>,
+    stop_origin: Option<StopOrigin>,
+    exit_reported: bool,
 }
 
 impl ProcessState {
@@ -648,10 +705,95 @@ impl BackgroundProcess {
     }
 
     fn state_label(&self, state: &ProcessState) -> String {
-        match state.exit {
-            Some((exit, _)) => exit.describe(),
-            None => "running".to_string(),
+        match (state.exit, state.stop_origin) {
+            (Some((exit, _)), Some(StopOrigin::User)) => {
+                format!("{} · stopped by the user", exit.describe())
+            }
+            (Some((exit, _)), _) => exit.describe(),
+            (None, Some(StopOrigin::User)) => "running · the user asked it to stop".to_string(),
+            (None, _) => "running".to_string(),
         }
+    }
+
+    fn ask_stop(&self, origin: StopOrigin) {
+        self.lock().stop_origin.get_or_insert(origin);
+    }
+
+    fn status(state: &ProcessState) -> ProcessStatus {
+        match (state.exit, state.stop_origin) {
+            (Some((exit, _)), stopped_by) => ProcessStatus::Exited { exit, stopped_by },
+            (None, Some(_)) => ProcessStatus::Stopping,
+            (None, None) => ProcessStatus::Running,
+        }
+    }
+
+    fn snapshot(&self) -> ProcessSnapshot {
+        let state = self.lock();
+        let last_line = state
+            .ring
+            .end()
+            .checked_sub(1)
+            .and_then(|last| state.ring.line(last))
+            .map(|line| line.text.clone());
+        ProcessSnapshot {
+            id: self.id(),
+            command: self.command.clone(),
+            pid: self.pid,
+            status: Self::status(&state),
+            age: self.elapsed(&state),
+            last_line,
+            exit_reported: state.exit_reported,
+        }
+    }
+
+    /// The newest `max_lines` lines from `since` on.
+    fn output(&self, since: u64, max_lines: usize) -> ProcessOutput {
+        let state = self.lock();
+        let end = state.ring.end();
+        let requested = since.min(end);
+        let first = requested
+            .max(state.ring.first)
+            .max(end.saturating_sub(max_lines as u64));
+        ProcessOutput {
+            first,
+            end,
+            dropped: state.ring.first.saturating_sub(requested),
+            lines: (first..end)
+                .filter_map(|number| state.ring.line(number).map(|line| line.text.clone()))
+                .collect(),
+        }
+    }
+
+    /// The developer's stop: TERM now, KILL after the grace period, without
+    /// holding the caller. False when there is nothing left to stop.
+    fn stop_by_user(self: &Arc<Self>) -> bool {
+        if !self.group_may_be_alive() {
+            return false;
+        }
+        self.ask_stop(StopOrigin::User);
+        let process = Arc::clone(self);
+        tokio::spawn(async move {
+            process.terminate(StopSignal::Term, STOP_GRACE).await;
+        });
+        true
+    }
+
+    /// One line of the turn context, until the model has seen how the
+    /// process ended. A session-end shutdown is not reported.
+    fn moim_line(&self) -> Option<String> {
+        let state = self.lock();
+        let label = match (state.exit, state.stop_origin) {
+            (None, _) => "running".to_string(),
+            (Some(_), _) if state.exit_reported => return None,
+            (Some(_), Some(StopOrigin::Shutdown)) => return None,
+            (Some(_), Some(StopOrigin::User)) => "stopped by the user".to_string(),
+            (Some((exit, _)), _) => exit.describe(),
+        };
+        Some(format!(
+            "• {}: {} — {label}",
+            self.id(),
+            command_preview(&self.command, MOIM_COMMAND_CHARS)
+        ))
     }
 
     fn elapsed(&self, state: &ProcessState) -> Duration {
@@ -671,7 +813,10 @@ impl BackgroundProcess {
         )
     }
 
-    fn render(&self, state: &ProcessState, extra: &str, view: &View) -> String {
+    /// The model-facing text of a view; it tells the model how the process
+    /// ended, if it did.
+    fn render(&self, state: &mut ProcessState, extra: &str, view: &View) -> String {
+        state.exit_reported |= state.exit.is_some();
         let range = if view.lines.is_empty() {
             "no new output".to_string()
         } else {
@@ -803,7 +948,7 @@ impl BackgroundProcess {
             }
         }
         StartReport {
-            text: self.render(&state, extra, &shown),
+            text: self.render(&mut state, extra, &shown),
             stdout: stdout.join("\n"),
             stderr: stderr.join("\n"),
             exit: state.exit.map(|(exit, _)| exit),
@@ -819,7 +964,7 @@ impl BackgroundProcess {
             None => view(&state.ring, state.read_cursor, max_lines, true),
         };
         state.read_cursor = state.read_cursor.max(shown.next);
-        self.render(&state, extra, &shown)
+        self.render(&mut state, extra, &shown)
     }
 
     /// Waits on the lines not read yet, then reads them. Returns the text and
@@ -870,11 +1015,15 @@ impl BackgroundProcess {
         cancellation_token: CancellationToken,
     ) -> Result<String, String> {
         let id = self.id();
-        if let Some((exit, _)) = self.lock().exit {
-            return Err(format!(
-                "{id} is not running ({}); input not sent.",
-                exit.describe()
-            ));
+        {
+            let mut state = self.lock();
+            if state.exit.is_some() {
+                state.exit_reported = true;
+                return Err(format!(
+                    "{id} is not running ({}); input not sent.",
+                    self.state_label(&state)
+                ));
+            }
         }
         if !self.takes_input {
             return Err(format!(
@@ -954,15 +1103,16 @@ impl BackgroundProcess {
 
     async fn stop(&self, signal: StopSignal) -> String {
         if !self.group_may_be_alive() {
-            let state = self.lock();
+            let mut state = self.lock();
             let tail = view(
                 &state.ring,
                 state.ring.end().saturating_sub(STOP_TAIL_LINES as u64),
                 STOP_TAIL_LINES,
                 true,
             );
-            return self.render(&state, " · had already exited", &tail);
+            return self.render(&mut state, " · had already exited", &tail);
         }
+        self.ask_stop(StopOrigin::Model);
         let escalated = self.terminate(signal, STOP_GRACE).await;
         let extra = if escalated {
             format!(
@@ -981,11 +1131,12 @@ impl BackgroundProcess {
             true,
         );
         state.read_cursor = state.read_cursor.max(tail.next);
-        self.render(&state, &extra, &tail)
+        self.render(&mut state, &extra, &tail)
     }
 
     fn list_line(&self) -> String {
-        let state = self.lock();
+        let mut state = self.lock();
+        state.exit_reported |= state.exit.is_some();
         format!(
             "{} {} · pid {} · {} · {}",
             self.id(),
@@ -1098,6 +1249,9 @@ impl RegistryInner {
             .filter(|process| process.group_may_be_alive())
             .cloned()
             .collect();
+        for process in &live {
+            process.ask_stop(StopOrigin::Shutdown);
+        }
         futures::future::join_all(
             live.iter()
                 .map(|process| process.terminate(StopSignal::Term, SHUTDOWN_GRACE)),
@@ -1214,6 +1368,8 @@ impl ProcessRegistry {
                 read_cursor: 0,
                 group_gone: false,
                 lifeline,
+                stop_origin: None,
+                exit_reported: false,
             }),
             log_path,
             changed,
@@ -1249,13 +1405,7 @@ impl ProcessRegistry {
     }
 
     fn list(&self, session_id: &str) -> String {
-        let processes: Vec<Arc<BackgroundProcess>> = self
-            .inner
-            .processes()
-            .values()
-            .filter(|process| process.session_id == session_id)
-            .cloned()
-            .collect();
+        let processes = self.session_processes(session_id);
         if processes.is_empty() {
             return "No background processes.".to_string();
         }
@@ -1274,27 +1424,51 @@ impl ProcessRegistry {
     /// The running processes of a session, for the turn context. Holds no
     /// counter or duration, so its bytes only change when the set changes.
     pub(crate) fn moim(&self, session_id: &str) -> Option<String> {
-        let running: Vec<String> = self
-            .inner
-            .processes()
-            .values()
-            .filter(|process| process.session_id == session_id && process.is_running())
-            .map(|process| {
-                format!(
-                    "• {}: {} — running",
-                    process.id(),
-                    command_preview(&process.command, MOIM_COMMAND_CHARS)
-                )
-            })
+        let lines: Vec<String> = self
+            .session_processes(session_id)
+            .iter()
+            .filter_map(|process| process.moim_line())
             .collect();
-        if running.is_empty() {
+        if lines.is_empty() {
             return None;
         }
         Some(format!(
             "Background processes:\n{}\n→ process(action: \"read\", id) for output; \
              process(action: \"stop\", id) to stop.",
-            running.join("\n")
+            lines.join("\n")
         ))
+    }
+
+    fn session_processes(&self, session_id: &str) -> Vec<Arc<BackgroundProcess>> {
+        self.inner
+            .processes()
+            .values()
+            .filter(|process| process.session_id == session_id)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn snapshot(&self, session_id: &str) -> Vec<ProcessSnapshot> {
+        self.session_processes(session_id)
+            .iter()
+            .map(|process| process.snapshot())
+            .collect()
+    }
+
+    pub(crate) fn output(
+        &self,
+        session_id: &str,
+        id: &str,
+        since: u64,
+        max_lines: usize,
+    ) -> Option<ProcessOutput> {
+        let process = self.find(session_id, id).ok()?;
+        Some(process.output(since, max_lines))
+    }
+
+    pub(crate) fn stop_by_user(&self, session_id: &str, id: &str) -> bool {
+        self.find(session_id, id)
+            .is_ok_and(|process| process.stop_by_user())
     }
 
     pub(crate) async fn handle(

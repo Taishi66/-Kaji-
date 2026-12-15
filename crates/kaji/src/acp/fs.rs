@@ -4,6 +4,7 @@ use crate::agents::mcp_client::{Error as McpError, McpClientTrait};
 use crate::agents::platform_extensions::developer::edit::{
     resolve_path, string_replace, FileEditParams, FileReadParams, FileWriteParams,
 };
+use crate::agents::platform_extensions::developer::process::{ProcessOutput, ProcessSnapshot};
 use crate::agents::platform_extensions::developer::shell::{ShellParams, OUTPUT_LIMIT_BYTES};
 use crate::agents::platform_extensions::developer::DeveloperClient;
 use agent_client_protocol::schema::v1::{
@@ -451,6 +452,26 @@ impl McpClientTrait for AcpTools {
 
     async fn shutdown_processes(&self) -> Vec<String> {
         self.inner.shutdown_processes().await
+    }
+
+    async fn process_snapshot(&self, session_id: &str) -> Vec<ProcessSnapshot> {
+        self.inner.process_snapshot(session_id).await
+    }
+
+    async fn process_output(
+        &self,
+        session_id: &str,
+        id: &str,
+        since: u64,
+        max_lines: usize,
+    ) -> Option<ProcessOutput> {
+        self.inner
+            .process_output(session_id, id, since, max_lines)
+            .await
+    }
+
+    async fn stop_process(&self, session_id: &str, id: &str) -> bool {
+        self.inner.stop_process(session_id, id).await
     }
 }
 

@@ -12,6 +12,7 @@ use super::container::Container;
 use super::final_output_tool::FinalOutputTool;
 use super::gen_ai_telemetry;
 use super::mcp_client::{KajiMcpHostInfo, SubagentTaskSnapshot};
+use super::platform_extensions::developer::process::{ProcessOutput, ProcessSnapshot};
 use super::tool_confirmation_router::ToolConfirmationRouter;
 use super::tool_execution::{
     interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult, ToolStream,
@@ -2278,6 +2279,30 @@ impl Agent {
     /// tool; returns their ids. Called where a session ends.
     pub async fn shutdown_processes(&self) -> Vec<String> {
         self.extension_manager.shutdown_processes().await
+    }
+
+    pub async fn process_snapshot(&self, session_id: &str) -> Vec<ProcessSnapshot> {
+        self.extension_manager.process_snapshot(session_id).await
+    }
+
+    /// Output for the developer's view; the model's read cursor stays put.
+    pub async fn process_output(
+        &self,
+        session_id: &str,
+        id: &str,
+        since: u64,
+        max_lines: usize,
+    ) -> Option<ProcessOutput> {
+        self.extension_manager
+            .process_output(session_id, id, since, max_lines)
+            .await
+    }
+
+    /// The developer stops a background process. No tool call is made, so
+    /// nothing is journaled or judged as the model's; the model reads
+    /// "stopped by the user" in the process state.
+    pub async fn stop_process(&self, session_id: &str, id: &str) -> bool {
+        self.extension_manager.stop_process(session_id, id).await
     }
 
     /// Handle a confirmation response for a tool request

@@ -1,5 +1,6 @@
 use crate::action_required_manager::{ActionRequiredManager, ElicitationOutcome};
 use crate::agents::extension_manager::ExtensionManager;
+use crate::agents::platform_extensions::developer::process::{ProcessOutput, ProcessSnapshot};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::types::SharedProvider;
 use crate::session_context::{SESSION_ID_HEADER, TOOL_CALL_REQUEST_ID_HEADER, WORKING_DIR_HEADER};
@@ -191,6 +192,28 @@ pub trait McpClientTrait: Send + Sync {
     /// their ids; empty unless it runs any (developer overrides this).
     async fn shutdown_processes(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The background processes of a session, for the developer's view.
+    async fn process_snapshot(&self, _session_id: &str) -> Vec<ProcessSnapshot> {
+        Vec::new()
+    }
+
+    /// Output of one background process from line `since` on, newest
+    /// `max_lines` at most; the model's read cursor is left as it was.
+    async fn process_output(
+        &self,
+        _session_id: &str,
+        _id: &str,
+        _since: u64,
+        _max_lines: usize,
+    ) -> Option<ProcessOutput> {
+        None
+    }
+
+    /// A stop asked by the developer, outside any tool call.
+    async fn stop_process(&self, _session_id: &str, _id: &str) -> bool {
+        false
     }
 }
 

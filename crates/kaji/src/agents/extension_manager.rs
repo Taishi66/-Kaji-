@@ -41,6 +41,7 @@ use crate::agents::extension_malware_check;
 use crate::agents::mcp_client::{
     KajiMcpClientCapabilities, KajiMcpHostInfo, McpClient, McpClientTrait, SubagentTaskSnapshot,
 };
+use crate::agents::platform_extensions::developer::process::{ProcessOutput, ProcessSnapshot};
 use crate::agents::platform_extensions::summon;
 use crate::builtin_extension::get_builtin_extension;
 use crate::config::extensions::name_to_key;
@@ -2330,6 +2331,38 @@ impl ExtensionManager {
         {
             Some(client) => client.shutdown_processes().await,
             None => Vec::new(),
+        }
+    }
+
+    async fn developer_client(&self) -> Option<McpClientBox> {
+        self.get_server_client(crate::agents::platform_extensions::developer::EXTENSION_NAME)
+            .await
+    }
+
+    pub async fn process_snapshot(&self, session_id: &str) -> Vec<ProcessSnapshot> {
+        match self.developer_client().await {
+            Some(client) => client.process_snapshot(session_id).await,
+            None => Vec::new(),
+        }
+    }
+
+    pub async fn process_output(
+        &self,
+        session_id: &str,
+        id: &str,
+        since: u64,
+        max_lines: usize,
+    ) -> Option<ProcessOutput> {
+        self.developer_client()
+            .await?
+            .process_output(session_id, id, since, max_lines)
+            .await
+    }
+
+    pub async fn stop_process(&self, session_id: &str, id: &str) -> bool {
+        match self.developer_client().await {
+            Some(client) => client.stop_process(session_id, id).await,
+            None => false,
         }
     }
 

@@ -289,6 +289,25 @@ impl McpClientTrait for DeveloperClient {
     async fn shutdown_processes(&self) -> Vec<String> {
         self.shell_tool.shutdown_processes().await
     }
+
+    async fn process_snapshot(&self, session_id: &str) -> Vec<process::ProcessSnapshot> {
+        self.shell_tool.process_snapshot(session_id)
+    }
+
+    async fn process_output(
+        &self,
+        session_id: &str,
+        id: &str,
+        since: u64,
+        max_lines: usize,
+    ) -> Option<process::ProcessOutput> {
+        self.shell_tool
+            .process_output(session_id, id, since, max_lines)
+    }
+
+    async fn stop_process(&self, session_id: &str, id: &str) -> bool {
+        self.shell_tool.stop_process_for_user(session_id, id)
+    }
 }
 
 #[cfg(test)]

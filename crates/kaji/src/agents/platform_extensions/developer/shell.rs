@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::tool_execution::{ToolCallNotificationEmitter, INTERRUPTED_RESPONSE};
 use crate::subprocess::configure_subprocess;
 
-use super::process::{ProcessParams, ProcessRegistry};
+use super::process::{ProcessOutput, ProcessParams, ProcessRegistry, ProcessSnapshot};
 #[cfg(not(windows))]
 use super::process::{WaitOutcome, START_DEFAULT_WAIT_SECS};
 use super::sandbox::{ShellSandbox, WorkspaceSandbox};
@@ -725,6 +725,27 @@ impl ShellTool {
 
     pub(crate) fn process_moim(&self, session_id: &str) -> Option<String> {
         self.processes.moim(session_id)
+    }
+
+    pub fn process_snapshot(&self, session_id: &str) -> Vec<ProcessSnapshot> {
+        self.processes.snapshot(session_id)
+    }
+
+    /// Output for the developer's view; the model's read cursor stays put.
+    pub fn process_output(
+        &self,
+        session_id: &str,
+        id: &str,
+        since: u64,
+        max_lines: usize,
+    ) -> Option<ProcessOutput> {
+        self.processes.output(session_id, id, since, max_lines)
+    }
+
+    /// A stop asked by the developer, outside any tool call: the model learns
+    /// of it from the process state, never as a call of its own.
+    pub fn stop_process_for_user(&self, session_id: &str, id: &str) -> bool {
+        self.processes.stop_by_user(session_id, id)
     }
 
     /// Stops every background process this tool started; returns their ids.

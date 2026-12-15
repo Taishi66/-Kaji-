@@ -318,3 +318,71 @@ async fn legacy_engine_replays_an_interactive_session() -> Result<()> {
 async fn state_machine_replays_an_interactive_session() -> Result<()> {
     assert_replay_serves_an_interactive_session(Some("1")).await
 }
+
+const CRASHER: &str = "touch spawned; echo ready; sleep 1; echo bye; exit 3";
+
+/// A process that exits between two turns is announced in the next turn
+/// context. The block reaches the prompt only through the journaled
+/// `turn_context`, so the replay serves it verbatim without a process.
+async fn assert_replay_serves_an_exit_notice(engine: Option<&str>) -> Result<()> {
+    let memory = TempDir::new()?;
+    let _env = engine_env(engine, &memory);
+    let label = format!("engine {engine:?}");
+    let queries = ["start it", "is it still up?", "and now?"];
+    let harness = Harness::new(
+        KajiMode::Auto,
+        vec![
+            step(
+                "shell",
+                object!({ "command": CRASHER, "background": true, "wait_for": "^ready$" }),
+            ),
+            done(),
+            step("process", object!({ "action": "read", "id": "p1" })),
+            done(),
+            done(),
+        ],
+    )
+    .await;
+    harness.turn(queries[0], None).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    harness.turn(queries[1], None).await;
+    harness.turn(queries[2], None).await;
+    let recorded = harness.tool_texts().await;
+    assert!(
+        recorded[1].starts_with("[p1 exited 3"),
+        "{label}: {}",
+        recorded[1]
+    );
+    let recorded_contexts = turn_contexts(&harness, &harness.session_id).await;
+    assert!(
+        recorded_contexts
+            .iter()
+            .any(|block| block.contains("— exited 3")),
+        "{label}: the exit was announced: {recorded_contexts:#?}"
+    );
+
+    let marker_path = harness.workspace.join("spawned");
+    std::fs::remove_file(&marker_path)?;
+    let (replayed_session, elapsed) = replay(&harness, &queries).await?;
+
+    assert!(!marker_path.exists(), "{label}: the replay spawned nothing");
+    assert!(elapsed < Duration::from_secs(5), "{label}: {elapsed:?}");
+    let replayed = conversation_tool_texts(&harness.sessions, &replayed_session).await;
+    assert_eq!(replayed, recorded, "{label}: tool results byte for byte");
+    let replayed_contexts = turn_contexts(&harness, &replayed_session).await;
+    assert_eq!(
+        replayed_contexts, recorded_contexts,
+        "{label}: the exit notice is served from the journal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_engine_replays_an_exit_notice() -> Result<()> {
+    assert_replay_serves_an_exit_notice(None).await
+}
+
+#[tokio::test]
+async fn state_machine_replays_an_exit_notice() -> Result<()> {
+    assert_replay_serves_an_exit_notice(Some("1")).await
+}
