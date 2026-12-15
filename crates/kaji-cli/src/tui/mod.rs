@@ -24,8 +24,7 @@ pub mod viewer;
 use anyhow::{Context, Result};
 use app::{Action, App, PassDriver, RoledLine, RoledSpan, ToolApprovalRequest};
 use futures::stream::BoxStream;
-use futures::StreamExt;
-use kaji::agents::{Agent, AgentEvent, SessionConfig};
+use kaji::agents::{Agent, AgentEvent, LiveTurn, SessionConfig};
 use kaji::checkpoint::{CheckpointId, CheckpointStore};
 use kaji::checkpoint_restore::{restore_checkpoint, RestoreOutcome};
 use kaji::config::{Config, KajiMode};
@@ -1271,6 +1270,8 @@ type AgentSetup<'a> = Pin<Box<dyn Future<Output = anyhow::Result<TurnStream<'a>>
 enum Pending<'a> {
     Attachments(Pin<Box<dyn Future<Output = Result<mentions::MentionExpansion>> + Send>>),
     Agent(AgentSetup<'a>),
+    /// Finished while the event loop was writing to the session store.
+    Ready(Option<Result<PreparedTurn<'a>>>),
 }
 
 enum PreparedTurn<'a> {
@@ -1283,14 +1284,47 @@ impl<'a> Pending<'a> {
         match self {
             Self::Attachments(future) => future.await.map(PreparedTurn::Attachments),
             Self::Agent(future) => future.await.map(PreparedTurn::Agent),
+            Self::Ready(prepared) => prepared
+                .take()
+                .unwrap_or_else(|| Err(anyhow::anyhow!("the turn setup was already consumed"))),
         }
+    }
+
+    async fn alongside<F: Future>(&mut self, work: F) -> F::Output {
+        tokio::pin!(work);
+        if !matches!(self, Self::Ready(_)) {
+            let prepared = tokio::select! {
+                biased;
+                output = &mut work => return output,
+                prepared = self.next() => prepared,
+            };
+            *self = Self::Ready(Some(prepared));
+        }
+        work.await
     }
 }
 
-async fn next_turn_event(turn: &mut Option<TurnStream<'_>>) -> Option<anyhow::Result<AgentEvent>> {
+async fn next_turn_event(turn: &mut Option<LiveTurn<'_>>) -> Option<anyhow::Result<AgentEvent>> {
     match turn {
         Some(stream) => stream.next().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Runs a session-store write of the event loop while the turn being set up or
+/// streamed keeps being polled. The loop polls the turn only from its own
+/// `select!`, so the turn can be suspended inside a store transaction while an
+/// arm writes; without this the write would wait out that transaction's lock
+/// (the 30 s busy timeout) with the whole interface frozen.
+async fn alongside_turn<'a, F: Future>(
+    turn: &mut Option<LiveTurn<'a>>,
+    pending: &mut Option<Pending<'a>>,
+    work: F,
+) -> F::Output {
+    match (turn, pending) {
+        (Some(turn), _) => turn.alongside(work).await,
+        (None, Some(pending)) => pending.alongside(work).await,
+        (None, None) => work.await,
     }
 }
 
@@ -1368,7 +1402,7 @@ async fn event_loop(
         max_turns: None,
         retry_config: None,
     };
-    let mut turn: Option<TurnStream<'_>> = None;
+    let mut turn: Option<LiveTurn<'_>> = None;
     let mut cancel: Option<CancellationToken> = None;
     let attachment_reader = attachments::Reader::new()?;
     let mut pending: Option<Pending<'_>> = None;
@@ -1574,10 +1608,10 @@ async fn event_loop(
                     Action::ToolAnswer(permission) => {
                         if let Some(req) = app.take_tool_approval() {
                             let note = tool_answer_note(&req, &permission);
-                            agent.handle_confirmation(req.id, PermissionConfirmation {
+                            alongside_turn(&mut turn, &mut pending, agent.handle_confirmation(req.id, PermissionConfirmation {
                                 principal_type: PrincipalType::Tool,
                                 permission,
-                            }).await;
+                            })).await;
                             app.push_system(&note);
                         }
                     }
@@ -1587,7 +1621,7 @@ async fn event_loop(
                     // ramp to full autonomy must not outlive the session that
                     // asked for it.
                     Action::Mode(mode) => {
-                        if let Err(e) = agent.update_kaji_mode(mode, session_id).await {
+                        if let Err(e) = alongside_turn(&mut turn, &mut pending, agent.update_kaji_mode(mode, session_id)).await {
                             app.kaji_mode = agent.kaji_mode().await;
                             app.push_system(&format!("mode not applied: {e}"));
                         } else if matches!(mode, KajiMode::Approve | KajiMode::SmartApprove) {
@@ -2041,7 +2075,12 @@ async fn event_loop(
         // Single drain point for the goal event log: every arm above can end
         // a goal (a verdict, Esc, a stream error), and journaling from here
         // keeps the write off the keystroke path in all of them.
-        persist_goal_events(&session_manager, session_id, &mut app).await;
+        alongside_turn(
+            &mut turn,
+            &mut pending,
+            persist_goal_events(&session_manager, session_id, &mut app),
+        )
+        .await;
     }
     if let Some(live) = workflow {
         shutdown_workflow(live).await;
@@ -2163,7 +2202,7 @@ fn begin_submission<'a>(
 /// it resolves).
 fn install_turn<'a>(
     app: &mut App,
-    turn: &mut Option<TurnStream<'a>>,
+    turn: &mut Option<LiveTurn<'a>>,
     cancel: &mut Option<CancellationToken>,
     result: anyhow::Result<TurnStream<'a>>,
 ) -> bool {
@@ -2171,7 +2210,7 @@ fn install_turn<'a>(
         Ok(stream) => {
             app.begin_turn();
             app.status.clear();
-            *turn = Some(stream);
+            *turn = Some(LiveTurn::new(stream));
             true
         }
         Err(e) => {
