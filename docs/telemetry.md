@@ -27,6 +27,9 @@ are used when the matching environment variable is unset.
 
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is the single switch for
 conversation content in OTLP export. It is **off** unless set to `true`.
+When the variable is absent, kaji reads the config key
+`otel_instrumentation_genai_capture_message_content` instead (set it from
+`kaji configure`, Telemetry); a variable that is set wins, whatever its value.
 
 With the switch off (the default), the export carries numbers and identifiers
 only:

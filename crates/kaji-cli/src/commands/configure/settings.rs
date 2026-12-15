@@ -90,7 +90,7 @@ pub const OTLP_ENDPOINT_KEY: &str = "otel_exporter_otlp_endpoint";
 /// Added for the hub: read like every config key, so the environment
 /// variable of the same name in upper case wins over the file.
 pub const CAPTURE_CONTENT_KEY: &str = "otel_instrumentation_genai_capture_message_content";
-pub const CAPTURE_CONTENT_ENV: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
+pub use kaji::telemetry_policy::CAPTURE_MESSAGE_CONTENT_ENV as CAPTURE_CONTENT_ENV;
 pub const LOCAL_COLLECTOR_ENDPOINT: &str = "http://localhost:4318";
 pub const CA_CERT_KEY: &str = "KAJI_CA_CERT_PATH";
 
@@ -111,7 +111,7 @@ fn env_upper(key: &str) -> String {
 pub fn telemetry_status(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> TelemetryStatus {
     let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
     let endpoint_env = set(&env_upper(OTLP_ENDPOINT_KEY));
-    let capture_env = set(CAPTURE_CONTENT_ENV);
+    let capture_env = env(CAPTURE_CONTENT_ENV);
     TelemetryStatus {
         endpoint_from_env: endpoint_env.is_some(),
         endpoint: endpoint_env.or_else(|| {
@@ -122,7 +122,7 @@ pub fn telemetry_status(config: &Config, env: &dyn Fn(&str) -> Option<String>) -
         }),
         capture_from_env: capture_env.is_some(),
         capture: match capture_env {
-            Some(value) => value.trim().eq_ignore_ascii_case("true"),
+            Some(value) => kaji::telemetry_policy::capture_enabled_by(&value),
             None => config
                 .get_param_from_files::<bool>(CAPTURE_CONTENT_KEY)
                 .unwrap_or(false),

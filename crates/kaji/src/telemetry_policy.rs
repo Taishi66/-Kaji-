@@ -12,7 +12,14 @@ use std::path::Path;
 pub const CAPTURE_MESSAGE_CONTENT_ENV: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
 
 pub fn capture_message_content() -> bool {
-    std::env::var(CAPTURE_MESSAGE_CONTENT_ENV).is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+    std::env::var(CAPTURE_MESSAGE_CONTENT_ENV).is_ok_and(|value| capture_enabled_by(&value))
+}
+
+/// How a value of the switch reads. A set variable decides even when it is
+/// empty or not `true`: a value saved in the configuration only applies when
+/// the variable is absent.
+pub fn capture_enabled_by(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true")
 }
 
 fn short_hash(domain: &str, value: &str) -> String {

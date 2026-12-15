@@ -12,8 +12,9 @@ use kaji_cli::commands::configure::rows::{
     RECOMMENDED_PROVIDERS,
 };
 use kaji_cli::commands::configure::settings::{
-    hub_screen, network_screen, permission_screen, telemetry_status, HubStatus, ModeChoice,
-    NetworkChoice, NetworkStatus, TelemetryStatus, CAPTURE_CONTENT_KEY, OTLP_ENDPOINT_KEY,
+    hub_screen, network_screen, permission_screen, promote_capture_content, telemetry_status,
+    HubStatus, ModeChoice, NetworkChoice, NetworkStatus, TelemetryStatus, CAPTURE_CONTENT_ENV,
+    CAPTURE_CONTENT_KEY, OTLP_ENDPOINT_KEY,
 };
 use kaji_cli::commands::configure::wizard::{
     apply, integrations_screen, wizard_permission_screen, Applied, Draft, Effect, Input,
@@ -841,6 +842,50 @@ fn telemetry_settings_come_from_the_file_unless_the_environment_sets_them() {
     assert!(from_env.endpoint_from_env);
     assert!(!from_env.capture);
     assert!(from_env.capture_from_env);
+}
+
+/// The hub shows the switch as the exporter will read it: a variable that is
+/// set decides, whatever its value, and the saved choice only applies without it.
+#[test]
+fn the_hub_reads_the_content_switch_as_the_exporter_does() {
+    let (_dir, config) = file_config();
+    config.set_param(CAPTURE_CONTENT_KEY, true).unwrap();
+    for value in ["", " true", "false", "TRUE"] {
+        let env = |name: &str| (name == CAPTURE_CONTENT_ENV).then(|| value.to_string());
+        let status = telemetry_status(&config, &env);
+        assert!(status.capture_from_env, "{value:?}");
+        assert_eq!(
+            status.capture,
+            kaji::telemetry_policy::capture_enabled_by(value),
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        CAPTURE_CONTENT_ENV,
+        kaji::telemetry_policy::CAPTURE_MESSAGE_CONTENT_ENV
+    );
+}
+
+#[test]
+fn a_saved_content_switch_reaches_the_exporter_only_when_the_variable_is_absent() {
+    let (_dir, config) = file_config();
+    config.set_param(CAPTURE_CONTENT_KEY, true).unwrap();
+    let process_env = |name: &str| std::env::var(name).ok();
+
+    for (variable, exported) in [(None, true), (Some("false"), false), (Some(""), false)] {
+        let _env = env_lock::lock_env([(CAPTURE_CONTENT_ENV, variable)]);
+        promote_capture_content(&config);
+        assert_eq!(
+            kaji::telemetry_policy::capture_message_content(),
+            exported,
+            "{variable:?}"
+        );
+        assert_eq!(
+            telemetry_status(&config, &process_env).capture,
+            exported,
+            "{variable:?}"
+        );
+    }
 }
 
 #[test]
