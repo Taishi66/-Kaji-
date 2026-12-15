@@ -32,14 +32,15 @@ pub async fn handle_memory_subcommand(command: MemoryCommand) -> Result<()> {
             }
         }
         MemoryCommand::Curate => curate().await,
-        MemoryCommand::Clear { session, all } => clear(session.as_deref(), all),
+        MemoryCommand::Clear { session, all } => {
+            clear(&mut SessionMemory::load(""), session.as_deref(), all)
+        }
     }
 }
 
 /// Snapshot the shared store, filtering to `session` when provided ("" matches
 /// legacy/global entries), capped at `limit`, newest first.
-fn entries(session: Option<&str>, limit: Option<usize>) -> Vec<MemoryEntry> {
-    let mem = SessionMemory::load("");
+fn entries(mem: &SessionMemory, session: Option<&str>, limit: Option<usize>) -> Vec<MemoryEntry> {
     let mut all = mem.list();
     if let Some(sid) = session {
         all.retain(|e| e.session_id == sid);
@@ -52,7 +53,7 @@ fn entries(session: Option<&str>, limit: Option<usize>) -> Vec<MemoryEntry> {
 }
 
 fn list(session: Option<&str>, limit: Option<usize>, format: &str) -> Result<()> {
-    let rows = entries(session, limit);
+    let rows = entries(&SessionMemory::load(""), session, limit);
     match format {
         "json" => {
             let out: Vec<serde_json::Value> = rows
@@ -285,8 +286,7 @@ fn render_ts(secs: u64) -> String {
     }
 }
 
-fn clear(session: Option<&str>, all: bool) -> Result<()> {
-    let mut mem = SessionMemory::load("");
+fn clear(mem: &mut SessionMemory, session: Option<&str>, all: bool) -> Result<()> {
     let removed = if all {
         mem.clear(None)
     } else {
@@ -309,61 +309,54 @@ mod tests {
     use super::*;
     use kaji_core::facts::{CreatedBy, FactType};
 
-    /// Seed the shared store under an isolated `KAJI_MEMORY_DIR`.
-    fn seed(tagged: &[(&'static str, &'static str)]) {
+    /// A store of its own, seeded with `tagged` (session, body) entries. It is
+    /// opened by path, not through `KAJI_MEMORY_DIR`, which concurrent agent
+    /// turns in other tests read too.
+    fn seeded(tagged: &[(&'static str, &'static str)]) -> (tempfile::TempDir, SessionMemory) {
+        let root = tempfile::tempdir().unwrap();
         for &(session, body) in tagged {
-            let mut mem = SessionMemory::load(session);
-            mem.remember(body, &["fact"], None);
+            SessionMemory::load_in(root.path(), session).remember(body, &["fact"], None);
         }
-    }
-
-    fn with_root(f: impl FnOnce()) {
-        let guard = env_lock::lock_env([(
-            "KAJI_MEMORY_DIR",
-            Some(tempfile::tempdir().unwrap().path().to_str().unwrap()),
-        )]);
-        f();
-        drop(guard);
+        let store = SessionMemory::load_in(root.path(), "");
+        (root, store)
     }
 
     #[test]
     fn entries_filter_and_order() {
-        with_root(|| {
-            seed(&[("s1", "alpha"), ("s2", "beta"), ("", "legacy-item")]);
-            let all = entries(None, None);
-            assert_eq!(all.len(), 3);
+        let (_root, mem) = seeded(&[("s1", "alpha"), ("s2", "beta"), ("", "legacy-item")]);
+        let all = entries(&mem, None, None);
+        assert_eq!(all.len(), 3);
 
-            let s2 = entries(Some("s2"), None);
-            assert_eq!(s2.len(), 1);
-            assert_eq!(s2[0].body, "beta");
+        let s2 = entries(&mem, Some("s2"), None);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].body, "beta");
 
-            let legacy = entries(Some(""), None);
-            assert_eq!(legacy.len(), 1);
-            assert_eq!(legacy[0].body, "legacy-item");
+        let legacy = entries(&mem, Some(""), None);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].body, "legacy-item");
 
-            let limited = entries(None, Some(2));
-            assert_eq!(limited.len(), 2);
-        })
+        let limited = entries(&mem, None, Some(2));
+        assert_eq!(limited.len(), 2);
     }
 
     #[test]
     fn clear_targets_one_session() {
-        with_root(|| {
-            seed(&[("s-a", "alpha"), ("s-b", "beta")]);
-            clear(Some("s-a"), false).unwrap();
-            assert_eq!(entries(None, None).len(), 1);
-            assert_eq!(entries(Some("s-a"), None).len(), 0);
-        })
+        let (_root, mut mem) = seeded(&[("s-a", "alpha"), ("s-b", "beta")]);
+        clear(&mut mem, Some("s-a"), false).unwrap();
+        let left: Vec<(String, String)> = entries(&mem, None, None)
+            .into_iter()
+            .map(|entry| (entry.session_id, entry.body))
+            .collect();
+        assert_eq!(left, [("s-b".to_string(), "beta".to_string())]);
     }
 
     #[test]
     fn clear_requires_session_or_all() {
-        with_root(|| {
-            seed(&[("s-a", "alpha")]);
-            assert!(clear(None, false).is_err());
-            clear(None, true).unwrap();
-            assert_eq!(entries(None, None).len(), 0);
-        })
+        let (_root, mut mem) = seeded(&[("s-a", "alpha")]);
+        assert!(clear(&mut mem, None, false).is_err());
+        assert_eq!(entries(&mem, None, None).len(), 1);
+        clear(&mut mem, None, true).unwrap();
+        assert_eq!(entries(&mem, None, None).len(), 0);
     }
 
     #[test]

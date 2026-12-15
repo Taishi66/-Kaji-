@@ -151,11 +151,17 @@ impl SessionMemory {
     /// The store dir resolves through `KAJI_MEMORY_DIR` (test isolation)
     /// before falling back to the standard data dir.
     pub fn load(session_id: &str) -> Self {
-        let dir = memory_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        Self::load_in(&memory_dir(), session_id)
+    }
+
+    /// [`Self::load`] on the store kept in `dir`, whatever `KAJI_MEMORY_DIR`
+    /// says. The variable is process-wide: a test that points it at its own
+    /// store would also redirect every agent turn of a concurrent test there.
+    pub fn load_in(dir: &Path, session_id: &str) -> Self {
+        let _ = std::fs::create_dir_all(dir);
         let path = dir.join(SHARED_FILE);
         let mut store = Memory::open(&path).unwrap_or_default();
-        migrate_legacy_sessions(&dir, &mut store);
+        migrate_legacy_sessions(dir, &mut store);
         SessionMemory {
             store,
             session_id: session_id.to_string(),
