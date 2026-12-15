@@ -187,12 +187,12 @@ fn draw_overlays(frame: &mut Frame, app: &App) {
                     .get(id)
                     .map(|task| task.description.clone())
                     .unwrap_or_else(|| id.to_string());
-                draw_cancel_confirm_modal(frame, &label);
+                draw_cancel_confirm_modal(frame, &label, &app.modal_guard);
             }
         }
         Some(Modal::WorkflowCancel) => {
             if let Some((stage, agent)) = app.pending_workflow_cancel.as_ref() {
-                draw_cancel_confirm_modal(frame, &format!("{stage}.{agent}"));
+                draw_cancel_confirm_modal(frame, &format!("{stage}.{agent}"), &app.modal_guard);
             }
         }
         Some(Modal::WorkflowGate) => {
@@ -1649,7 +1649,7 @@ fn draw_question_modal(
     title: &str,
     body: &str,
     hints: &[chrome::Hint],
-    guard: Option<&approval::KeyGuard>,
+    guard: &approval::KeyGuard,
 ) {
     let (body, hints) = guarded_question(body, hints, guard);
     let body = body.as_str();
@@ -1675,11 +1675,8 @@ fn draw_question_modal(
 fn guarded_question<'a>(
     body: &str,
     hints: &[chrome::Hint<'a>],
-    guard: Option<&approval::KeyGuard>,
+    guard: &approval::KeyGuard,
 ) -> (String, Vec<chrome::Hint<'a>>) {
-    let Some(guard) = guard else {
-        return (body.to_string(), hints.to_vec());
-    };
     let body = match guard.note() {
         Some(note) => format!("{body}\n{note}"),
         None => body.to_string(),
@@ -1713,7 +1710,7 @@ fn draw_restore_confirm_modal(frame: &mut Frame, files_only: bool, guard: &appro
         &title,
         body,
         &[("y", "restore"), ("n/Esc", "cancel")],
-        Some(guard),
+        guard,
     );
 }
 
@@ -1729,13 +1726,13 @@ fn draw_workflow_gate_modal(frame: &mut Frame, stage: &str, guard: &approval::Ke
         ),
         "Deny cancels this stage and every stage after it. Esc leaves the gate open to decide later.",
         &[("y", "approve"), ("n", "deny"), ("Esc", "leave open")],
-        Some(guard),
+        guard,
     );
 }
 
 /// Stopping a subagent or a workflow agent: anything but a plain `y` lets it
 /// run.
-fn draw_cancel_confirm_modal(frame: &mut Frame, label: &str) {
+fn draw_cancel_confirm_modal(frame: &mut Frame, label: &str, guard: &approval::KeyGuard) {
     draw_question_modal(
         frame,
         &format!("{} Stop this agent?", theme::SUBAGENT_GLYPH),
@@ -1744,7 +1741,7 @@ fn draw_cancel_confirm_modal(frame: &mut Frame, label: &str) {
             sanitize_for_display(&label.replace('\n', "␊"))
         ),
         &[("y", "stop"), ("Esc", "keep running")],
-        None,
+        guard,
     );
 }
 
@@ -1754,7 +1751,7 @@ fn draw_gate_modal(frame: &mut Frame, guard: &approval::KeyGuard) {
         &format!("{} Gate — approve the SPEC?", theme::GATE_GLYPH),
         "Approving sends the SPEC to the agent to carry out.",
         &[("y", "approve"), ("n/Esc", "deny")],
-        Some(guard),
+        guard,
     );
 }
 

@@ -4097,8 +4097,8 @@ impl App {
             .find(|modal| self.modal_is_open(*modal))
     }
 
-    /// Renews [`Self::modal_guard`] when a SPEC gate, restore or workflow
-    /// gate question comes up, including when the tool approval that hid it
+    /// Renews [`Self::modal_guard`] when a SPEC gate, restore, workflow gate
+    /// or stop-this-agent question comes up, including when the tool approval that hid it
     /// closes: a key meant for that approval never answers the question
     /// beneath. Called before each draw and on each event.
     pub fn sync_modal_guard(&mut self) {
@@ -4109,7 +4109,13 @@ impl App {
         self.guarded_modal = active;
         if matches!(
             active,
-            Some(Modal::Gate | Modal::Restore | Modal::WorkflowGate)
+            Some(
+                Modal::Gate
+                    | Modal::Restore
+                    | Modal::WorkflowGate
+                    | Modal::ForgeCancel
+                    | Modal::WorkflowCancel
+            )
         ) {
             self.modal_guard =
                 approval::KeyGuard::opened_now(self.last_key_at, !self.input.trim().is_empty());
@@ -4437,7 +4443,13 @@ impl App {
         let active = self.active_modal();
         if matches!(
             active,
-            Some(Modal::Gate | Modal::Restore | Modal::WorkflowGate)
+            Some(
+                Modal::Gate
+                    | Modal::Restore
+                    | Modal::WorkflowGate
+                    | Modal::ForgeCancel
+                    | Modal::WorkflowCancel
+            )
         ) && !self.modal_guard.admit(key, self.approval_guard)
         {
             return Action::None;
@@ -9678,13 +9690,19 @@ mod tests {
     #[test]
     fn a_key_meant_for_the_tool_dialog_never_answers_the_question_beneath() {
         type Open = fn(&mut App);
-        let questions: [(&str, Open); 3] = [
+        let questions: [(&str, Open); 5] = [
             ("restore", |app| {
                 app.pending_restore = Some("7a19".to_string())
             }),
             ("gate", |app| app.gate_open = true),
             ("workflow gate", |app| {
                 app.pending_workflow_gate = Some("deploie".to_string())
+            }),
+            ("stop a forge blade", |app| {
+                app.pending_forge_cancel = Some("blade-1".to_string())
+            }),
+            ("stop a workflow agent", |app| {
+                app.pending_workflow_cancel = Some(("build".to_string(), "runner".to_string()))
             }),
         ];
         for (name, open) in questions {
