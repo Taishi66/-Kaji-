@@ -652,7 +652,7 @@ mod native {
                 assert_eq!(result.is_error, Some(true), "{result:?}");
                 assert!(!root.join("escaped").exists());
                 #[cfg(target_os = "linux")]
-                assert_reports_a_sandbox_that_cannot_start(&text(&result));
+                assert_reports_a_sandbox_that_cannot_start(&text(&result), Refused::AtStart);
             }
             "engines" => {
                 for state_machine in [false, true] {
@@ -777,16 +777,27 @@ mod native {
         }
     }
 
+    /// Where the refusal comes from: the shell tool run directly fails at
+    /// start; through an agent, the call is refused before it is approved.
     #[cfg(target_os = "linux")]
-    fn assert_reports_a_sandbox_that_cannot_start(text: &str) {
+    #[derive(Clone, Copy)]
+    enum Refused {
+        AtStart,
+        UpFront,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_reports_a_sandbox_that_cannot_start(text: &str, refused: Refused) {
         assert!(
             text.contains(kaji::agents::platform_extensions::developer::sandbox::CANNOT_START),
             "{text}"
         );
-        assert!(
-            text.contains("the command was NOT run") || text.contains("no shell command runs here"),
-            "{text}"
-        );
+        let (expected, never) = match refused {
+            Refused::AtStart => ("the command was NOT run", "no shell command runs here"),
+            Refused::UpFront => ("no shell command runs here", "the command was NOT run"),
+        };
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(never), "{text}");
         assert!(text.contains("Cause: bwrap: "), "{text}");
         assert!(!text.contains("Command exited with code"), "{text}");
         assert!(!text.contains("This command ran in"), "{text}");
@@ -877,6 +888,7 @@ mod native {
                     .iter()
                     .map(|event| event.payload_json.as_str())
                     .collect::<String>(),
+                Refused::UpFront,
             );
             return;
         }
