@@ -1,0 +1,264 @@
+//! What happens when a provider check fails: a plain-English reason, the
+//! choices offered next, and the secrets written during the attempt, which
+//! are put back as they were unless the user keeps them.
+
+use kaji::config::{Config, ConfigError};
+use serde_json::Value;
+
+use super::rows::{Row, Screen};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretLocation {
+    Keyring,
+    /// The keyring is unavailable and the secret went to the plain secrets file.
+    File,
+}
+
+/// Secrets written while setting up one provider. Dropping the transaction
+/// without [`SecretTransaction::commit`] restores every touched key to its
+/// value before the attempt, except keys the provider rejected: those are
+/// removed, so a bad key never becomes the saved default.
+pub struct SecretTransaction<'a> {
+    config: &'a Config,
+    previous: Vec<(String, Option<Value>)>,
+    committed: bool,
+}
+
+impl<'a> SecretTransaction<'a> {
+    pub fn new(config: &'a Config) -> SecretTransaction<'a> {
+        SecretTransaction {
+            config,
+            previous: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn remember(&mut self, key: &str) {
+        if self.previous.iter().any(|(name, _)| name == key) {
+            return;
+        }
+        let before = self
+            .config
+            .all_secrets()
+            .ok()
+            .and_then(|secrets| secrets.get(key).cloned());
+        self.previous.push((key.to_string(), before));
+    }
+
+    pub fn store(&mut self, key: &str, value: &str) -> Result<SecretLocation, ConfigError> {
+        self.remember(key);
+        match self.config.set_secret(key, &value) {
+            Ok(()) => Ok(SecretLocation::Keyring),
+            Err(ConfigError::FallbackToFileStorage) => Ok(SecretLocation::File),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The provider refused this stored key: unless the user keeps it, it is
+    /// deleted rather than restored.
+    pub fn mark_rejected(&mut self, key: &str) {
+        self.remember(key);
+        if let Some(entry) = self.previous.iter_mut().find(|(name, _)| name == key) {
+            entry.1 = None;
+        }
+    }
+
+    pub fn touched_keys(&self) -> Vec<&str> {
+        self.previous
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+
+    fn rollback(&mut self) {
+        for (key, before) in self.previous.drain(..).rev() {
+            let result = match before {
+                Some(value) => self.config.set_secret(&key, &value),
+                None => self.config.delete_secret(&key),
+            };
+            match result {
+                Ok(()) | Err(ConfigError::FallbackToFileStorage) => {}
+                Err(error) => tracing::warn!(%key, %error, "could not restore secret"),
+            }
+        }
+    }
+}
+
+impl Drop for SecretTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupErrorKind {
+    Authentication,
+    Unreachable,
+    ToolsUnsupported,
+    ModelNotFound,
+    RateLimited,
+    Other,
+}
+
+pub fn classify_setup_error(message: &str) -> SetupErrorKind {
+    let lower = message.to_lowercase();
+    let any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if any(&[
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "invalid api key",
+        "invalid_api_key",
+        "incorrect api key",
+        "permission denied",
+    ]) {
+        SetupErrorKind::Authentication
+    } else if any(&["429", "rate limit", "rate_limit", "quota"]) {
+        SetupErrorKind::RateLimited
+    } else if any(&[
+        "does not support tools",
+        "tool use",
+        "tools are not supported",
+        "tool_use",
+        "function calling",
+    ]) {
+        SetupErrorKind::ToolsUnsupported
+    } else if any(&[
+        "model not found",
+        "404",
+        "not_found",
+        "no such model",
+        "does not exist",
+    ]) {
+        SetupErrorKind::ModelNotFound
+    } else if any(&[
+        "connection refused",
+        "error sending request",
+        "dns",
+        "timed out",
+        "timeout",
+        "connect",
+        "unreachable",
+        "no route to host",
+    ]) {
+        SetupErrorKind::Unreachable
+    } else {
+        SetupErrorKind::Other
+    }
+}
+
+/// One English sentence saying what went wrong and what to look at.
+pub fn describe_setup_error(kind: SetupErrorKind, provider: &str) -> String {
+    match kind {
+        SetupErrorKind::Authentication => {
+            format!("{provider} rejected the credentials: the key is wrong, expired or lacks access.")
+        }
+        SetupErrorKind::Unreachable => format!(
+            "kaji could not reach {provider}: check the address, your network or proxy, and that the service is running."
+        ),
+        SetupErrorKind::ToolsUnsupported => {
+            "This model does not accept tool calls, which kaji needs. Pick another model.".to_string()
+        }
+        SetupErrorKind::ModelNotFound => {
+            format!("{provider} does not serve this model id. Pick another model.")
+        }
+        SetupErrorKind::RateLimited => format!(
+            "{provider} refused the request because of a rate limit or an exhausted quota."
+        ),
+        SetupErrorKind::Other => format!("The check against {provider} failed."),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureStage {
+    ModelList,
+    Test,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Recovery {
+    ReEnterKey,
+    TryAgain,
+    PickAnotherModel,
+    EnterModelManually,
+    ChooseAnotherProvider,
+    SaveAnyway,
+}
+
+/// The choices after a failed check. `can_reenter_key` is false when the
+/// provider has no key kaji stores (local servers, keys set in the
+/// environment); `can_edit_settings` offers to change its address instead.
+pub fn recovery_screen(
+    stage: FailureStage,
+    kind: SetupErrorKind,
+    can_reenter_key: bool,
+    can_edit_settings: bool,
+) -> Screen<Recovery> {
+    let mut rows = Vec::new();
+    let mut push = |value: Recovery, label: &str| {
+        rows.push(Row {
+            value,
+            label: label.to_string(),
+            hint: String::new(),
+        })
+    };
+    if can_reenter_key {
+        push(Recovery::ReEnterKey, "Re-enter the key");
+    } else if can_edit_settings {
+        push(Recovery::ReEnterKey, "Edit the provider settings");
+    }
+    push(Recovery::TryAgain, "Try again");
+    match stage {
+        FailureStage::ModelList => {
+            push(Recovery::EnterModelManually, "Enter a model id and test it")
+        }
+        FailureStage::Test => push(Recovery::PickAnotherModel, "Pick another model"),
+    }
+    push(Recovery::ChooseAnotherProvider, "Choose another provider");
+    if stage == FailureStage::Test {
+        push(Recovery::SaveAnyway, "Save anyway and continue");
+    }
+
+    let default = match kind {
+        SetupErrorKind::Authentication if can_reenter_key => Recovery::ReEnterKey,
+        SetupErrorKind::Authentication => Recovery::ChooseAnotherProvider,
+        SetupErrorKind::ToolsUnsupported | SetupErrorKind::ModelNotFound
+            if stage == FailureStage::Test =>
+        {
+            Recovery::PickAnotherModel
+        }
+        _ => Recovery::TryAgain,
+    };
+    Screen {
+        prompt: "What would you like to do?".to_string(),
+        rows,
+        default,
+        max_rows: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_status_words_map_to_kinds() {
+        assert_eq!(
+            classify_setup_error("Authentication failed: 401 Unauthorized"),
+            SetupErrorKind::Authentication
+        );
+        assert_eq!(
+            classify_setup_error("error sending request for url (http://localhost:11434/api/tags)"),
+            SetupErrorKind::Unreachable
+        );
+        assert_eq!(classify_setup_error("boom"), SetupErrorKind::Other);
+    }
+}

@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod recovery;
 pub mod rows;
 
 use crate::recipes::github_recipe::KAJI_RECIPE_GITHUB_REPO_CONFIG_KEY;
