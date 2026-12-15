@@ -25,7 +25,7 @@ use crate::subprocess::configure_subprocess;
 
 use super::process::{ProcessParams, ProcessRegistry};
 #[cfg(not(windows))]
-use super::process::{StartOutcome, START_DEFAULT_WAIT_SECS};
+use super::process::{WaitOutcome, START_DEFAULT_WAIT_SECS};
 use super::sandbox::{ShellSandbox, WorkspaceSandbox};
 pub use super::shell_output_streaming::{
     parse_shell_output_notification, ShellOutputNotificationChunk, ShellOutputNotificationParams,
@@ -192,12 +192,15 @@ pub struct ShellParams {
     /// If omitted, defaults to DEFAULT_EXTENSION_TIMEOUT.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// Start in the background and return a process id (pN) with the first output lines instead of waiting for exit; use the process tool to read or stop it. timeout_secs is then the wait before returning (default 15); the process keeps running. Prefer unbuffered output (python3 -u).
+    /// Run in the background: returns id pN and the first output; timeout_secs is the wait before returning (default 15). See the process tool. Use unbuffered output (python3 -u).
     #[serde(default)]
     pub background: bool,
-    /// Background only: return as soon as an output line matches this regex.
+    /// background: return when an output line matches this regex.
     #[serde(default)]
     pub wait_for: Option<String>,
+    /// background: keep stdin open for input.
+    #[serde(default)]
+    pub stdin: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -460,6 +463,9 @@ impl ShellTool {
         if params.wait_for.is_some() {
             return Self::error_result("wait_for requires background: true.", None);
         }
+        if params.stdin {
+            return Self::error_result("stdin requires background: true.", None);
+        }
 
         #[cfg(not(windows))]
         let login_path = self.login_path.get().await;
@@ -641,26 +647,28 @@ impl ShellTool {
             session_id,
             &environment,
         );
-        let process =
-            match self
-                .processes
-                .start(command, &params.command, session_id.unwrap_or_default())
-            {
-                Ok(process) => process,
-                Err(error) => return Self::error_result(&error, None),
-            };
+        let process = match self.processes.start(
+            command,
+            &params.command,
+            session_id.unwrap_or_default(),
+            params.stdin,
+        ) {
+            Ok(process) => process,
+            Err(error) => return Self::error_result(&error, None),
+        };
         let wait = Duration::from_secs(params.timeout_secs.unwrap_or(START_DEFAULT_WAIT_SECS));
         let outcome = process
-            .wait_for_start(
+            .wait_until(
                 pattern.as_ref(),
+                0,
                 wait,
                 notification_emitter,
                 cancellation_token,
             )
             .await;
         let extra = match (&outcome, &params.wait_for) {
-            (StartOutcome::Matched, Some(pattern)) => format!(" · matched {pattern:?}"),
-            (StartOutcome::TimedOut, Some(pattern)) => {
+            (WaitOutcome::Matched, Some(pattern)) => format!(" · matched {pattern:?}"),
+            (WaitOutcome::TimedOut, Some(pattern)) => {
                 format!(" · no match for {pattern:?} after {}s", wait.as_secs())
             }
             _ => String::new(),
@@ -669,7 +677,7 @@ impl ShellTool {
         let running = report.exit.is_none();
         let id = process.id();
         let mut text = report.text.clone();
-        let interrupted = matches!(outcome, StartOutcome::Interrupted);
+        let interrupted = matches!(outcome, WaitOutcome::Interrupted);
         if interrupted {
             text.push_str(&format!(
                 "\n\n{INTERRUPTED_RESPONSE}; {id} keeps running in the background."
@@ -699,9 +707,24 @@ impl ShellTool {
     }
 
     pub async fn process(&self, params: ProcessParams, session_id: Option<&str>) -> CallToolResult {
-        self.processes
-            .handle(params, session_id.unwrap_or_default())
+        self.process_with_cancel(params, session_id, CancellationToken::new())
             .await
+    }
+
+    /// `cancellation_token` interrupts a wait, never the process.
+    pub async fn process_with_cancel(
+        &self,
+        params: ProcessParams,
+        session_id: Option<&str>,
+        cancellation_token: CancellationToken,
+    ) -> CallToolResult {
+        self.processes
+            .handle(params, session_id.unwrap_or_default(), cancellation_token)
+            .await
+    }
+
+    pub(crate) fn process_moim(&self, session_id: &str) -> Option<String> {
+        self.processes.moim(session_id)
     }
 
     /// Stops every background process this tool started; returns their ids.

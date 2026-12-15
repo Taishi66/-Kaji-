@@ -10,12 +10,13 @@ use regex::Regex;
 use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::ChildStdin;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::shell_output_streaming::{ShellOutputBatcher, SHELL_LIVE_OUTPUT_FLUSH_INTERVAL};
-use crate::agents::tool_execution::ToolCallNotificationEmitter;
+use crate::agents::tool_execution::{ToolCallNotificationEmitter, INTERRUPTED_RESPONSE};
 
 const RING_MAX_LINES: usize = 4_000;
 const RING_MAX_BYTES: usize = 512 * 1024;
@@ -37,12 +38,26 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const KILL_WAIT: Duration = Duration::from_secs(2);
 const DROP_GRACE: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WAIT_DEFAULT_SECS: u64 = 30;
+const WAIT_MAX_SECS: u64 = 600;
+/// How long `input` collects the output its write produced.
+const INPUT_SETTLE: Duration = Duration::from_millis(500);
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MOIM_COMMAND_CHARS: usize = 40;
+const GUARD_NAME: &str = "kaji-process-guard";
+/// Blocks on fd 3 until kaji writes `disarm` or its end of the pipe closes;
+/// a close without `disarm` means kaji died, so the job's group is killed.
+const GUARD_SCRIPT: &str = "IFS= read -r word <&3; [ \"$word\" = disarm ] || \
+                            { kill -s TERM -- -\"$1\"; sleep 2; kill -s KILL -- -\"$1\"; } 2>/dev/null";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ProcessAction {
     Read,
+    Wait,
+    Input,
     Stop,
+    #[default]
     List,
 }
 
@@ -77,20 +92,31 @@ impl StopSignal {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ProcessParams {
-    /// read: output lines not read yet. stop: signal the process group, KILL after 5 s. list: all processes.
     pub action: ProcessAction,
-    /// Process id from a background shell call, e.g. p1. Required by read and stop.
+    /// e.g. p1; every action but list.
     #[serde(default)]
     pub id: Option<String>,
-    /// read: line number to read forward from (a `next` value). Omit to get what is new since the last read.
+    /// read: start line (a next value); default: unread lines.
     #[serde(default)]
     pub since: Option<u64>,
-    /// read: maximum lines returned, default 100, at most 2000.
+    /// Max lines returned, default 100.
     #[serde(default)]
     pub lines: Option<usize>,
-    /// stop: signal sent first.
+    /// wait: regex for a new output line.
+    #[serde(default)]
+    pub until: Option<String>,
+    /// wait: seconds, default 30, max 600.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// input: written to stdin as is (end lines with \n); judged like a shell command.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// input: then close stdin.
+    #[serde(default)]
+    pub close_stdin: bool,
+    /// stop: first signal.
     #[serde(default)]
     pub signal: StopSignal,
 }
@@ -368,14 +394,82 @@ fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
-fn command_preview(command: &str) -> String {
+fn command_preview(command: &str, max_chars: usize) -> String {
     let flat = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= COMMAND_PREVIEW_CHARS {
+    if flat.chars().count() <= max_chars {
         return flat;
     }
-    let mut preview: String = flat.chars().take(COMMAND_PREVIEW_CHARS - 1).collect();
+    let mut preview: String = flat.chars().take(max_chars - 1).collect();
     preview.push('…');
     preview
+}
+
+/// A `sh` in its own process group that kills a job's group if kaji dies
+/// without stopping it (SIGKILL, crash, closed terminal): it waits on a pipe
+/// whose write end only kaji holds. macOS has no parent-death signal, and the
+/// Linux one reaches the group leader only, not its children.
+struct Lifeline {
+    #[cfg(unix)]
+    writer: std::io::PipeWriter,
+}
+
+impl Lifeline {
+    #[cfg(unix)]
+    fn spawn(pgid: u32) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+
+        let (reader, writer) = std::io::pipe().ok()?;
+        let fd = reader.as_raw_fd();
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(GUARD_SCRIPT)
+            .arg(GUARD_NAME)
+            .arg(pgid.to_string())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        unsafe {
+            command.pre_exec(move || {
+                let mapped = if fd == 3 {
+                    let flags = libc::fcntl(3, libc::F_GETFD);
+                    flags >= 0 && libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == 0
+                } else {
+                    libc::dup2(fd, 3) == 3
+                };
+                if mapped {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let mut guard = command.spawn().ok()?;
+        drop(reader);
+        tokio::spawn(async move {
+            let _ = guard.wait().await;
+        });
+        Some(Self { writer })
+    }
+
+    #[cfg(not(unix))]
+    fn spawn(_pgid: u32) -> Option<Self> {
+        None
+    }
+
+    /// The group is gone: the guard exits without signalling a group id that
+    /// may be reused.
+    fn disarm(self) {
+        #[cfg(unix)]
+        {
+            let mut writer = self.writer;
+            let _ = writer.write_all(b"disarm\n");
+        }
+    }
 }
 
 struct ProcessState {
@@ -385,6 +479,16 @@ struct ProcessState {
     open_streams: u8,
     read_cursor: u64,
     group_gone: bool,
+    lifeline: Option<Lifeline>,
+}
+
+impl ProcessState {
+    fn group_ended(&mut self) {
+        self.group_gone = true;
+        if let Some(lifeline) = self.lifeline.take() {
+            lifeline.disarm();
+        }
+    }
 }
 
 /// A slice of the ring chosen for the model.
@@ -456,8 +560,8 @@ fn view(ring: &OutputRing, from: u64, max_lines: usize, tail: bool) -> View {
     }
 }
 
-/// Why a background start returned.
-pub(crate) enum StartOutcome {
+/// Why a wait on a background process returned.
+pub(crate) enum WaitOutcome {
     Matched,
     Exited,
     TimedOut,
@@ -473,6 +577,8 @@ pub(crate) struct BackgroundProcess {
     log_path: PathBuf,
     state: Mutex<ProcessState>,
     changed: watch::Sender<u64>,
+    takes_input: bool,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
 }
 
 impl BackgroundProcess {
@@ -516,7 +622,7 @@ impl BackgroundProcess {
             let mut state = self.lock();
             state.exit = Some((exit, Instant::now()));
             if !group_alive(self.pid) {
-                state.group_gone = true;
+                state.group_ended();
             }
         }
         self.notify();
@@ -535,7 +641,7 @@ impl BackgroundProcess {
             return false;
         }
         if state.exit.is_some() && !group_alive(self.pid) {
-            state.group_gone = true;
+            state.group_ended();
             return false;
         }
         true
@@ -606,20 +712,21 @@ impl BackgroundProcess {
         text
     }
 
-    /// Waits until a new line matches `pattern`, the process exits, `wait`
-    /// elapses or the call is cancelled. The process keeps running in every
-    /// case.
-    pub(crate) async fn wait_for_start(
+    /// Waits until a line from `from` on matches `pattern`, the process exits,
+    /// `wait` elapses or the call is cancelled. The process keeps running in
+    /// every case.
+    pub(crate) async fn wait_until(
         &self,
         pattern: Option<&Regex>,
+        from: u64,
         wait: Duration,
         notification_emitter: Option<ToolCallNotificationEmitter>,
         cancellation_token: CancellationToken,
-    ) -> StartOutcome {
+    ) -> WaitOutcome {
         let mut changes = self.changed.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         let mut drain_deadline: Option<tokio::time::Instant> = None;
-        let mut cursor = 0;
+        let mut cursor = from;
         let mut batcher = notification_emitter.map(ShellOutputBatcher::new);
         let mut flush_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + SHELL_LIVE_OUTPUT_FLUSH_INTERVAL,
@@ -651,23 +758,23 @@ impl BackgroundProcess {
                 }
             }
             if matched {
-                break StartOutcome::Matched;
+                break WaitOutcome::Matched;
             }
             let now = tokio::time::Instant::now();
             if exited {
                 let drain = *drain_deadline.get_or_insert(now + EXIT_DRAIN);
                 if drained || now >= drain {
-                    break StartOutcome::Exited;
+                    break WaitOutcome::Exited;
                 }
             }
             if now >= deadline {
-                break StartOutcome::TimedOut;
+                break WaitOutcome::TimedOut;
             }
             let wake = drain_deadline.map_or(deadline, |drain| drain.min(deadline));
             tokio::select! {
                 _ = changes.changed() => {}
                 _ = tokio::time::sleep_until(wake) => {}
-                _ = cancellation_token.cancelled() => break StartOutcome::Interrupted,
+                _ = cancellation_token.cancelled() => break WaitOutcome::Interrupted,
                 _ = flush_interval.tick(), if batcher.is_some() => {
                     if let Some(batcher) = batcher.as_mut() {
                         batcher.flush();
@@ -704,7 +811,7 @@ impl BackgroundProcess {
         }
     }
 
-    fn read(&self, since: Option<u64>, lines: Option<usize>) -> String {
+    fn read(&self, since: Option<u64>, lines: Option<usize>, extra: &str) -> String {
         let max_lines = lines.unwrap_or(READ_DEFAULT_LINES).clamp(1, READ_MAX_LINES);
         let mut state = self.lock();
         let shown = match since {
@@ -712,7 +819,105 @@ impl BackgroundProcess {
             None => view(&state.ring, state.read_cursor, max_lines, true),
         };
         state.read_cursor = state.read_cursor.max(shown.next);
-        self.render(&state, "", &shown)
+        self.render(&state, extra, &shown)
+    }
+
+    /// Waits on the lines not read yet, then reads them. Returns the text and
+    /// whether the wait was interrupted.
+    async fn wait(
+        &self,
+        until: Option<(&Regex, &str)>,
+        timeout: Duration,
+        lines: Option<usize>,
+        cancellation_token: CancellationToken,
+    ) -> (String, bool) {
+        let from = self.lock().read_cursor;
+        let outcome = self
+            .wait_until(
+                until.map(|(pattern, _)| pattern),
+                from,
+                timeout,
+                None,
+                cancellation_token,
+            )
+            .await;
+        let seconds = timeout.as_secs();
+        let extra = match (&outcome, until) {
+            (WaitOutcome::Matched, Some((_, text))) => format!(" · matched {text:?}"),
+            (WaitOutcome::TimedOut, Some((_, text))) => {
+                format!(" · no match for {text:?} after {seconds}s, still running")
+            }
+            (WaitOutcome::TimedOut, None) => format!(" · still running after {seconds}s"),
+            (WaitOutcome::Interrupted, _) => " · wait interrupted".to_string(),
+            _ => String::new(),
+        };
+        let mut text = self.read(None, lines, &extra);
+        let interrupted = matches!(outcome, WaitOutcome::Interrupted);
+        if interrupted {
+            text.push_str(&format!(
+                "\n\n{INTERRUPTED_RESPONSE}; {} keeps running in the background.",
+                self.id()
+            ));
+        }
+        (text, interrupted)
+    }
+
+    /// Writes `text` to stdin, then returns the output of the next 500 ms.
+    async fn input(
+        &self,
+        text: &str,
+        close: bool,
+        cancellation_token: CancellationToken,
+    ) -> Result<String, String> {
+        let id = self.id();
+        if let Some((exit, _)) = self.lock().exit {
+            return Err(format!(
+                "{id} is not running ({}); input not sent.",
+                exit.describe()
+            ));
+        }
+        if !self.takes_input {
+            return Err(format!(
+                "{id} was started without stdin: true; input not sent."
+            ));
+        }
+        if text.is_empty() && !close {
+            return Err("text is required for input; end a line with \\n.".to_string());
+        }
+        let mut stdin = self.stdin.lock().await;
+        let Some(pipe) = stdin.as_mut() else {
+            return Err(format!("{id} has its stdin closed; input not sent."));
+        };
+        let written = tokio::time::timeout(INPUT_WRITE_TIMEOUT, async {
+            pipe.write_all(text.as_bytes()).await?;
+            pipe.flush().await
+        })
+        .await;
+        match written {
+            Err(_) => {
+                return Err(format!(
+                    "{id} did not read its stdin within {} s; input not fully sent.",
+                    INPUT_WRITE_TIMEOUT.as_secs()
+                ))
+            }
+            Ok(Err(error)) => {
+                *stdin = None;
+                return Err(format!("{id} closed its stdin ({error}); input not sent."));
+            }
+            Ok(Ok(())) => {}
+        }
+        if close {
+            *stdin = None;
+        }
+        drop(stdin);
+        let from = self.lock().read_cursor;
+        self.wait_until(None, from, INPUT_SETTLE, None, cancellation_token)
+            .await;
+        let mut extra = format!(" · sent {} bytes", text.len());
+        if close {
+            extra.push_str(" · stdin closed");
+        }
+        Ok(self.read(None, None, &extra))
     }
 
     async fn wait_gone(&self, timeout: Duration) -> bool {
@@ -787,7 +992,7 @@ impl BackgroundProcess {
             self.state_label(&state),
             self.pid,
             format_elapsed(self.elapsed(&state)),
-            command_preview(&self.command)
+            command_preview(&self.command, COMMAND_PREVIEW_CHARS)
         )
     }
 
@@ -956,6 +1161,7 @@ impl ProcessRegistry {
         mut command: tokio::process::Command,
         command_line: &str,
         session_id: &str,
+        takes_input: bool,
     ) -> Result<Arc<BackgroundProcess>, String> {
         let mut processes = self.inner.processes();
         let ttl = completed_process_ttl();
@@ -973,7 +1179,11 @@ impl ProcessRegistry {
         }
 
         command
-            .stdin(Stdio::null())
+            .stdin(if takes_input {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command
@@ -984,6 +1194,8 @@ impl ProcessRegistry {
         };
         let number = self.inner.next_number.fetch_add(1, Ordering::Relaxed) + 1;
         let log_path = self.inner.log_dir.join(format!("p{number}.log"));
+        let lifeline = Lifeline::spawn(pid);
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let open_streams = u8::from(stdout.is_some()) + u8::from(stderr.is_some());
@@ -1001,9 +1213,12 @@ impl ProcessRegistry {
                 open_streams,
                 read_cursor: 0,
                 group_gone: false,
+                lifeline,
             }),
             log_path,
             changed,
+            takes_input,
+            stdin: tokio::sync::Mutex::new(stdin),
         });
         if let Some(stdout) = stdout {
             tokio::spawn(pump(Arc::clone(&process), stdout, Stream::Stdout));
@@ -1051,11 +1266,42 @@ impl ProcessRegistry {
     }
 
     fn lookup(&self, session_id: &str, id: Option<&str>) -> Result<Arc<BackgroundProcess>, String> {
-        let id = id.ok_or_else(|| "id is required for read and stop (e.g. p1).".to_string())?;
+        let id = id.ok_or_else(|| "id is required for this action (e.g. p1).".to_string())?;
         self.find(session_id, id)
     }
 
-    pub(crate) async fn handle(&self, params: ProcessParams, session_id: &str) -> CallToolResult {
+    /// The running processes of a session, for the turn context. Holds no
+    /// counter or duration, so its bytes only change when the set changes.
+    pub(crate) fn moim(&self, session_id: &str) -> Option<String> {
+        let running: Vec<String> = self
+            .inner
+            .processes()
+            .values()
+            .filter(|process| process.session_id == session_id && process.is_running())
+            .map(|process| {
+                format!(
+                    "• {}: {} — running",
+                    process.id(),
+                    command_preview(&process.command, MOIM_COMMAND_CHARS)
+                )
+            })
+            .collect();
+        if running.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Background processes:\n{}\n→ process(action: \"read\", id) for output; \
+             process(action: \"stop\", id) to stop.",
+            running.join("\n")
+        ))
+    }
+
+    pub(crate) async fn handle(
+        &self,
+        params: ProcessParams,
+        session_id: &str,
+        cancellation_token: CancellationToken,
+    ) -> CallToolResult {
         if params.action == ProcessAction::List {
             return text_result(self.list(session_id), false);
         }
@@ -1065,8 +1311,38 @@ impl ProcessRegistry {
         };
         match params.action {
             ProcessAction::Stop => text_result(process.stop(params.signal).await, false),
+            ProcessAction::Wait => {
+                let pattern = match params.until.as_deref().map(Regex::new).transpose() {
+                    Ok(pattern) => pattern,
+                    Err(error) => {
+                        return text_result(format!("Error: Invalid until regex: {error}"), true)
+                    }
+                };
+                let timeout = Duration::from_secs(
+                    params
+                        .timeout_secs
+                        .unwrap_or(WAIT_DEFAULT_SECS)
+                        .min(WAIT_MAX_SECS),
+                );
+                let until = pattern.as_ref().zip(params.until.as_deref());
+                let (text, interrupted) = process
+                    .wait(until, timeout, params.lines, cancellation_token)
+                    .await;
+                text_result(text, interrupted)
+            }
+            ProcessAction::Input => match process
+                .input(
+                    params.text.as_deref().unwrap_or_default(),
+                    params.close_stdin,
+                    cancellation_token,
+                )
+                .await
+            {
+                Ok(text) => text_result(text, false),
+                Err(error) => text_result(format!("Error: {error}"), true),
+            },
             ProcessAction::Read | ProcessAction::List => {
-                text_result(process.read(params.since, params.lines), false)
+                text_result(process.read(params.since, params.lines, ""), false)
             }
         }
     }
@@ -1195,9 +1471,14 @@ mod tests {
 
     #[test]
     fn command_preview_is_single_line_and_bounded() {
-        assert_eq!(command_preview("npm  run\n dev"), "npm run dev");
         assert_eq!(
-            command_preview(&"a".repeat(200)).chars().count(),
+            command_preview("npm  run\n dev", COMMAND_PREVIEW_CHARS),
+            "npm run dev"
+        );
+        assert_eq!(
+            command_preview(&"a".repeat(200), COMMAND_PREVIEW_CHARS)
+                .chars()
+                .count(),
             COMMAND_PREVIEW_CHARS
         );
     }
@@ -1222,7 +1503,7 @@ mod tests {
         for expected in ["p1", "p2"] {
             let mut command = tokio::process::Command::new("sh");
             command.args(["-c", "exit 0"]);
-            let process = registry.start(command, "exit 0", "session").unwrap();
+            let process = registry.start(command, "exit 0", "session", false).unwrap();
             assert_eq!(process.id(), expected);
         }
         assert!(registry.find("other-session", "p1").is_err());

@@ -156,10 +156,10 @@ impl DeveloperClient {
             )),
             Tool::new(
                 "process".to_string(),
-                "Read or stop processes started by shell with background: true. read returns the \
-                 output lines not read yet under a header with the state and the next line \
-                 cursor; stop signals the whole process group, then kills it after 5 s; list \
-                 shows every process. All of them stop when the session ends."
+                "Manage processes from shell background: true. read: unread output; the header \
+                 has the state and next cursor. wait: until a new line matches until, exit or \
+                 timeout_secs. input: write text to stdin (needs stdin: true). stop: signal \
+                 the process group, KILL after 5 s. list: all. All stop at session end."
                     .to_string(),
                 Self::schema::<ProcessParams>(),
             )
@@ -237,7 +237,10 @@ impl McpClientTrait for DeveloperClient {
                 Err(error) => Ok(ShellTool::error_result(&format!("Error: {error}"), None)),
             },
             "process" => match Self::parse_args::<ProcessParams>(arguments) {
-                Ok(params) => Ok(self.shell_tool.process(params, Some(&ctx.session_id)).await),
+                Ok(params) => Ok(self
+                    .shell_tool
+                    .process_with_cancel(params, Some(&ctx.session_id), cancel_token)
+                    .await),
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
@@ -277,6 +280,10 @@ impl McpClientTrait for DeveloperClient {
 
     fn get_info(&self) -> Option<&InitializeResult> {
         Some(&self.info)
+    }
+
+    async fn get_moim(&self, session_id: &str) -> Option<String> {
+        self.shell_tool.process_moim(session_id)
     }
 
     async fn shutdown_processes(&self) -> Vec<String> {

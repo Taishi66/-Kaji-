@@ -445,6 +445,10 @@ impl McpClientTrait for AcpTools {
         self.inner.get_info()
     }
 
+    async fn get_moim(&self, session_id: &str) -> Option<String> {
+        self.inner.get_moim(session_id).await
+    }
+
     async fn shutdown_processes(&self) -> Vec<String> {
         self.inner.shutdown_processes().await
     }

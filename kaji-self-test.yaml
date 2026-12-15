@@ -311,6 +311,10 @@ prompt: |
   only the new access-log line; a second read reports `no new output`. `process` with
   `action: stop, id: p1` must report `stopped with TERM`, and `action: list` shows p1 as
   `killed by SIGTERM`. Background processes are stopped when the session ends.
+  Then start `echo 'name?'; read -r name; sleep 1; echo "hi $name"` with
+  `background: true, stdin: true, wait_for: "name"`; `process` with `action: input,
+  id: p2, text: "kaji\n"` must report `sent 5 bytes`; `action: wait, id: p2,
+  until: "^hi kaji$"` must report `matched` and show `hi kaji`.
 
   ### Path Permission Denials
   From a kaji source checkout, run `cargo test -p kaji --no-default-features
