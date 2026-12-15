@@ -7,6 +7,12 @@ pub mod wizard;
 
 use crate::recipes::github_recipe::KAJI_RECIPE_GITHUB_REPO_CONFIG_KEY;
 use cliclack::spinner;
+use connectors::ConnectorDraft;
+#[cfg(feature = "connectors")]
+use connectors::{
+    CheckOutcome, ConnectorAction, ConnectorChoice, ConnectorKind, ConnectorStatus, TokenChoice,
+    TokenStatus,
+};
 use console::style;
 use kaji::agents::extension::{ToolInfo, PLATFORM_EXTENSIONS};
 use kaji::agents::extension_manager::get_parameter_names;
@@ -44,10 +50,12 @@ use rows::{
     Screen, Suggestion, ValueChoice,
 };
 use serde_json::Value;
+use settings::{HubChoice, ModeChoice, NetworkChoice, TelemetryChoice};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
+use wizard::{Applied, Input, IntegrationChoice, ReadyChoice, Step, Wizard};
 
 // useful for light themes where there is no discernible colour contrast between
 // cursor-selected and cursor-unselected items.
@@ -128,6 +136,19 @@ impl std::fmt::Display for GoBack {
 }
 
 impl std::error::Error for GoBack {}
+
+fn is_go_back(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<GoBack>().is_some()
+}
+
+/// Esc or Ctrl-C on a prompt.
+fn is_interrupted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)
+    })
+}
 
 struct CursorRestoreGuard;
 
@@ -221,23 +242,27 @@ pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
 
 async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     println!();
-    println!("{}", style("Welcome to kaji! Let's get you set up.").dim());
     println!(
         "{}",
-        style("  run 'kaji configure' later to change anything chosen here").dim()
+        style("Welcome to kaji! Four short steps and you are ready.").dim()
+    );
+    println!(
+        "{}",
+        style("  arrows to move, Enter to choose, Esc to quit without saving anything").dim()
     );
     println!();
 
-    #[cfg(feature = "telemetry")]
-    configure_telemetry_consent_dialog()?;
-
-    cliclack::intro(format!(
-        "{} {}",
-        style(" kaji setup ").on_cyan().black(),
-        style("鍛冶").dim()
-    ))?;
-    handle_manual_provider_setup(config).await;
-    Ok(())
+    match run_first_run_wizard(config).await {
+        Ok(WizardEnd::Started) => Ok(()),
+        Ok(WizardEnd::Abandoned) => {
+            cliclack::outro_cancel("Nothing was saved. Run kaji again to restart the setup.")?;
+            Ok(())
+        }
+        Err(error) => {
+            print_manual_config_error(&error);
+            Ok(())
+        }
+    }
 }
 
 /// True once a provider and a model are both resolvable.
@@ -271,34 +296,6 @@ where
     } else {
         FirstRun::Stop
     })
-}
-
-async fn handle_manual_provider_setup(config: &Config) {
-    match configure_provider_dialog().await {
-        Ok(true) => {
-            println!(
-                "\n  {}: run '{}' to change providers or add extensions",
-                style("Tip").green().italic(),
-                style("kaji configure").cyan()
-            );
-            set_extension(ExtensionEntry {
-                enabled: true,
-                config: ExtensionConfig::default(),
-            });
-        }
-        Ok(false) => {
-            let _ = config.clear();
-            println!(
-                "\n  {}: We did not save your config, inspect your credentials\n   and run '{}' again to ensure kaji can connect",
-                style("Warning").yellow().italic(),
-                style("kaji configure").cyan()
-            );
-        }
-        Err(e) => {
-            let _ = config.clear();
-            print_manual_config_error(&e);
-        }
-    }
 }
 
 fn print_manual_config_error(e: &anyhow::Error) {
@@ -380,54 +377,307 @@ fn print_keyring_error(msg: &str) {
 }
 
 async fn handle_existing_config() -> anyhow::Result<()> {
-    let config_dir = Paths::config_dir().display().to_string();
-
+    let config = Config::global();
     println!();
-    println!(
-        "{}",
-        style("This will update your existing config files").dim()
-    );
     println!(
         "{} {}",
-        style("  if you prefer, you can edit them directly at").dim(),
-        config_dir
+        style("Settings are saved in").dim(),
+        style(config.path()).dim()
     );
     println!();
 
-    cliclack::intro(style(" kaji-configure ").on_cyan().black())?;
-    let action = cliclack::select("What would you like to configure?")
-        .item(
-            "providers",
-            "Configure Providers",
-            "Change provider or update credentials",
-        )
-        .item(
-            "custom_providers",
-            "Custom Providers",
-            "Add custom provider with compatible API",
-        )
-        .item("add", "Add Extension", "Connect to a new extension")
-        .item(
-            "toggle",
-            "Toggle Extensions",
-            "Enable or disable connected extensions",
-        )
-        .item("remove", "Remove Extension", "Remove an extension")
-        .item(
-            "settings",
-            "kaji settings",
-            "Set the kaji mode, Tool Output, Tool Permissions, Experiment, kaji recipe github repo and more",
-        )
-        .interact()?;
+    cliclack::intro(format!(
+        "{} {}",
+        style(" kaji configure ").on_cyan().black(),
+        style("鍛冶").dim()
+    ))?;
+    let mut last = HubChoice::Provider;
+    loop {
+        let (_, columns) = terminal_size();
+        let status = hub_status(config).await;
+        let mut screen = settings::hub_screen(&status, columns);
+        screen.default = last;
+        let choice = match pick(&screen) {
+            Ok(choice) => choice,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => break,
+            Err(error) => return Err(error.into()),
+        };
+        last = choice;
+        let result = match choice {
+            HubChoice::Provider => configure_provider_dialog().await.map(|_| ()),
+            HubChoice::Permission => configure_kaji_mode_dialog(),
+            HubChoice::Connectors => connectors_dialog().await,
+            HubChoice::Telemetry => telemetry_settings_dialog(),
+            HubChoice::Network => network_dialog(),
+            HubChoice::Extensions => extensions_hub_dialog(),
+            HubChoice::CustomProviders => configure_custom_provider_dialog().await,
+            HubChoice::More => configure_settings_dialog().await,
+            HubChoice::Done => break,
+        };
+        match result {
+            Ok(()) => {}
+            Err(error) if is_go_back(&error) || is_interrupted(&error) => {}
+            Err(error) => {
+                let _ = cliclack::log::error(format!("{error:#}"));
+            }
+        }
+    }
+    cliclack::outro("Settings saved. They apply the next time kaji starts.")?;
+    Ok(())
+}
 
-    match action {
+async fn hub_status(config: &Config) -> settings::HubStatus {
+    let env = |name: &str| std::env::var(name).ok();
+    let extensions = get_all_extensions();
+    let custom_providers_dir = kaji::config::declarative_providers::custom_providers_dir();
+    let custom_providers = if custom_providers_dir.exists() {
+        kaji::config::declarative_providers::load_custom_providers(&custom_providers_dir)
+            .map_or(0, |providers| providers.len())
+    } else {
+        0
+    };
+    let saved_mode = config.get_param_from_files::<KajiMode>("KAJI_MODE").ok();
+    settings::HubStatus {
+        provider: config.get_kaji_provider().ok(),
+        model: config.get_kaji_model().ok(),
+        mode: config.get_kaji_mode().unwrap_or_default(),
+        mode_saved: saved_mode.is_some(),
+        connectors: connector_counts(config),
+        telemetry: settings::telemetry_status(config, &env),
+        network: settings::network_status(config, &env),
+        extensions_enabled: extensions.iter().filter(|entry| entry.enabled).count(),
+        extensions_total: extensions.len(),
+        custom_providers,
+    }
+}
+
+#[cfg(feature = "connectors")]
+fn connector_counts(config: &Config) -> Option<(usize, usize)> {
+    let statuses = connectors::current_statuses(config);
+    let set = statuses
+        .iter()
+        .filter(|status| status.instance.is_configured())
+        .count();
+    Some((set, statuses.len()))
+}
+
+#[cfg(not(feature = "connectors"))]
+fn connector_counts(_config: &Config) -> Option<(usize, usize)> {
+    None
+}
+
+#[cfg(feature = "connectors")]
+async fn connectors_dialog() -> anyhow::Result<()> {
+    let config = Config::global();
+    loop {
+        let (_, columns) = terminal_size();
+        let statuses = connectors::current_statuses(config);
+        let ConnectorChoice::Edit(kind) = pick(&connectors::connectors_screen(&statuses, columns))?
+        else {
+            return Ok(());
+        };
+        let Some(status) = statuses.iter().find(|status| status.kind == kind) else {
+            continue;
+        };
+        let action = if status.instance.is_configured() {
+            pick(&connectors::connector_actions_screen(status))?
+        } else {
+            ConnectorAction::Edit
+        };
+        match action {
+            ConnectorAction::Check => match config.get_secret::<String>(kind.secret_key()) {
+                Ok(token) => {
+                    run_connector_check(config, kind, &status.instance, &token).await;
+                }
+                Err(_) => {
+                    let _ = cliclack::log::warning(format!(
+                        "No {} is set for {}: choose \"{}\" to add one",
+                        kind.token_name(),
+                        kind.label(),
+                        "Change the address or token"
+                    ));
+                }
+            },
+            ConnectorAction::Edit => {
+                if let Some(draft) =
+                    back_returns_none(edit_connector(config, status, None, columns).await)?
+                {
+                    let mut txn = SecretTransaction::new(config);
+                    connectors::save(&mut txn, &draft)?;
+                    txn.commit();
+                    let _ = cliclack::log::success(format!(
+                        "{} saved; kaji uses it from the next session",
+                        kind.label()
+                    ));
+                }
+            }
+            ConnectorAction::Remove => {
+                let confirmed = pick(&rows::screen(
+                    format!(
+                        "Remove the {} address and its {}?",
+                        kind.label(),
+                        kind.token_name()
+                    ),
+                    vec![
+                        rows::row(false, "Keep it"),
+                        rows::row(true, format!("Remove {}", kind.label())),
+                    ],
+                    false,
+                    usize::MAX,
+                ))?;
+                if confirmed {
+                    connectors::remove(config, kind)?;
+                    let _ = cliclack::log::success(format!("{} removed", kind.label()));
+                }
+            }
+            ConnectorAction::Back => {}
+        }
+    }
+}
+
+#[cfg(not(feature = "connectors"))]
+async fn connectors_dialog() -> anyhow::Result<()> {
+    Ok(())
+}
+
+fn telemetry_settings_dialog() -> anyhow::Result<()> {
+    let config = Config::global();
+    let env = |name: &str| std::env::var(name).ok();
+    loop {
+        let (_, columns) = terminal_size();
+        let status = settings::telemetry_status(config, &env);
+        match pick(&settings::telemetry_screen(&status, columns))? {
+            TelemetryChoice::Endpoint => {
+                if status.endpoint_from_env {
+                    let _ = cliclack::log::info(
+                        "OTEL_EXPORTER_OTLP_ENDPOINT is set in your environment and wins over this setting",
+                    );
+                }
+                let screen = rows::value_screen(
+                    "Where should kaji send OTLP traces, metrics and logs?",
+                    &settings::endpoint_suggestions(&status),
+                    "Enter another endpoint",
+                    columns,
+                )
+                .with_back(ValueChoice::Back, usize::MAX);
+                let endpoint = match back_returns_none(
+                    pick_value(&screen, || loop {
+                        let value =
+                            prompt_text("OTLP endpoint", settings::LOCAL_COLLECTOR_ENDPOINT)?;
+                        if settings::is_endpoint(&value) {
+                            return Ok(value);
+                        }
+                        let _ = cliclack::log::error("Enter an http:// or https:// address");
+                    })
+                    .map(Some),
+                )? {
+                    Some(endpoint) => endpoint,
+                    None => continue,
+                };
+                config.set_param(settings::OTLP_ENDPOINT_KEY, &endpoint)?;
+                let _ = cliclack::log::success(format!(
+                    "OTLP export goes to {endpoint} from the next start"
+                ));
+            }
+            TelemetryChoice::ExportOff => {
+                config.delete(settings::OTLP_ENDPOINT_KEY)?;
+                let _ = cliclack::log::success("OTLP export is off from the next start");
+            }
+            TelemetryChoice::Capture => {
+                if status.capture_from_env {
+                    let _ = cliclack::log::info(format!(
+                        "{} is set in your environment and wins over this setting",
+                        settings::CAPTURE_CONTENT_ENV
+                    ));
+                }
+                let capture = pick(
+                    &rows::screen(
+                        "Export the content of conversations with the telemetry?",
+                        vec![
+                            rows::row(
+                                "off",
+                                "Off: timings, token counts and tool names only (default)",
+                            ),
+                            rows::row("on", "On: also prompts, replies and tool arguments"),
+                        ],
+                        if status.capture { "on" } else { "off" },
+                        usize::MAX,
+                    )
+                    .with_back("back", usize::MAX),
+                )?;
+                let capture = match capture {
+                    "on" => true,
+                    "off" => false,
+                    _ => continue,
+                };
+                config.set_param(settings::CAPTURE_CONTENT_KEY, capture)?;
+            }
+            TelemetryChoice::Back => return Ok(()),
+        }
+    }
+}
+
+fn network_dialog() -> anyhow::Result<()> {
+    let config = Config::global();
+    let env = |name: &str| std::env::var(name).ok();
+    let (_, columns) = terminal_size();
+    let status = settings::network_status(config, &env);
+    if status.from_env {
+        let _ = cliclack::log::info(format!(
+            "{} is set in your environment and wins over this setting",
+            settings::CA_CERT_KEY
+        ));
+    }
+    let choice = pick(&settings::network_screen(
+        &status,
+        &|path| path.exists(),
+        columns,
+    ))?;
+    let path = match choice {
+        NetworkChoice::Back => return Ok(()),
+        NetworkChoice::SystemOnly => {
+            config.delete(settings::CA_CERT_KEY)?;
+            let _ = cliclack::log::success("kaji trusts the system certificates only");
+            return Ok(());
+        }
+        NetworkChoice::Use(path) => path,
+        NetworkChoice::Manual => loop {
+            let path = prompt_text(
+                "Path of the PEM file with your company CA",
+                "/etc/ssl/certs/company-ca.pem",
+            )?;
+            if std::path::Path::new(&path).is_file() {
+                break path;
+            }
+            let _ = cliclack::log::error(format!("{path} is not a readable file"));
+        },
+    };
+    config.set_param(settings::CA_CERT_KEY, &path)?;
+    let _ = cliclack::log::success(format!(
+        "HTTPS connections also trust {path} from the next start"
+    ));
+    Ok(())
+}
+
+fn extensions_hub_dialog() -> anyhow::Result<()> {
+    let choice = pick(
+        &rows::screen(
+            "Extensions",
+            vec![
+                rows::row("toggle", "Turn extensions on or off"),
+                rows::row("add", "Add an extension"),
+                rows::row("remove", "Remove a turned-off extension"),
+            ],
+            "toggle",
+            usize::MAX,
+        )
+        .with_back("back", usize::MAX),
+    )?;
+    match choice {
         "toggle" => toggle_extensions_dialog(),
         "add" => configure_extensions_dialog(),
         "remove" => remove_extension_dialog(),
-        "settings" => configure_settings_dialog().await,
-        "providers" => configure_provider_dialog().await.map(|_| ()),
-        "custom_providers" => configure_custom_provider_dialog().await,
-        _ => unreachable!(),
+        _ => Ok(()),
     }
 }
 
@@ -526,10 +776,15 @@ async fn choose_provider(
     detection: &rows::Detection,
     columns: usize,
     visible: usize,
+    heading: &str,
+    earlier: Option<&str>,
 ) -> anyhow::Result<String> {
     loop {
-        let screen = rows::provider_screen(&inventory.infos, detection, columns, visible);
-        match pick(&screen)? {
+        let screen = preselect(
+            rows::provider_screen(&inventory.infos, detection, columns, visible),
+            earlier.map(|id| ProviderChoice::Provider(id.to_string())),
+        );
+        match pick(&screen.titled(heading))? {
             ProviderChoice::Provider(name) => return Ok(name),
             ProviderChoice::CustomEndpoint => {
                 let name = add_custom_provider().await?;
@@ -1004,14 +1259,55 @@ fn prompt_unlisted_model(metadata: &ProviderMetadata) -> anyhow::Result<String> 
     prompt_text("Enter the model id:", &metadata.default_model)
 }
 
+/// How a screen is shown: in the wizard it carries the step heading, a back
+/// row, and the earlier answer pre-selected.
+struct StepView {
+    columns: usize,
+    visible: usize,
+    heading: String,
+    back: bool,
+    preselect: Option<String>,
+}
+
+impl StepView {
+    fn plain(columns: usize, visible: usize) -> StepView {
+        StepView {
+            columns,
+            visible,
+            heading: String::new(),
+            back: false,
+            preselect: None,
+        }
+    }
+
+    fn decorate<V: Clone + PartialEq>(&self, mut screen: Screen<V>, back: V) -> Screen<V> {
+        if self.back {
+            screen = screen.with_back(back, self.visible);
+        }
+        screen.titled(&self.heading)
+    }
+}
+
+/// Pre-selects `value` when the screen lists it.
+fn preselect<V: Clone + PartialEq>(mut screen: Screen<V>, value: Option<V>) -> Screen<V> {
+    if let Some(value) = value.filter(|value| screen.rows.iter().any(|row| row.value == *value)) {
+        screen.default = value;
+    }
+    screen
+}
+
 fn pick_model(
     catalog: &ModelCatalog,
     metadata: &ProviderMetadata,
-    columns: usize,
-    visible: usize,
+    view: &StepView,
 ) -> anyhow::Result<String> {
+    let (columns, visible) = (view.columns, view.visible);
     loop {
-        match pick(&rows::model_screen(catalog, columns, visible))? {
+        let screen = preselect(
+            rows::model_screen(catalog, columns, visible),
+            view.preselect.clone().map(ModelChoice::Model),
+        );
+        match pick(&view.decorate(screen, ModelChoice::Back))? {
             ModelChoice::Model(model) => return Ok(model),
             ModelChoice::Manual => return prompt_unlisted_model(metadata),
             ModelChoice::ShowAll => {
@@ -1019,7 +1315,8 @@ fn pick_model(
                     return Ok(model);
                 }
             }
-            ModelChoice::Vendor(_) | ModelChoice::Back => {}
+            ModelChoice::Back => return Err(GoBack.into()),
+            ModelChoice::Vendor(_) => {}
         }
     }
 }
@@ -1062,9 +1359,12 @@ fn pick_model_without_list(
     config: &Config,
     provider_name: &str,
     metadata: &ProviderMetadata,
-    columns: usize,
+    view: &StepView,
 ) -> anyhow::Result<String> {
     let mut suggestions = Vec::new();
+    if let Some(model) = &view.preselect {
+        suggestions.push(Suggestion::new(model.clone(), "your earlier choice"));
+    }
     if let Ok(model) = std::env::var("KAJI_MODEL") {
         suggestions.push(Suggestion::new(model, "set in your environment"));
     }
@@ -1086,14 +1386,17 @@ fn pick_model_without_list(
         "Which model?",
         &suggestions,
         rows::MANUAL_MODEL_LABEL,
-        columns,
+        view.columns,
     );
-    pick_value(&screen, || prompt_unlisted_model(metadata))
+    pick_value(&view.decorate(screen, ValueChoice::Back), || {
+        prompt_unlisted_model(metadata)
+    })
 }
 
 async fn choose_thinking_effort(
     provider: &Arc<dyn Provider>,
     model: &str,
+    view: &StepView,
 ) -> anyhow::Result<Option<ThinkingEffort>> {
     let supports_thinking = match provider.fetch_model_info(model).await {
         Ok(model_info) => model_info.reasoning,
@@ -1102,14 +1405,27 @@ async fn choose_thinking_effort(
     if !supports_thinking {
         return Ok(None);
     }
-    let effort: ThinkingEffort = cliclack::select("Select thinking effort:")
-        .item("off", "Off - No extended thinking", "")
-        .item("low", "Low - Better latency, lighter reasoning", "")
-        .item("medium", "Medium - Moderate thinking", "")
-        .item("high", "High - Deep reasoning", "")
-        .item("max", "Max - No constraints on thinking depth", "")
-        .initial_value("off")
-        .interact()?
+    let levels = [
+        ("off", "Off: no extended thinking"),
+        ("low", "Low: faster answers, lighter reasoning"),
+        ("medium", "Medium: moderate thinking"),
+        ("high", "High: deep reasoning"),
+        ("max", "Max: no limit on thinking depth"),
+    ];
+    let screen = rows::screen(
+        format!("{model} can think before answering: how much?"),
+        levels
+            .iter()
+            .map(|(value, label)| rows::row(*value, *label))
+            .collect(),
+        "off",
+        usize::MAX,
+    );
+    let level = pick(&view.decorate(screen, "back"))?;
+    if level == "back" {
+        return Err(GoBack.into());
+    }
+    let effort: ThinkingEffort = level
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid thinking effort"))?;
     Ok(Some(effort))
@@ -1163,7 +1479,8 @@ pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
     spin.stop(detection_summary(&inventory, &detection));
 
     loop {
-        let provider_name = choose_provider(&mut inventory, &detection, columns, visible).await?;
+        let provider_name =
+            choose_provider(&mut inventory, &detection, columns, visible, "", None).await?;
         match setup_provider(
             config,
             &inventory,
@@ -1191,115 +1508,542 @@ async fn setup_provider(
     let metadata = inventory
         .metadata(provider_name)
         .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider_name}"))?;
+    let mut txn = SecretTransaction::new(config);
+    let mut reenter = false;
+    let view = StepView::plain(columns, visible);
+    loop {
+        configure_provider_keys(config, &mut txn, metadata, detection, reenter, columns).await?;
+        match choose_and_test_model(config, &mut txn, inventory, provider_name, &view).await? {
+            ModelOutcome::Chosen { model, effort, .. } => {
+                save_provider(config, provider_name, &model, effort)?;
+                txn.commit();
+                return Ok(ProviderSetup::Saved);
+            }
+            ModelOutcome::ReEnterKey => reenter = true,
+            ModelOutcome::ChooseAnotherProvider => return Ok(ProviderSetup::ChooseAnother),
+        }
+    }
+}
+
+enum ModelOutcome {
+    Chosen {
+        model: String,
+        effort: Option<ThinkingEffort>,
+        tested: bool,
+    },
+    ReEnterKey,
+    ChooseAnotherProvider,
+}
+
+/// Lists the provider's models, lets the user pick one, and makes one real
+/// test call. Nothing is saved here.
+async fn choose_and_test_model(
+    config: &Config,
+    txn: &mut SecretTransaction<'_>,
+    inventory: &ProviderInventory,
+    provider_name: &str,
+    view: &StepView,
+) -> anyhow::Result<ModelOutcome> {
+    let metadata = inventory
+        .metadata(provider_name)
+        .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider_name}"))?;
     let local = inventory
         .info(provider_name)
         .is_some_and(|info| info.kind == ProviderKind::Local);
     let display_name = metadata.display_name.as_str();
-    let mut txn = SecretTransaction::new(config);
-    let mut reenter = false;
+    let provider = create(provider_name, Vec::new()).await?;
 
-    'keys: loop {
-        configure_provider_keys(config, &mut txn, metadata, detection, reenter, columns).await?;
-        let provider = create(provider_name, Vec::new()).await?;
-
-        'models: loop {
-            let spin = spinner();
-            spin.start(format!("Asking {display_name} for its models..."));
-            let fetched = retry_operation(&RetryConfig::default(), || async {
-                provider
-                    .fetch_recommended_models(kaji::model_config::global_toolshim())
-                    .await
-            })
-            .await;
-            let models = match fetched {
-                Ok(models) => {
-                    spin.stop(format!("{display_name} answered"));
-                    models
-                }
-                Err(error) => {
-                    spin.error(format!("{display_name} did not list its models"));
-                    let (_, choice) = report_failure(
-                        FailureStage::ModelList,
-                        &error.to_string(),
-                        display_name,
-                        metadata,
-                    )?;
-                    match choice {
-                        Recovery::ReEnterKey => {
-                            reenter = true;
-                            continue 'keys;
-                        }
-                        Recovery::TryAgain => continue 'models,
-                        Recovery::ChooseAnotherProvider => return Ok(ProviderSetup::ChooseAnother),
-                        Recovery::EnterModelManually
-                        | Recovery::PickAnotherModel
-                        | Recovery::SaveAnyway => Vec::new(),
+    'models: loop {
+        let spin = spinner();
+        spin.start(format!("Asking {display_name} for its models..."));
+        let fetched = retry_operation(&RetryConfig::default(), || async {
+            provider
+                .fetch_recommended_models(kaji::model_config::global_toolshim())
+                .await
+        })
+        .await;
+        let models = match fetched {
+            Ok(models) => {
+                spin.stop(format!("{display_name} answered"));
+                models
+            }
+            Err(error) => {
+                spin.error(format!("{display_name} did not list its models"));
+                let (_, choice) = report_failure(
+                    FailureStage::ModelList,
+                    &error.to_string(),
+                    display_name,
+                    metadata,
+                )?;
+                match choice {
+                    Recovery::ReEnterKey => return Ok(ModelOutcome::ReEnterKey),
+                    Recovery::TryAgain => continue 'models,
+                    Recovery::ChooseAnotherProvider => {
+                        return Ok(ModelOutcome::ChooseAnotherProvider)
                     }
+                    Recovery::EnterModelManually
+                    | Recovery::PickAnotherModel
+                    | Recovery::SaveAnyway => Vec::new(),
                 }
+            }
+        };
+        let catalog = model_catalog(config, provider_name, metadata, local, &models);
+
+        'pick: loop {
+            let model = if models.is_empty() {
+                pick_model_without_list(config, provider_name, metadata, view)?
+            } else {
+                pick_model(&catalog, metadata, view)?
             };
-            let catalog = model_catalog(config, provider_name, metadata, local, &models);
+            let effort = choose_thinking_effort(&provider, &model, view).await?;
 
-            'pick: loop {
-                let model = if models.is_empty() {
-                    pick_model_without_list(config, provider_name, metadata, columns)?
-                } else {
-                    pick_model(&catalog, metadata, columns, visible)?
-                };
-                let effort = choose_thinking_effort(&provider, &model).await?;
-
-                loop {
-                    let spin = spinner();
-                    spin.start(format!("Testing {model} with a tool call..."));
-                    let toolshim_enabled = std::env::var("KAJI_TOOLSHIM")
-                        .map(|val| val == "1" || val.to_lowercase() == "true")
-                        .unwrap_or(false);
-                    let toolshim_model = std::env::var("KAJI_TOOLSHIM_OLLAMA_MODEL").ok();
-                    let tested = test_provider_configuration(
-                        provider_name,
-                        &model,
-                        toolshim_enabled,
-                        toolshim_model,
-                    )
-                    .await;
-                    let error = match tested {
-                        Ok(()) => {
-                            spin.stop(format!("{display_name} answered with {model}"));
-                            save_provider(config, provider_name, &model, effort)?;
-                            txn.commit();
-                            return Ok(ProviderSetup::Saved);
-                        }
-                        Err(error) => error,
-                    };
-                    spin.error(format!("The test call to {model} failed"));
-                    let (kind, choice) = report_failure(
-                        FailureStage::Test,
-                        &error.to_string(),
-                        display_name,
-                        metadata,
-                    )?;
-                    if kind == SetupErrorKind::Authentication {
-                        for key in reenterable_secret_keys(metadata) {
-                            txn.mark_rejected(&key.name);
-                        }
+            loop {
+                let spin = spinner();
+                spin.start(format!("Testing {model} with a tool call..."));
+                let toolshim_enabled = std::env::var("KAJI_TOOLSHIM")
+                    .map(|val| val == "1" || val.to_lowercase() == "true")
+                    .unwrap_or(false);
+                let toolshim_model = std::env::var("KAJI_TOOLSHIM_OLLAMA_MODEL").ok();
+                let tested = test_provider_configuration(
+                    provider_name,
+                    &model,
+                    toolshim_enabled,
+                    toolshim_model,
+                )
+                .await;
+                let error = match tested {
+                    Ok(()) => {
+                        spin.stop(format!("{display_name} answered with {model}"));
+                        return Ok(ModelOutcome::Chosen {
+                            model,
+                            effort,
+                            tested: true,
+                        });
                     }
-                    match choice {
-                        Recovery::ReEnterKey => {
-                            reenter = true;
-                            continue 'keys;
-                        }
-                        Recovery::TryAgain => {}
-                        Recovery::PickAnotherModel | Recovery::EnterModelManually => continue 'pick,
-                        Recovery::ChooseAnotherProvider => return Ok(ProviderSetup::ChooseAnother),
-                        Recovery::SaveAnyway => {
-                            save_provider(config, provider_name, &model, effort)?;
-                            txn.commit();
-                            return Ok(ProviderSetup::Saved);
-                        }
+                    Err(error) => error,
+                };
+                spin.error(format!("The test call to {model} failed"));
+                let (kind, choice) = report_failure(
+                    FailureStage::Test,
+                    &error.to_string(),
+                    display_name,
+                    metadata,
+                )?;
+                if kind == SetupErrorKind::Authentication {
+                    for key in reenterable_secret_keys(metadata) {
+                        txn.mark_rejected(&key.name);
+                    }
+                }
+                match choice {
+                    Recovery::ReEnterKey => return Ok(ModelOutcome::ReEnterKey),
+                    Recovery::TryAgain => {}
+                    Recovery::PickAnotherModel | Recovery::EnterModelManually => continue 'pick,
+                    Recovery::ChooseAnotherProvider => {
+                        return Ok(ModelOutcome::ChooseAnotherProvider)
+                    }
+                    Recovery::SaveAnyway => {
+                        return Ok(ModelOutcome::Chosen {
+                            model,
+                            effort,
+                            tested: false,
+                        })
                     }
                 }
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WizardEnd {
+    Started,
+    Abandoned,
+}
+
+/// The first-run wizard: provider, model, permission mode, integrations,
+/// then a summary. Nothing stays written unless the summary is confirmed.
+async fn run_first_run_wizard(config: &Config) -> anyhow::Result<WizardEnd> {
+    let (terminal_rows, columns) = terminal_size();
+    let visible = rows::visible_rows(terminal_rows);
+    let mut txn = SecretTransaction::new(config);
+
+    #[cfg(feature = "telemetry")]
+    configure_telemetry_consent_dialog()?;
+
+    cliclack::intro(format!(
+        "{} {}",
+        style(" kaji setup ").on_cyan().black(),
+        style("鍛冶").dim()
+    ))?;
+    let spin = spinner();
+    spin.start("Looking for providers on this machine...");
+    let mut inventory = load_inventory().await;
+    let detection = detect_providers(config, &inventory).await;
+    spin.stop(detection_summary(&inventory, &detection));
+
+    let mut state = Wizard::new();
+    loop {
+        let answer = wizard_screen(
+            &mut txn,
+            &mut inventory,
+            &detection,
+            &state,
+            columns,
+            visible,
+        )
+        .await;
+        let input = match answer {
+            Ok(input) => input,
+            Err(error) if is_go_back(&error) => Input::Back,
+            Err(error) if is_interrupted(&error) => Input::Abandon,
+            Err(error) => return Err(error),
+        };
+        let (next, effects) = state.next(input);
+        state = next;
+        for effect in &effects {
+            match wizard::apply(&mut txn, effect)? {
+                Applied::Continue => {}
+                Applied::Started => {
+                    set_extension(ExtensionEntry {
+                        enabled: true,
+                        config: ExtensionConfig::default(),
+                    });
+                    txn.commit();
+                    cliclack::outro(format!(
+                        "Saved to {}. Starting kaji; run '{}' to change anything.",
+                        config.path(),
+                        style("kaji configure").cyan()
+                    ))?;
+                    return Ok(WizardEnd::Started);
+                }
+                Applied::Abandoned => return Ok(WizardEnd::Abandoned),
+            }
+        }
+    }
+}
+
+async fn wizard_screen(
+    txn: &mut SecretTransaction<'_>,
+    inventory: &mut ProviderInventory,
+    detection: &rows::Detection,
+    state: &Wizard,
+    columns: usize,
+    visible: usize,
+) -> anyhow::Result<Input> {
+    let config = txn.config();
+    let draft = &state.draft;
+    let heading = state.step.heading();
+    match state.step {
+        Step::Provider => {
+            let provider = match (&draft.provider, draft.reenter_key) {
+                (Some(provider), true) => provider.clone(),
+                _ => {
+                    choose_provider(
+                        inventory,
+                        detection,
+                        columns,
+                        visible,
+                        &heading,
+                        draft.provider.as_deref(),
+                    )
+                    .await?
+                }
+            };
+            let metadata = inventory
+                .metadata(&provider)
+                .ok_or_else(|| anyhow::anyhow!("Unknown provider: {provider}"))?;
+            configure_provider_keys(config, txn, metadata, detection, draft.reenter_key, columns)
+                .await?;
+            Ok(Input::ProviderChosen(provider))
+        }
+        Step::Model => {
+            let provider = draft
+                .provider
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no provider was chosen"))?;
+            let view = StepView {
+                columns,
+                visible,
+                heading,
+                back: true,
+                preselect: draft.model.clone(),
+            };
+            Ok(
+                match choose_and_test_model(config, txn, inventory, &provider, &view).await? {
+                    ModelOutcome::Chosen {
+                        model,
+                        effort,
+                        tested: true,
+                    } => Input::ModelTested { model, effort },
+                    ModelOutcome::Chosen { model, effort, .. } => {
+                        Input::ModelUntested { model, effort }
+                    }
+                    ModelOutcome::ReEnterKey => Input::ReEnterKey,
+                    ModelOutcome::ChooseAnotherProvider => Input::ChooseAnotherProvider,
+                },
+            )
+        }
+        Step::Permission => Ok(
+            match pick(&wizard::wizard_permission_screen(draft.mode, columns))? {
+                ModeChoice::Mode(mode) => Input::ModeChosen(mode),
+                ModeChoice::Back => Input::Back,
+            },
+        ),
+        Step::Integrations => integrations_step(config, &draft.connectors, columns).await,
+        Step::Ready => {
+            let provider = draft.provider.as_deref().unwrap_or_default();
+            let name = inventory
+                .info(provider)
+                .map_or(provider, |info| info.display_name.as_str());
+            cliclack::note(
+                "Your setup",
+                wizard::ready_summary(draft, name, &config.path()),
+            )?;
+            Ok(match pick(&wizard::ready_screen())? {
+                ReadyChoice::Start => Input::Confirm,
+                ReadyChoice::Back => Input::Back,
+                ReadyChoice::Quit => Input::Abandon,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "connectors")]
+async fn integrations_step(
+    config: &Config,
+    entered: &[ConnectorDraft],
+    columns: usize,
+) -> anyhow::Result<Input> {
+    let statuses = connectors::current_statuses(config);
+    let mut drafts = entered.to_vec();
+    loop {
+        match pick(&wizard::integrations_screen(&statuses, &drafts, columns))? {
+            IntegrationChoice::Continue => return Ok(Input::IntegrationsDone(drafts)),
+            IntegrationChoice::Back => return Ok(Input::IntegrationsBack(drafts)),
+            IntegrationChoice::Connector(kind) => {
+                let Some(status) = statuses.iter().find(|status| status.kind == kind) else {
+                    continue;
+                };
+                let earlier = drafts.iter().find(|draft| draft.kind == kind).cloned();
+                if let Some(draft) =
+                    back_returns_none(edit_connector(config, status, earlier, columns).await)?
+                {
+                    drafts.retain(|existing| existing.kind != kind);
+                    drafts.push(draft);
+                    drafts.sort_by_key(|draft| draft.kind);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "connectors"))]
+async fn integrations_step(
+    _config: &Config,
+    entered: &[ConnectorDraft],
+    columns: usize,
+) -> anyhow::Result<Input> {
+    Ok(
+        match pick(&wizard::integrations_screen(&[], entered, columns))? {
+            IntegrationChoice::Back => Input::IntegrationsBack(entered.to_vec()),
+            _ => Input::IntegrationsDone(entered.to_vec()),
+        },
+    )
+}
+
+/// A "← Back" inside a sub-flow ends that sub-flow only.
+fn back_returns_none<T>(result: anyhow::Result<Option<T>>) -> anyhow::Result<Option<T>> {
+    match result {
+        Err(error) if is_go_back(&error) => Ok(None),
+        other => other,
+    }
+}
+
+/// Asks for a connector's address, token (and OKD namespaces), then checks
+/// the connection. Returns what to save; nothing is written here.
+#[cfg(feature = "connectors")]
+async fn edit_connector(
+    config: &Config,
+    status: &ConnectorStatus,
+    earlier: Option<ConnectorDraft>,
+    columns: usize,
+) -> anyhow::Result<Option<ConnectorDraft>> {
+    let kind = status.kind;
+    let mut instance = earlier
+        .as_ref()
+        .map_or_else(|| status.instance.clone(), |draft| draft.instance.clone());
+    let mut token = earlier.and_then(|draft| draft.token);
+    loop {
+        instance.url = Some(ask_connector_address(
+            kind,
+            instance.url.as_deref(),
+            columns,
+        )?);
+        if kind == ConnectorKind::Okd {
+            instance.namespaces = ask_okd_namespaces(&instance.namespaces)?;
+        }
+        let current = if token.is_some() {
+            TokenStatus::Saved
+        } else {
+            status.token
+        };
+        let _ = cliclack::log::remark(format!("Where to find it: {}", kind.token_steps()));
+        match pick(&connectors::token_screen(kind, current, &|name| {
+            std::env::var(name).ok()
+        }))? {
+            TokenChoice::Import(variable) => token = std::env::var(&variable).ok(),
+            TokenChoice::Paste => {
+                let value: String = cliclack::password(format!(
+                    "Paste the {} {} ({})",
+                    kind.label(),
+                    kind.token_name(),
+                    kind.secret_key()
+                ))
+                .mask('▪')
+                .interact()?;
+                token = Some(value.trim().to_string()).filter(|value| !value.is_empty());
+            }
+            TokenChoice::Keep => {}
+            TokenChoice::Back => return Err(GoBack.into()),
+        }
+
+        let usable = token
+            .clone()
+            .or_else(|| config.get_secret::<String>(kind.secret_key()).ok());
+        let check = match usable {
+            Some(value) => {
+                let outcome = run_connector_check(config, kind, &instance, &value).await;
+                Some(outcome)
+            }
+            None => {
+                let _ = cliclack::log::warning(format!(
+                    "No {} yet: {} stays unusable until one is set",
+                    kind.token_name(),
+                    kind.label()
+                ));
+                None
+            }
+        };
+        let passed = check.as_ref().is_none_or(CheckOutcome::passed);
+        let draft = ConnectorDraft {
+            kind,
+            instance: instance.clone(),
+            token: token.clone(),
+            check: check.as_ref().map(|outcome| outcome.short().to_string()),
+        };
+        if passed {
+            return Ok(Some(draft));
+        }
+        let next = pick(
+            &rows::screen(
+                format!("{} did not answer as expected", kind.label()),
+                vec![
+                    rows::row("edit", "Change the address or token"),
+                    rows::row("keep", "Keep these settings anyway"),
+                ],
+                "edit",
+                usize::MAX,
+            )
+            .with_back("back", usize::MAX),
+        )?;
+        match next {
+            "keep" => return Ok(Some(draft)),
+            "back" => return Err(GoBack.into()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "connectors")]
+async fn run_connector_check(
+    config: &Config,
+    kind: ConnectorKind,
+    instance: &connectors::InstanceConfig,
+    token: &str,
+) -> CheckOutcome {
+    let default_ca = config
+        .get_param_from_files::<String>(settings::CA_CERT_KEY)
+        .ok()
+        .map(std::path::PathBuf::from);
+    let spin = spinner();
+    spin.start(format!(
+        "Asking {} who this token belongs to...",
+        kind.label()
+    ));
+    let outcome = connectors::check(kind, instance, token, default_ca).await;
+    if outcome.passed() {
+        spin.stop(outcome.line(kind));
+    } else {
+        spin.error(outcome.line(kind));
+    }
+    outcome
+}
+
+#[cfg(feature = "connectors")]
+fn ask_connector_address(
+    kind: ConnectorKind,
+    current: Option<&str>,
+    columns: usize,
+) -> anyhow::Result<String> {
+    let prompt = format!("{} server address", kind.label());
+    let typed = || -> anyhow::Result<String> {
+        loop {
+            let value = prompt_text(&prompt, kind.address_example())?;
+            match connectors::validate_address(kind, &value) {
+                Ok(address) => return Ok(address),
+                Err(error) => {
+                    let _ = cliclack::log::error(format!("{error:#}"));
+                }
+            }
+        }
+    };
+    let Some(current) = current else {
+        return typed();
+    };
+    let screen = rows::value_screen(
+        &prompt,
+        &[Suggestion::new(current, "current setting")],
+        "Enter another address",
+        columns,
+    )
+    .with_back(ValueChoice::Back, usize::MAX);
+    pick_value(&screen, typed)
+}
+
+#[cfg(feature = "connectors")]
+fn ask_okd_namespaces(current: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut rows_list = vec![rows::row(
+        "all",
+        "Every namespace the token can read (no allow-list)",
+    )];
+    if !current.is_empty() {
+        rows_list.insert(
+            0,
+            rows::row("keep", format!("Keep only {}", current.join(", "))),
+        );
+    }
+    rows_list.push(rows::row("list", "Only some namespaces: enter them"));
+    let default = rows_list[0].value;
+    let choice = pick(
+        &rows::screen(
+            "Which OKD namespaces may kaji read?",
+            rows_list,
+            default,
+            usize::MAX,
+        )
+        .with_back("back", usize::MAX),
+    )?;
+    Ok(match choice {
+        "keep" => current.to_vec(),
+        "all" => Vec::new(),
+        "back" => return Err(GoBack.into()),
+        _ => prompt_text("Namespaces, separated by commas", "team-dev, team-staging")?
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect(),
+    })
 }
 
 /// Configure extensions that can be used with kaji
@@ -1867,42 +2611,22 @@ pub fn configure_kaji_mode_dialog() -> anyhow::Result<()> {
     let config = Config::global();
 
     if std::env::var("KAJI_MODE").is_ok() {
-        let _ = cliclack::log::info(
-            "Notice: KAJI_MODE environment variable is set and will override the configuration here.",
-        );
+        let _ =
+            cliclack::log::info("KAJI_MODE is set in your environment and wins over this setting");
     }
 
-    let mode = cliclack::select("Which kaji mode would you like to configure?")
-        .item(
-            KajiMode::Auto,
-            "Auto Mode",
-            "Full file modification, extension usage, edit, create and delete files freely"
-        )
-        .item(
-            KajiMode::Approve,
-            "Approve Mode",
-            "All tools, extensions and file modifications will require human approval"
-        )
-        .item(
-            KajiMode::SmartApprove,
-            "Smart Approve Mode",
-            "Editing, creating, deleting files and using extensions will require human approval"
-        )
-        .item(
-            KajiMode::Chat,
-            "Chat Mode",
-            "Engage with the selected provider without using tools, extensions, or file modification"
-        )
-        .interact()?;
-
-    config.set_kaji_mode(mode)?;
-    let msg = match mode {
-        KajiMode::Auto => "Set to Auto Mode - full file modification enabled",
-        KajiMode::Approve => "Set to Approve Mode - all tools and modifications require approval",
-        KajiMode::SmartApprove => "Set to Smart Approve Mode - modifications require approval",
-        KajiMode::Chat => "Set to Chat Mode - no tools or modifications enabled",
-    };
-    cliclack::outro(msg)?;
+    let (_, columns) = terminal_size();
+    let current = config.get_param_from_files::<KajiMode>("KAJI_MODE").ok();
+    let screen =
+        settings::permission_screen(current, columns).with_back(ModeChoice::Back, usize::MAX);
+    if let ModeChoice::Mode(mode) = pick(&screen)? {
+        config.set_kaji_mode(mode)?;
+        let _ = cliclack::log::success(format!(
+            "Permission mode: {}, {}",
+            settings::mode_name(mode),
+            settings::mode_consequence(mode, true)
+        ));
+    }
     Ok(())
 }
 
