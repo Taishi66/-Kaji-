@@ -540,12 +540,22 @@ pub struct Command {
     pub aliases: &'static [&'static str],
     pub group: CommandGroup,
     pub desc: &'static str,
+    /// The key that does what the command does, from the chat.
+    pub shortcut: Option<&'static str>,
     run: fn(&mut App) -> Action,
 }
 
 impl Command {
     pub fn run(&self, app: &mut App) -> Action {
         (self.run)(app)
+    }
+
+    /// The description as the palette and `/help` show it, with its key.
+    pub fn summary(&self) -> String {
+        match self.shortcut {
+            Some(key) => format!("{} ({key})", self.desc),
+            None => self.desc.to_string(),
+        }
     }
 
     pub fn answers_to(&self, text: &str) -> bool {
@@ -575,6 +585,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "start a task plan from SPEC.md",
+        shortcut: None,
         run: |_| Action::StartPass,
     },
     Command {
@@ -582,6 +593,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "show goal progress — /goal <task> starts work, /goal clear stops it",
+        shortcut: None,
         run: |_| Action::GoalStatus,
     },
     Command {
@@ -589,13 +601,15 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "pursue a goal until the turn limit — /grind <goal>, /grind off",
+        shortcut: None,
         run: |app| write_into_composer(app, "/grind"),
     },
     Command {
         name: "/spec",
         aliases: &[],
         group: CommandGroup::Session,
-        desc: "show or hide the task plan (F2)",
+        desc: "show or hide the task plan",
+        shortcut: Some("F2"),
         run: |app| {
             app.toggle_spec_panel();
             Action::None
@@ -606,6 +620,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "list saved snapshots of the work tree and conversation",
+        shortcut: None,
         run: |_| Action::Checkpoints,
     },
     Command {
@@ -613,6 +628,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "bring back a snapshot — /restore <id> (ids from /checkpoints)",
+        shortcut: None,
         run: |app| write_into_composer(app, "/restore"),
     },
     Command {
@@ -620,6 +636,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "clear the conversation history the agent sees",
+        shortcut: None,
         run: |_| Action::Submit("/clear".to_string()),
     },
     Command {
@@ -627,6 +644,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "save a durable note to memory — /remember <note>",
+        shortcut: None,
         run: |app| write_into_composer(app, "/remember"),
     },
     Command {
@@ -634,6 +652,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "list the saved prompts extensions offer",
+        shortcut: None,
         run: |_| Action::Submit("/prompts".to_string()),
     },
     Command {
@@ -641,6 +660,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "run a saved prompt — /prompt <name>, --info to describe it",
+        shortcut: None,
         run: |app| write_into_composer(app, "/prompt"),
     },
     Command {
@@ -648,6 +668,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Session,
         desc: "quit kaji",
+        shortcut: None,
         run: |_| Action::Quit,
     },
     Command {
@@ -655,6 +676,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::ContextAndCost,
         desc: "show token usage and cost",
+        shortcut: None,
         run: |_| Action::Cost(report::CostView::Windows),
     },
     Command {
@@ -662,6 +684,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::ContextAndCost,
         desc: "show what is included in the model's context",
+        shortcut: None,
         run: |_| Action::Context,
     },
     Command {
@@ -669,6 +692,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &["/summarize"],
         group: CommandGroup::ContextAndCost,
         desc: "summarize the conversation so far to free context",
+        shortcut: None,
         run: |_| Action::Submit("/compact".to_string()),
     },
     Command {
@@ -676,13 +700,15 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::ContextAndCost,
         desc: "show the model, provider, mode and token usage",
+        shortcut: None,
         run: |_| Action::Submit("/status".to_string()),
     },
     Command {
         name: "/think",
         aliases: &[],
         group: CommandGroup::ContextAndCost,
-        desc: "show or hide the model's reasoning (F3)",
+        desc: "show or hide the model's reasoning",
+        shortcut: Some("F3"),
         run: |app| {
             app.toggle_thinking();
             Action::None
@@ -692,7 +718,8 @@ pub const COMMANDS: &[Command] = &[
         name: "/forge",
         aliases: &[],
         group: CommandGroup::AgentsAndProcesses,
-        desc: "show active agents (Ctrl+F)",
+        desc: "show active agents",
+        shortcut: Some("Ctrl+F"),
         run: |app| {
             app.toggle_forge();
             Action::None
@@ -702,7 +729,8 @@ pub const COMMANDS: &[Command] = &[
         name: "/mission",
         aliases: &[],
         group: CommandGroup::AgentsAndProcesses,
-        desc: "live view of agents, processes, approvals and cost (Ctrl+T)",
+        desc: "live view of agents, processes, approvals and cost",
+        shortcut: Some("Ctrl+T"),
         run: |app| {
             app.open_mission_control();
             Action::None
@@ -713,6 +741,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::AgentsAndProcesses,
         desc: "list background processes, follow or stop one",
+        shortcut: None,
         run: |_| Action::Processes,
     },
     Command {
@@ -720,6 +749,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::AgentsAndProcesses,
         desc: "run a saved workflow — /workflow <file.yaml>",
+        shortcut: None,
         run: |app| app.run_workflow_command(""),
     },
     Command {
@@ -727,13 +757,15 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::AgentsAndProcesses,
         desc: "list running containers — /docker details for more",
+        shortcut: None,
         run: |_| Action::Docker(false),
     },
     Command {
         name: "/files",
         aliases: &[],
         group: CommandGroup::Files,
-        desc: "find a file to read or attach (Ctrl+P)",
+        desc: "find a file to read or attach",
+        shortcut: Some("Ctrl+P"),
         run: |app| {
             app.open_finder();
             Action::None
@@ -744,13 +776,15 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Files,
         desc: "read a file or document — /open <path>",
+        shortcut: None,
         run: |app| app.run_open_command(""),
     },
     Command {
         name: "/explorer",
         aliases: &[],
         group: CommandGroup::Files,
-        desc: "browse project files (Ctrl+E)",
+        desc: "browse project files",
+        shortcut: Some("Ctrl+E"),
         run: |app| {
             app.toggle_explorer();
             Action::None
@@ -761,6 +795,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Files,
         desc: "edit a file — /edit <path>[:line]",
+        shortcut: None,
         run: |app| app.run_edit_command(""),
     },
     Command {
@@ -768,6 +803,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Settings,
         desc: "choose the app used to edit files",
+        shortcut: None,
         run: |app| app.run_editor_command(""),
     },
     Command {
@@ -775,6 +811,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Settings,
         desc: "choose colours with a live preview",
+        shortcut: None,
         run: |app| app.run_theme_command(""),
     },
     Command {
@@ -782,6 +819,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Settings,
         desc: "optional next-prompt suggestions — /suggest on|off",
+        shortcut: None,
         run: |app| app.run_suggest_command(""),
     },
     Command {
@@ -789,6 +827,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Settings,
         desc: "list installed skills and where they come from",
+        shortcut: None,
         run: |_| Action::Submit("/skills".to_string()),
     },
     Command {
@@ -796,6 +835,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Settings,
         desc: "check that the kaji setup works",
+        shortcut: None,
         run: |_| Action::Submit("/doctor".to_string()),
     },
     Command {
@@ -803,6 +843,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         group: CommandGroup::Settings,
         desc: "commands, keys, and how to select and copy text",
+        shortcut: None,
         run: |_| Action::Help,
     },
 ];
@@ -2873,8 +2914,8 @@ impl App {
         match key.code {
             KeyCode::Char('k') | KeyCode::Up => self.mission_move(-1),
             KeyCode::Char('j') | KeyCode::Down => self.mission_move(1),
-            KeyCode::Home => self.mission_move(isize::MIN),
-            KeyCode::End => self.mission_move(isize::MAX),
+            KeyCode::Home | KeyCode::Char('g') => self.mission_move(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.mission_move(isize::MAX),
             KeyCode::Enter => return self.mission_enter(),
             KeyCode::Char('x') => self.mission_stop(),
             KeyCode::Char('p') => return self.mission_pause(),
@@ -3086,6 +3127,8 @@ impl App {
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => self.forge_move(1),
             KeyCode::Char('k') | KeyCode::Up => self.forge_move(-1),
+            KeyCode::Home | KeyCode::Char('g') => self.forge_move(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.forge_move(isize::MAX),
             KeyCode::Enter => self.open_forge_sheet(),
             KeyCode::Char('x') => self.open_forge_cancel_confirm(),
             KeyCode::Char('f') => self.open_mission_control(),
@@ -3099,7 +3142,7 @@ impl App {
     /// être sélectionnable, il n'y a rien à lui demander.
     fn forge_move(&mut self, delta: isize) {
         let last = self.forge.tasks.len().saturating_sub(1) as isize;
-        let target = self.forge.selected as isize + delta;
+        let target = (self.forge.selected as isize).saturating_add(delta);
         self.forge.selected = target.clamp(0, last) as usize;
     }
 

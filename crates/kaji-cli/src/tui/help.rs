@@ -1,7 +1,7 @@
 //! The `/help` overlay: every command from the one command table, grouped,
 //! then the keys, text selection on Linux and macOS, and the status bar.
 
-use crate::tui::app::{find_command, App, CommandGroup, COMMANDS};
+use crate::tui::app::{App, CommandGroup, COMMANDS};
 use crate::tui::chrome;
 use crate::tui::{gitstatus, theme};
 use ratatui::text::{Line, Span, Text};
@@ -60,9 +60,13 @@ fn command_rows(group: CommandGroup) -> Vec<(String, String)> {
         .filter(|command| command.group == group)
         .map(|command| {
             let desc = if command.aliases.is_empty() {
-                command.desc.to_string()
+                command.summary()
             } else {
-                format!("{} · also {}", command.desc, command.aliases.join(", "))
+                format!(
+                    "{} · also {}",
+                    command.summary(),
+                    command.aliases.join(", ")
+                )
             };
             (command.name.to_string(), desc)
         })
@@ -100,12 +104,6 @@ fn key_rows(mouse_enabled: bool) -> Vec<(String, String)> {
             "Tab",
             "complete the command name, then its argument (/workflow → the recipes in the folder)",
         ),
-        ("Ctrl+P", "find a file (/files)"),
-        ("Ctrl+E", "file explorer (/explorer)"),
-        (
-            "Ctrl+F",
-            "forge pane (/forge) — who does what: subagents, status, running tool",
-        ),
         (
             "Ctrl+O",
             "cycle panes (composer → explorer → reader → forge)",
@@ -126,13 +124,38 @@ fn key_rows(mouse_enabled: bool) -> Vec<(String, String)> {
             "Shift+Tab",
             "cycle the mode (承 approve → 智 smart → 自 auto; chat is not in the cycle)",
         ),
-        ("F2 / F3", "task plan (/spec) · model reasoning (/think)"),
+        (
+            "g / G",
+            "first / last row of a list (mission control, agents pane, /ps, explorer, reader)",
+        ),
+        (
+            "x",
+            "stop the selected agent or process (mission control, agents pane, /ps); asks first",
+        ),
+        (
+            "Enter",
+            "on a mission control row: view it, follow its output, or decide its gate",
+        ),
     ]);
-    if find_command("/mission").is_some() {
-        rows.push(("Ctrl+T", "mission control (/mission)"));
-    }
-    rows.into_iter()
+    let mut rows: Vec<(String, String)> = rows
+        .into_iter()
         .map(|(key, desc)| (key.to_string(), desc.to_string()))
+        .collect();
+    rows.extend(shortcut_rows());
+    rows
+}
+
+/// The keys of the command table, so a key and its command never drift.
+fn shortcut_rows() -> Vec<(String, String)> {
+    COMMANDS
+        .iter()
+        .filter_map(|command| {
+            let key = command.shortcut?;
+            Some((
+                key.to_string(),
+                format!("{} ({})", command.desc, command.name),
+            ))
+        })
         .collect()
 }
 
@@ -260,6 +283,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::app::find_command;
     use kaji::agents::execute_commands::list_commands;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use std::collections::HashSet;
@@ -328,7 +352,7 @@ mod tests {
             assert!(
                 help.lines()
                     .any(|row| row.trim_start().starts_with(command.name)
-                        && row.contains(command.desc)),
+                        && row.contains(&command.summary())),
                 "{} not in /help",
                 command.name
             );
@@ -400,7 +424,7 @@ mod tests {
             "≥$",
             "ttfb",
             "chat is not in the cycle",
-            "forge pane",
+            "show active agents (/forge)",
             "/forge",
             "→ forge",
         ] {
@@ -416,14 +440,40 @@ mod tests {
         assert!(without_mouse.contains("capture is off"), "{without_mouse}");
     }
 
-    /// Mission control is added by another change: its lines appear exactly
-    /// when its command is in the table.
+    /// A command's key comes from its row in the table: `/help` lists it
+    /// under Keys and beside the command, the palette beside the command,
+    /// and no two commands claim the same key.
     #[test]
-    fn mission_control_lines_follow_the_command_table() {
+    fn every_shortcut_in_the_table_shows_in_help_and_in_the_palette() {
         let text = plain_text(true);
-        let present = find_command("/mission").is_some();
-        assert_eq!(text.contains("Ctrl+T"), present, "{text}");
-        assert_eq!(text.contains("/mission"), present, "{text}");
+        let keys = text
+            .split("\nKeys\n")
+            .nth(1)
+            .expect("a Keys section")
+            .to_string();
+        let mut app = App::new(None);
+        app.set_input("/");
+        let palette: Vec<String> = app.palette_matches().iter().map(|c| c.summary()).collect();
+        let mut seen = HashSet::new();
+        for command in COMMANDS {
+            let Some(key) = command.shortcut else {
+                continue;
+            };
+            assert!(seen.insert(key), "{key} is claimed twice");
+            assert!(
+                keys.lines().any(|row| row.trim_start().starts_with(key)
+                    && row.contains(&format!("({})", command.name))),
+                "{key} for {} missing from Keys:\n{keys}",
+                command.name
+            );
+            assert!(
+                palette.iter().any(|row| row.ends_with(&format!("({key})"))),
+                "{key} missing from the palette"
+            );
+        }
+        let mission = find_command("/mission").expect("/mission is in the table");
+        assert_eq!(mission.shortcut, Some("Ctrl+T"));
+        assert!(keys.contains("Ctrl+T"), "{keys}");
     }
 
     #[test]
