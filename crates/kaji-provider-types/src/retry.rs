@@ -81,6 +81,23 @@ impl RetryConfig {
     }
 }
 
+/// Told of each provider retry: the provider name and the error kind
+/// (`ProviderError::telemetry_type`). Never given the error message.
+pub type RetryObserver = fn(&str, &'static str);
+
+static RETRY_OBSERVER: std::sync::OnceLock<RetryObserver> = std::sync::OnceLock::new();
+
+/// Installs the process-wide retry observer. The first one installed stays.
+pub fn set_retry_observer(observer: RetryObserver) {
+    let _ = RETRY_OBSERVER.set(observer);
+}
+
+fn notify_retry(provider: &str, error: &ProviderError) {
+    if let Some(observer) = RETRY_OBSERVER.get() {
+        observer(provider, error.telemetry_type());
+    }
+}
+
 /// Substrings marking a `RequestFailed` (4xx) as deterministically permanent:
 /// Anthropic rejects signed `thinking`/`redacted_thinking` blocks as immutable
 /// once a thinking model's config changes mid-conversation, and the identical
@@ -224,6 +241,7 @@ impl<P: Provider> ProviderRetry for P {
 
                     if should_retry(&error, &config) && attempts < config.max_retries {
                         attempts += 1;
+                        notify_retry(self.get_name(), &error);
                         tracing::warn!(
                             "Request failed, retrying ({}/{}): {:?}",
                             attempts,
@@ -342,5 +360,61 @@ mod tests {
             &ProviderError::Authentication("invalid key".into()),
             &config
         ));
+    }
+
+    struct RetryProbe;
+
+    #[async_trait]
+    impl Provider for RetryProbe {
+        fn get_name(&self) -> &str {
+            "retry-probe"
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &crate::model::ModelConfig,
+            _system: &str,
+            _messages: &[crate::conversation::message::Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<crate::base::MessageStream, ProviderError> {
+            unimplemented!()
+        }
+    }
+
+    static OBSERVED_RETRIES: std::sync::Mutex<Vec<(String, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn observe_retry(provider: &str, error_type: &'static str) {
+        OBSERVED_RETRIES
+            .lock()
+            .unwrap()
+            .push((provider.to_string(), error_type));
+    }
+
+    #[tokio::test]
+    async fn each_provider_retry_reaches_the_observer() {
+        set_retry_observer(observe_retry);
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        let result = RetryProbe
+            .with_retry_config(
+                || async {
+                    if failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        Err(ProviderError::ServerError("503".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                RetryConfig::new(3, 0, 1.0, 0),
+            )
+            .await;
+        assert!(result.is_ok());
+        let server_error = ProviderError::ServerError(String::new()).telemetry_type();
+        assert_eq!(
+            *OBSERVED_RETRIES.lock().unwrap(),
+            vec![
+                ("retry-probe".to_string(), server_error),
+                ("retry-probe".to_string(), server_error),
+            ]
+        );
     }
 }
