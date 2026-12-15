@@ -208,7 +208,7 @@ fn acquire_store_lock(git_dir: &Path) -> Result<File> {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("flock sur {}", path.display()));
+                return Err(error).with_context(|| format!("flock on {}", path.display()));
             }
         }
     }

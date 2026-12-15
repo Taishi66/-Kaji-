@@ -28,15 +28,13 @@ impl Span {
 /// minuit, la première heure existante du jour fait office de borne.
 fn local_midnight(date: NaiveDate) -> i64 {
     for hour in 0..24 {
-        let naive = date
-            .and_hms_opt(hour, 0, 0)
-            .expect("heure valide dans 0..24");
+        let naive = date.and_hms_opt(hour, 0, 0).expect("hour within 0..24");
         if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
             return dt.timestamp();
         }
     }
     Local
-        .from_utc_datetime(&date.and_hms_opt(0, 0, 0).expect("minuit valide"))
+        .from_utc_datetime(&date.and_hms_opt(0, 0, 0).expect("valid midnight"))
         .timestamp()
 }
 
@@ -61,14 +59,14 @@ pub fn week_span(now: DateTime<Local>) -> Span {
 
 pub fn month_span(now: DateTime<Local>) -> Span {
     let today = now.date_naive();
-    let first =
-        NaiveDate::from_ymd_opt(today.year(), today.month(), 1).expect("1er du mois valide");
+    let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+        .expect("valid first day of the month");
     let next_first = if today.month() == 12 {
         NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
     }
-    .expect("1er du mois suivant valide");
+    .expect("valid first day of the next month");
     Span {
         start: local_midnight(first),
         end: local_midnight(next_first),
@@ -82,9 +80,11 @@ pub fn days_in_month(now: DateTime<Local>) -> u32 {
     } else {
         NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
     }
-    .expect("1er du mois suivant valide");
-    (next_first - NaiveDate::from_ymd_opt(today.year(), today.month(), 1).expect("1er du mois"))
-        .num_days() as u32
+    .expect("valid first day of the next month");
+    (next_first
+        - NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+            .expect("valid first day of the month"))
+    .num_days() as u32
 }
 
 /// Rang 1-basé du jour courant dans son mois.

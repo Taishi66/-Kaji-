@@ -739,7 +739,7 @@ impl HookManager {
     ) -> Option<String> {
         debug_assert!(
             event.injects_output(),
-            "seuls les événements dont la sortie finit sous les yeux du modèle sont capturés"
+            "only events whose output reaches the model are captured"
         );
         if let Some(replay) = &self.replay {
             return replay.hook_output(event.config_name(), addr);

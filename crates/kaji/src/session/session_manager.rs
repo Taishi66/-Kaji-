@@ -2812,8 +2812,8 @@ impl SessionStorage {
         end: i64,
     ) -> Result<Vec<LedgerBucket>> {
         let key_expr = match dimension {
-            MetricsDimension::Model => "COALESCE(u.model, '(inconnu)')",
-            MetricsDimension::Provider => "COALESCE(u.provider, s.provider_name, '(inconnu)')",
+            MetricsDimension::Model => "COALESCE(u.model, '(unknown)')",
+            MetricsDimension::Provider => "COALESCE(u.provider, s.provider_name, '(unknown)')",
             MetricsDimension::Session => "u.session_id",
             MetricsDimension::Project => "COALESCE(s.working_dir, '')",
             MetricsDimension::Day => "''",

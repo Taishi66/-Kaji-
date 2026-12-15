@@ -24,7 +24,7 @@ use calendar::Span;
 use pricing::ConfiguredPrices;
 use projection::Projection;
 
-const UNKNOWN_KEY: &str = "(inconnu)";
+const UNKNOWN_KEY: &str = "(unknown)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
