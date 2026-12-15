@@ -331,7 +331,7 @@ pub fn set(
                 Some(raw.trim()),
             ) {
                 Ok(section) => section,
-                Err(error) => return Outcome::error(EXIT_INVALID, format!("{key}: {error:#}")),
+                Err(error) => return Outcome::error(EXIT_INVALID, keyed_error(key, &error)),
             };
             let value = section
                 .get(kind.config_name())
@@ -457,7 +457,7 @@ pub fn unset(config: &Config, key: &str, format: Format) -> Outcome {
                     kaji::config::connectors::CONNECTORS_CONFIG_KEY,
                     Value::Object(section),
                 ),
-                Err(error) => return Outcome::error(EXIT_INVALID, format!("{key}: {error:#}")),
+                Err(error) => return Outcome::error(EXIT_INVALID, keyed_error(key, &error)),
             };
             if let Err(error) = result {
                 return config_error(error);
@@ -780,5 +780,32 @@ pub fn print_effective(config: &Config, secret_names: &[String], format: Format)
             }));
             Outcome::ok(aligned(&table))
         }
+    }
+}
+
+/// An error names its key once: a message that already starts with it is
+/// not prefixed again.
+fn keyed_error(key: &str, error: &anyhow::Error) -> String {
+    let message = format!("{error:#}");
+    if message.starts_with(key) {
+        message
+    } else {
+        format!("{key}: {message}")
+    }
+}
+
+#[cfg(test)]
+mod keyed_error_tests {
+    use super::*;
+
+    #[test]
+    fn an_error_names_its_key_once() {
+        let error = anyhow::anyhow!("connectors.gitlab.url must use https (got http)");
+        assert_eq!(
+            keyed_error("connectors.gitlab.url", &error),
+            "connectors.gitlab.url must use https (got http)"
+        );
+        let error = anyhow::anyhow!("not a number");
+        assert_eq!(keyed_error("KAJI_X", &error), "KAJI_X: not a number");
     }
 }

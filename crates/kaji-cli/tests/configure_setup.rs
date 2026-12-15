@@ -256,7 +256,7 @@ fn ollama_models_at_80_columns() {
 ◆  Which model?
 │  ● qwen3-coder:30b             recommended 262k ctx local            tools ✓
 │  ○ qwen3:8b                                41k ctx  local            tools ✓
-│  ○ llama3.2:3b                             ctx ?    local            tools ?
+│  ○ llama3.2:3b                             ctx n/a  local            tool n/a
 │  ○ Enter a model id manually
 └"
     );

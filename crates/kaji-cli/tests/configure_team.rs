@@ -811,6 +811,62 @@ fn a_sandbox_that_cannot_start_says_why_and_what_an_administrator_can_do() {
     );
 }
 
+/// A session on a machine where the sandbox cannot start opens with one line
+/// that says so in the doctor's words: the cause and the way out.
+/// A broken team file is the thing to fix: the provider check does not send
+/// the developer to set a personal provider that the team file would override.
+#[test]
+fn an_invalid_team_file_is_fixed_before_the_provider() {
+    use kaji_cli::commands::configure::check::provider_not_set_item;
+    let item = provider_not_set_item(true);
+    let fix = item.fix.unwrap();
+    assert!(fix.contains("team file"), "{fix}");
+    assert!(!fix.contains("KAJI_PROVIDER"), "{fix}");
+    assert!(provider_not_set_item(false)
+        .fix
+        .unwrap()
+        .contains("KAJI_PROVIDER"));
+}
+
+#[test]
+fn a_token_prompt_uses_the_right_article() {
+    use kaji_cli::commands::configure::connectors::with_article;
+    assert_eq!(with_article("API key"), "an API key");
+    assert_eq!(with_article("user token"), "a user token");
+    assert_eq!(with_article("URL"), "a URL");
+    assert_eq!(with_article("access token"), "an access token");
+    assert_eq!(with_article("unscoped token"), "an unscoped token");
+    assert_eq!(
+        with_article("personal access token"),
+        "a personal access token"
+    );
+}
+
+#[test]
+fn a_session_start_notice_uses_the_doctor_wording() {
+    use kaji::agents::platform_extensions::developer::sandbox::how_to_turn_off;
+    use kaji_cli::commands::configure::check::{
+        sandbox_startup_notice_of, sandbox_unavailable_item,
+    };
+    let cause = "bwrap: setting up uid map: Permission denied";
+    let item = sandbox_unavailable_item("linux", cause, true, how_to_turn_off(false, true));
+    let notice = sandbox_startup_notice_of(&item);
+    assert!(
+        notice.starts_with("Shell sandbox: workspace, cannot start on linux"),
+        "{notice}"
+    );
+    for expected in [
+        cause,
+        "every shell command is refused",
+        "AppArmor",
+        "Way out:",
+        "start kaji with KAJI_SHELL_SANDBOX=off",
+    ] {
+        assert!(notice.contains(expected), "{expected}: {notice}");
+    }
+    assert!(!notice.contains('\n'), "{notice}");
+}
+
 #[test]
 fn the_check_names_an_enabled_extension_the_workspace_sandbox_refuses() {
     use kaji_cli::commands::configure::check::sandbox_extensions_item;

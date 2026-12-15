@@ -907,13 +907,13 @@ fn model_label(catalog: &ModelCatalog, id: &str, columns: usize) -> String {
     let wide = columns >= WIDE_LAYOUT_MIN_COLUMNS;
     let facts = catalog.facts(id);
     let context = facts.and_then(|facts| facts.context).map_or_else(
-        || "ctx ?".to_string(),
+        || "ctx n/a".to_string(),
         |tokens| format!("{} ctx", format_context(tokens)),
     );
     let tools = match facts.and_then(|facts| facts.tools) {
         Some(true) => "tools ✓",
         Some(false) => "no tools",
-        None => "tools ?",
+        None => "tool n/a",
     };
     let badge = catalog.badge(id);
     if wide {
@@ -923,7 +923,7 @@ fn model_label(catalog: &ModelCatalog, id: &str, columns: usize) -> String {
             "local".to_string()
         } else {
             facts.and_then(|facts| facts.price).map_or_else(
-                || "price ?".to_string(),
+                || "price n/a".to_string(),
                 |(input, output)| format!("{}/{} per M", format_price(input), format_price(output)),
             )
         };

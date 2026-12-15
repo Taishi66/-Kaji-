@@ -112,6 +112,25 @@ pub enum TokenStatus {
     Environment,
 }
 
+/// "a token", "an API key".
+pub fn with_article(noun: &str) -> String {
+    let word = noun.split_whitespace().next().unwrap_or_default();
+    let mut letters = word.chars().map(|c| c.to_ascii_lowercase());
+    let is_vowel = |c: Option<char>| matches!(c, Some('a' | 'e' | 'i' | 'o' | 'u'));
+    let sounds_like_a_vowel = match letters.next() {
+        Some('a' | 'e' | 'i' | 'o') => true,
+        // "user", "unique" and "URL" start with the sound of "you"
+        Some('u') => {
+            let acronym = word.len() > 1 && word.chars().all(|c| c.is_ascii_uppercase());
+            let you_sound = !is_vowel(letters.next()) && is_vowel(letters.next());
+            !acronym && !you_sound
+        }
+        _ => false,
+    };
+    let article = if sounds_like_a_vowel { "an" } else { "a" };
+    format!("{article} {noun}")
+}
+
 impl TokenStatus {
     pub fn describe(self) -> &'static str {
         match self {
@@ -591,7 +610,7 @@ pub fn token_screen(
     }
     rows.push(row(
         TokenChoice::Paste,
-        format!("Paste a {}", kind.token_name()),
+        format!("Paste {}", with_article(kind.token_name())),
     ));
     if skippable {
         rows.push(row(TokenChoice::Skip, "Skip for now"));

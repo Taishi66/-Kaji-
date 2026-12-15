@@ -9,7 +9,7 @@ use serde_yaml;
 use std::time::Duration;
 
 fn print_aligned(label: &str, value: &str, width: usize) {
-    println!("  {:<width$} {}", label, value, width = width);
+    println!("  {:<width$}{}", label, value, width = width);
 }
 
 use std::fs;
@@ -124,26 +124,29 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
         .unwrap_or(0)
         + 4;
 
-    println!("{}", style("kaji Version:").cyan().bold());
+    println!("{}", style("kaji").cyan().bold());
     print_aligned("Version:", env!("CARGO_PKG_VERSION"), label_padding);
     println!();
 
     println!("{}", style("Paths:").cyan().bold());
     for (label, path) in &paths {
-        println!(
+        let line = format!(
             "{:<label_padding$}{:<path_padding$}{}",
             label,
             path.display(),
             check_path_status(path)
         );
+        println!("  {}", line.trim_end());
     }
     match (config.team_error(), config.team()) {
         (Some(error), _) => println!(
-            "{:<label_padding$}{} {error}",
+            "  {:<label_padding$}{} {error}",
             "Team file:",
             style("invalid, kaji does not start:").red()
         ),
-        (None, Some(team)) => println!("{:<label_padding$}{}", "Team file:", team.path.display()),
+        (None, Some(team)) => {
+            println!("  {:<label_padding$}{}", "Team file:", team.path.display())
+        }
         (None, None) => {}
     }
 

@@ -203,12 +203,26 @@ pub fn missing_provider_keys(config: &Config, metadata: &ProviderMetadata) -> Ve
         .collect()
 }
 
+/// With a team file that does not load, the provider it sets is unknown: a
+/// personal provider set now would be overridden once the file is fixed.
+pub fn provider_not_set_item(team_file_invalid: bool) -> CheckItem {
+    if team_file_invalid {
+        CheckItem::new(
+            "provider",
+            "Provider",
+            Status::Fail,
+            "unknown until the team file loads",
+        )
+        .fix("fix the team file first (see Team file above)")
+    } else {
+        CheckItem::new("provider", "Provider", Status::Fail, "not set")
+            .fix("kaji configure, or kaji configure set KAJI_PROVIDER <id>")
+    }
+}
+
 async fn provider_items(config: &Config, options: CheckOptions) -> Vec<CheckItem> {
     let Ok(provider) = config.get_kaji_provider() else {
-        return vec![
-            CheckItem::new("provider", "Provider", Status::Fail, "not set")
-                .fix("kaji configure, or kaji configure set KAJI_PROVIDER <id>"),
-        ];
+        return vec![provider_not_set_item(config.team_error().is_some())];
     };
     let registry = kaji::providers::providers().await;
     let Some((metadata, _)) = registry
@@ -487,7 +501,7 @@ pub fn sandbox_unavailable_item(
     }
     let fix = if apparmor_restricts_user_namespaces {
         format!(
-            "an administrator can install an AppArmor profile for /usr/bin/bwrap that grants `userns` (for example `profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}` in /etc/apparmor.d/bwrap, loaded with `apparmor_parser -r /etc/apparmor.d/bwrap`), or set kernel.apparmor_restrict_unprivileged_userns=0 for the whole host; not verified on this host; until then {turn_off}"
+            "an administrator can install an AppArmor profile for /usr/bin/bwrap that grants `userns` (for example `abi <abi/4.0>, include <tunables/global> profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}` in /etc/apparmor.d/bwrap, loaded with `apparmor_parser -r /etc/apparmor.d/bwrap`), or set kernel.apparmor_restrict_unprivileged_userns=0 for the whole host; not verified on this host; until then {turn_off}"
         )
     } else if os == "linux" {
         format!(
@@ -499,20 +513,6 @@ pub fn sandbox_unavailable_item(
     CheckItem::new("sandbox", "Shell sandbox", Status::Fail, detail).fix(fix)
 }
 
-/// Under the workspace sandbox, names the enabled extension whose tools it
-/// refuses, so the user learns it here rather than from a refused call.
-pub fn sandbox_extensions_item(config: &Config) -> Option<CheckItem> {
-    use kaji::config::extensions::{get_enabled_extensions_with_config, name_to_key};
-    get_enabled_extensions_with_config(config)
-        .iter()
-        .any(|extension| name_to_key(&extension.name()) == "computercontroller")
-        .then(|| {
-            CheckItem::new(
-                "sandbox-extensions",
-                "Sandbox scope",
-                Status::Ok,
-                "computercontroller is enabled: the workspace shell sandbox refuses its automation_script and computer_control tools, and its document and cache writes outside the project",
-            )
 /// The line a session starts with when the configured shell sandbox cannot
 /// start on this machine, worded as `kaji doctor` words it.
 pub fn sandbox_startup_notice_of(item: &CheckItem) -> String {
@@ -529,6 +529,20 @@ pub async fn sandbox_startup_notice(config: &Config) -> Option<String> {
     (item.status == Status::Fail).then(|| sandbox_startup_notice_of(&item))
 }
 
+/// Under the workspace sandbox, names the enabled extension whose tools it
+/// refuses, so the user learns it here rather than from a refused call.
+pub fn sandbox_extensions_item(config: &Config) -> Option<CheckItem> {
+    use kaji::config::extensions::{get_enabled_extensions_with_config, name_to_key};
+    get_enabled_extensions_with_config(config)
+        .iter()
+        .any(|extension| name_to_key(&extension.name()) == "computercontroller")
+        .then(|| {
+            CheckItem::new(
+                "sandbox-extensions",
+                "Sandbox scope",
+                Status::Ok,
+                "computercontroller is enabled: the workspace shell sandbox refuses its automation_script and computer_control tools, and its document and cache writes outside the project",
+            )
         })
 }
 

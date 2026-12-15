@@ -20,7 +20,7 @@ pub(crate) const SANDBOX_ENV: &str = "KAJI_SHELL_SANDBOX";
 /// environment, which outranks the config file.
 pub fn how_to_turn_off(locked_by_team: bool, set_in_environment: bool) -> &'static str {
     if locked_by_team {
-        "set KAJI_SHELL_SANDBOX: off in the team file and start kaji again"
+        "ask whoever manages the team file to set KAJI_SHELL_SANDBOX: off in the team file, then start kaji again"
     } else if set_in_environment {
         "start kaji with KAJI_SHELL_SANDBOX=off"
     } else {

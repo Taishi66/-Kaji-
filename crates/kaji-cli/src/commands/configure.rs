@@ -653,6 +653,7 @@ async fn handle_existing_config() -> anyhow::Result<()> {
         style("鍛冶").dim()
     ))?;
     let mut last = HubChoice::Provider;
+    let mut completed = false;
     loop {
         let (_, columns) = terminal_size();
         let status = hub_status(config).await;
@@ -680,15 +681,24 @@ async fn handle_existing_config() -> anyhow::Result<()> {
             HubChoice::Done => break,
         };
         match result {
-            Ok(()) => {}
+            Ok(()) => completed = true,
             Err(error) if is_go_back(&error) || is_interrupted(&error) => {}
             Err(error) => {
                 let _ = cliclack::log::error(format!("{error:#}"));
             }
         }
     }
-    cliclack::outro("Settings saved. They apply the next time kaji starts.")?;
+    cliclack::outro(hub_outro(completed))?;
     Ok(())
+}
+
+/// The hub's last line: it claims a save only when a dialog went through.
+fn hub_outro(completed: bool) -> &'static str {
+    if completed {
+        "Settings saved. They apply the next time kaji starts."
+    } else {
+        "Nothing changed."
+    }
 }
 
 async fn hub_status(config: &Config) -> settings::HubStatus {
@@ -732,7 +742,9 @@ fn connector_counts(config: &Config) -> Option<(usize, usize)> {
     let statuses = connectors::current_statuses(config);
     let set = statuses
         .iter()
-        .filter(|status| status.instance.is_configured())
+        .filter(|status| {
+            status.instance.is_configured() && status.token != connectors::TokenStatus::NotSet
+        })
         .count();
     Some((set, statuses.len()))
 }
@@ -2277,6 +2289,16 @@ fn team_missing_items(
     )
 }
 
+/// What a successful model-list call proved: a provider that takes no key
+/// was only reached.
+fn access_checked(display_name: &str, keys: &[kaji::providers::base::ConfigKey]) -> String {
+    if keys.iter().any(|key| key.secret && !key.oauth_flow) {
+        format!("{display_name} accepted your key")
+    } else {
+        format!("{display_name} answered and lists its models")
+    }
+}
+
 /// The team chose the model: one read-only call (the model list) checks
 /// the developer's key before anything is saved.
 async fn verify_team_model(
@@ -2310,7 +2332,7 @@ async fn verify_team_model(
                 });
             }
             Ok(models) => {
-                spin.stop(format!("{display_name} accepted your key"));
+                spin.stop(access_checked(display_name, &metadata.config_keys));
                 if !models.iter().any(|listed| listed == model) {
                     let _ = cliclack::log::warning(format!(
                         "{model}, chosen by your team, is not in the models {display_name} lists"
@@ -4112,4 +4134,26 @@ fn print_config_file_saved() -> anyhow::Result<()> {
         config.path()
     ))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn leaving_the_hub_without_a_change_does_not_claim_a_save() {
+        assert_eq!(hub_outro(false), "Nothing changed.");
+        assert!(hub_outro(true).starts_with("Settings saved"));
+    }
+
+    #[test]
+    fn a_provider_without_a_key_is_not_said_to_accept_one() {
+        let ollama = kaji::providers::base::ConfigKey::new("OLLAMA_HOST", true, false, None, true);
+        assert_eq!(
+            access_checked("Ollama", &[ollama]),
+            "Ollama answered and lists its models"
+        );
+        let key = kaji::providers::base::ConfigKey::new("OPENAI_API_KEY", true, true, None, true);
+        assert_eq!(access_checked("OpenAI", &[key]), "OpenAI accepted your key");
+    }
 }
