@@ -34,6 +34,15 @@ pub fn collapse_const_unions(schema: &mut Value) -> bool {
     changed
 }
 
+/// Drops the root `$schema` and `title` that schemars stamps on the schemas of
+/// kaji's own tools: they describe the generator, not the arguments, and are
+/// paid for in every request. Run after [`normalize_input_schema`], which reads
+/// the dialect.
+pub fn strip_generator_metadata(schema: &mut JsonObject) {
+    schema.remove("$schema");
+    schema.remove("title");
+}
+
 fn dialect_predates_const(schema: &Value) -> bool {
     schema
         .get("$schema")
@@ -461,6 +470,37 @@ fn collect_used_defs(schema: &Value) -> HashSet<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn strips_only_the_root_generator_metadata() {
+        let mut schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "ShellParams",
+            "description": "Run a command",
+            "type": "object",
+            "properties": {
+                "title": {"title": "Title", "type": "string"}
+            },
+            "required": ["title"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        strip_generator_metadata(&mut schema);
+
+        assert_eq!(
+            Value::Object(schema),
+            json!({
+                "description": "Run a command",
+                "type": "object",
+                "properties": {
+                    "title": {"title": "Title", "type": "string"}
+                },
+                "required": ["title"]
+            })
+        );
+    }
 
     #[test]
     fn collapses_ref_oneof_of_consts_into_enum() {

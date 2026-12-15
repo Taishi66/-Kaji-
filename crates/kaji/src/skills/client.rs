@@ -83,11 +83,7 @@ impl McpClientTrait for SkillsClient {
             "load_skill",
             "Load a skill's full content into your context so you can follow its instructions.\n\n\
              Skills are listed in your system instructions. When you need to use one, \
-             load it first to get the detailed instructions.\n\n\
-             Examples:\n\
-             - load_skill(name: \"gdrive\") → Loads the gdrive skill instructions\n\
-             - load_skill(name: \"my-skill\", args: \"the arguments for the skill\") → Loads a skill with arguments\n\
-             - load_skill(name: \"my-skill/template.md\") → Loads a supporting file"
+             load it first to get the detailed instructions."
                 .to_string(),
             schema.as_object().unwrap().clone(),
         );

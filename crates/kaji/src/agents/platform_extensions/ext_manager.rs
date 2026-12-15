@@ -268,10 +268,10 @@ impl ExtensionManagerClient {
         let mut tools = vec![
             Tool::new(
                 SEARCH_AVAILABLE_EXTENSIONS_TOOL_NAME.to_string(),
-                "Searches for additional extensions available to help complete tasks.
-        Use this tool when you're unable to find a specific feature or functionality you need to complete your task, or when standard approaches aren't working.
-        These extensions might provide the exact tools needed to solve your problem.
-        If you find a relevant one, consider using your tools to enable it.".to_string(),
+                "Search for additional extensions that could provide a feature you lack, or \
+                 help when standard approaches aren't working. Enable a relevant one with \
+                 manage_extensions."
+                    .to_string(),
                 Arc::new(
                     serde_json::json!({
                         "type": "object",
@@ -280,9 +280,10 @@ impl ExtensionManagerClient {
                     })
                     .as_object()
                     .expect("Schema must be an object")
-                    .clone()
+                    .clone(),
                 ),
-            ).annotate(ToolAnnotations::from_raw(
+            )
+            .annotate(ToolAnnotations::from_raw(
                 Some("Discover extensions".to_string()),
                 Some(true),
                 Some(false),
@@ -291,18 +292,16 @@ impl ExtensionManagerClient {
             )),
             Tool::new(
                 MANAGE_EXTENSIONS_TOOL_NAME.to_string(),
-                "Tool to manage extensions and tools in kaji context.
-            Enable or disable extensions to help complete tasks.
-            Enable or disable an extension by providing the extension name.
-            ".to_string(),
+                "Enable or disable an extension, by name.".to_string(),
                 Arc::new(
                     serde_json::to_value(schema_for!(ManageExtensionsParams))
                         .expect("Failed to serialize schema")
                         .as_object()
                         .expect("Schema must be an object")
-                        .clone()
+                        .clone(),
                 ),
-            ).annotate(ToolAnnotations::from_raw(
+            )
+            .annotate(ToolAnnotations::from_raw(
                 Some("Enable or disable an extension".to_string()),
                 Some(false),
                 Some(false),
@@ -318,12 +317,9 @@ impl ExtensionManagerClient {
                         Tool::new(
                             LIST_RESOURCES_TOOL_NAME.to_string(),
                             indoc! {r#"
-            List resources from an extension(s).
-
-            Resources allow extensions to share data that provide context to LLMs, such as
-            files, database schemas, or application-specific information. This tool lists resources
-            in the provided extension, and returns a list for the user to browse. If no extension
-            is provided, the tool will search all extensions for the resource.
+            List the resources of an extension, or of all extensions when none is given.
+            Resources are data extensions share as context: files, database schemas,
+            application-specific information.
         "#}
                             .to_string(),
                             Arc::new(
@@ -344,13 +340,8 @@ impl ExtensionManagerClient {
                         Tool::new(
                             READ_RESOURCE_TOOL_NAME.to_string(),
                             indoc! {r#"
-            Read a resource from a specific extension.
-
-            Resources allow extensions to share data that provide context to LLMs, such as
-            files, database schemas, or application-specific information. You must pass the
-            owning extension as `extension_name`; if you don't know which extension owns a
-            URI, call `list_resources` first — its output labels each resource with its
-            extension.
+            Read a resource. Pass its owning extension as `extension_name`; if you don't
+            know it, call `list_resources` first: it labels each resource with its extension.
         "#}
                             .to_string(),
                             Arc::new(

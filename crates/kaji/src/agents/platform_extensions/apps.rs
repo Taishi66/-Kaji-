@@ -37,7 +37,6 @@ struct CreateAppParams {
     prd: String,
 }
 
-/// Parameters for iterate_app tool
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct IterateAppParams {
     /// Name of the app to iterate on
@@ -46,14 +45,12 @@ struct IterateAppParams {
     feedback: String,
 }
 
-/// Parameters for delete_app tool
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct DeleteAppParams {
     /// Name of the app to delete
     name: String,
 }
 
-/// Parameters for list_apps tool
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ListAppsParams {
     // No parameters needed - lists all apps

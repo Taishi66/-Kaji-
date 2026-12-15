@@ -54,18 +54,16 @@ pub const WEB_FETCH_TOOL: &str = "web_fetch";
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct WebSearchParams {
-    /// Ce qu'il faut chercher, en langage naturel ou en mots-clés.
+    /// Natural language or keywords.
     query: String,
-    /// Nombre de résultats voulus, 10 au maximum.
+    /// Results wanted, at most 10.
     #[serde(default)]
     count: Option<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct WebFetchParams {
-    /// L'URL http(s) à récupérer.
     url: String,
-    /// `markdown` extrait le texte lisible, `raw` sert le corps tel quel.
     #[serde(default)]
     mode: Option<FetchMode>,
 }

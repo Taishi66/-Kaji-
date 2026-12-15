@@ -23,21 +23,19 @@ fn visible_text(text: impl Into<String>) -> ContentBlock {
 pub struct ImageReadParams {
     /// Local file path or http(s) URL of the image to load.
     pub source: String,
-    /// Optional crop rectangle in pixels. Coordinates are measured from the top-left corner.
-    /// use to zoom in and get more details.
+    /// Crop rectangle in pixels from the top-left corner, to zoom in for detail.
     #[serde(default)]
     pub crop: Option<CropParams>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(inline)]
 pub struct CropParams {
-    /// Left edge of the crop rectangle in pixels.
+    /// Left edge.
     pub x: u32,
-    /// Top edge of the crop rectangle in pixels.
+    /// Top edge.
     pub y: u32,
-    /// Width of the crop rectangle in pixels.
     pub width: u32,
-    /// Height of the crop rectangle in pixels.
     pub height: u32,
 }
 

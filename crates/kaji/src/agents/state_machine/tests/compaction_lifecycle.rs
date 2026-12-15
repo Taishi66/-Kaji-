@@ -23,15 +23,14 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
         .reply("continued after compaction");
     api.on("after manual compaction").reply("still working");
 
-    // Seed below the auto-compaction threshold (0.6) but above the advisory
-    // band (0.5×threshold) so the <compaction> marker appears without
-    // triggering compaction. context_limit/2 would exceed 0.6 once the system
-    // prompt and memory-recall block are counted by the mock.
-    let half_full = format!(
-        "fill the context {}",
-        "x".repeat(pipeline.context_limit() / 3)
-    );
-    pipeline.run([half_full.as_str()]).await?;
+    // Below the auto-compaction threshold (0.6) but inside the advisory band
+    // (from 0.5×threshold) so the <compaction> marker appears without
+    // triggering compaction. Set directly: a seeded message lands there only
+    // for one size of system prompt and tool schemas.
+    pipeline.run(["fill the context"]).await?;
+    pipeline
+        .set_total_tokens((pipeline.context_limit() as f64 * 0.45) as i32)
+        .await;
     let budget = pipeline.run(["check the budget"]).await?;
     budget.assert_message(-1, Agent, "budget checked");
     assert!(api.calls().last().unwrap().input_contains("<compaction>"));

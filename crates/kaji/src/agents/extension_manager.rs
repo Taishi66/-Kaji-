@@ -1598,6 +1598,10 @@ impl ExtensionManager {
                 };
 
                 let expose_unprefixed = is_unprefixed_extension(&config);
+                let kaji_owned = matches!(
+                    config,
+                    ExtensionConfig::Platform { .. } | ExtensionConfig::Builtin { .. }
+                );
 
                 loop {
                     for mut tool in client_tools.tools {
@@ -1622,11 +1626,13 @@ impl ExtensionManager {
                             tool.meta = Some(rmcp::model::MetaObject(meta_map));
 
                             let mut schema = (*tool.input_schema).clone();
-                            if super::tool_schema_normalize::normalize_input_schema(
-                                &mut schema,
-                            ) {
-                                tool.input_schema = Arc::new(schema);
+                            super::tool_schema_normalize::normalize_input_schema(&mut schema);
+                            if kaji_owned {
+                                super::tool_schema_normalize::strip_generator_metadata(
+                                    &mut schema,
+                                );
                             }
+                            tool.input_schema = Arc::new(schema);
 
                             tools.push(tool);
                         }

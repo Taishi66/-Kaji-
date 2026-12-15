@@ -38,10 +38,11 @@ struct LoadSkillParams {
 
 fn skill_tool() -> Result<Tool> {
     let schema = serde_json::to_value(schema_for!(LoadSkillParams))?;
-    let schema = schema
+    let mut schema = schema
         .as_object()
         .cloned()
         .ok_or_else(|| anyhow!("load_skill schema is not an object"))?;
+    crate::agents::tool_schema_normalize::strip_generator_metadata(&mut schema);
     Ok(Tool::new(
         LOAD_SKILL_TOOL_NAME,
         "Load a skill's full content into your context so you can follow its instructions.\n\n\

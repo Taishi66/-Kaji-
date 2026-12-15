@@ -578,14 +578,8 @@ impl SummonClient {
             "Load knowledge into your current context or discover available sources.\n\n\
              Call with no arguments to list all available sources (subrecipes, recipes, agents).\n\
              Call with a source name to load its content into your context.\n\
-             For background tasks: load(source: \"task_id\") waits for the task and returns the result.\n\
-             To cancel a running task: load(source: \"task_id\", cancel: true) stops and returns output.\n\
-             To check progress: load(source: \"task_id\", peek: true) returns status without blocking.\n\n\
-             Examples:\n\
-             - load() → Lists available sources\n\
-             - load(source: \"deploy\") → Loads the deploy recipe\n\
-             - load(source: \"20260219_1\") → Waits for background task, then returns result\n\
-             - load(source: \"20260219_1\", peek: true) → Check task progress without waiting"
+             With a background task id (e.g. \"20260219_1\"): waits for the task and returns its \
+             result; `peek` and `cancel` act on it without waiting."
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
@@ -658,8 +652,7 @@ impl SummonClient {
              - Delegates cannot coordinate. Same-file work = conflicts.\n\
              - Parallel: async: true, then load(taskId) to wait and get results. Single: sync.\n\n\
              Research (read-only): parallelize freely - delegates explore and report back.\n\
-             Work (writes): partition files strictly - no two delegates touch the same file.\n\n\
-             Decompose → async delegates → load(taskId) for each → synthesize."
+             Work (writes): partition files strictly - no two delegates touch the same file."
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
