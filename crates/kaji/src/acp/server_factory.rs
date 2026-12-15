@@ -26,6 +26,7 @@ pub struct AcpServer {
 
 impl AcpServer {
     pub fn new(config: AcpServerFactoryConfig) -> Self {
+        crate::telemetry_policy::apply_config(crate::config::Config::global());
         Self {
             config,
             scheduler: OnceCell::new(),
@@ -62,6 +63,9 @@ impl AcpServer {
 
     pub async fn create_agent(&self) -> Result<Arc<KajiAcpAgent>> {
         let config = crate::config::Config::global();
+        if let Some(error) = config.team_error() {
+            anyhow::bail!("{error}");
+        }
         let disable_session_naming = config.get_kaji_disable_session_naming().unwrap_or(false);
         let scheduler = self.scheduler().await?;
         if let Some(scheduler) = &scheduler {

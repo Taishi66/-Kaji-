@@ -30,6 +30,10 @@ conversation content in OTLP export. It is **off** unless set to `true`.
 When the variable is absent, kaji reads the config key
 `otel_instrumentation_genai_capture_message_content` instead (set it from
 `kaji configure`, Telemetry); a variable that is set wins, whatever its value.
+The kaji CLI and the ACP server (`kaji acp`) apply the saved switch the same
+way. A team file (see [team-setup.md](team-setup.md)) can set the key as a
+default or lock it; a locked value wins over the variable too, and so does a
+locked `otel_exporter_otlp_endpoint`.
 
 With the switch off (the default), the export carries numbers and identifiers
 only:
@@ -77,6 +81,9 @@ Every signal carries these resource attributes:
 
 These are pseudonyms, not anonymisation: anyone who can guess a login or a path
 can recompute its hash. Add team or environment labels with
+`OTEL_RESOURCE_ATTRIBUTES`, or set `KAJI_TEAM_LABEL` (team file, config file
+or environment; letters, digits, `-`, `_` and `.` only): kaji adds it as
+`kaji.team=<label>`, replacing any `kaji.team` already in
 `OTEL_RESOURCE_ATTRIBUTES`.
 
 ## Langfuse
