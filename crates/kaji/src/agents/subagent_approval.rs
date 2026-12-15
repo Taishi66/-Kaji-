@@ -58,6 +58,36 @@ struct Hub {
 
 static HUB: LazyLock<Hub> = LazyLock::new(Hub::default);
 
+/// Sessions driven by another one's agent (the orchestrator's
+/// `send_message`), by the driving session, for as long as a drive lasts.
+static DRIVERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// While the guard lives, `session_id`'s agent follows `driver`'s mode the
+/// way a delegated agent follows its parent's (`follow_parent_mode`).
+pub fn drive(session_id: &str, driver: &str) -> DriveGuard {
+    DRIVERS
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), driver.to_string());
+    DriveGuard(session_id.to_string())
+}
+
+pub struct DriveGuard(String);
+
+impl Drop for DriveGuard {
+    fn drop(&mut self) {
+        DRIVERS.lock().unwrap().remove(&self.0);
+    }
+}
+
+fn driver_of(session_id: &str) -> Option<String> {
+    DRIVERS.lock().unwrap().get(session_id).cloned()
+}
+
+/// Longest chain of parents and drivers followed before giving up on
+/// reading it, then counting approve.
+const MAX_MODE_CHAIN: usize = 32;
+
 /// The front end driving `parent_session_id` answers its delegated agents'
 /// approvals from now on. Dropping the receiver withdraws it.
 pub fn subscribe(parent_session_id: &str) -> mpsc::UnboundedReceiver<SubagentApprovalRequest> {
@@ -105,16 +135,31 @@ pub(crate) async fn ask(request: SubagentApprovalRequest) -> Option<SubagentAnsw
     answer
 }
 
-/// The mode a delegated agent runs under: its parent session's. A parent
-/// that cannot be read gives the strictest mode that still runs tools.
+/// The mode a delegated agent runs under: its parent session's mode as it
+/// is in effect, which is never more permissive than the parent's own
+/// parent or driver, up the chain. A session that cannot be read, or a chain
+/// too long to read, gives the strictest mode that still runs tools.
 pub async fn inherited_mode(
     session_manager: &crate::session::SessionManager,
     parent_session_id: &str,
 ) -> crate::config::KajiMode {
-    match session_manager.get_session(parent_session_id, false).await {
-        Ok(parent) => parent.kaji_mode,
-        Err(_) => crate::config::KajiMode::Approve,
+    use crate::config::KajiMode;
+    let mut mode = KajiMode::Auto;
+    let mut next = Some(parent_session_id.to_string());
+    for _ in 0..MAX_MODE_CHAIN {
+        let Some(id) = next.take() else {
+            return mode;
+        };
+        let Ok(session) = session_manager.get_session(&id, false).await else {
+            return stricter(mode, KajiMode::Approve);
+        };
+        mode = stricter(mode, session.kaji_mode);
+        next = match session.session_type {
+            crate::session::SessionType::SubAgent => session.parent_session_id,
+            _ => driver_of(&id),
+        };
     }
+    stricter(mode, KajiMode::Approve)
 }
 
 /// The stricter of two modes. Chat runs no tool at all; approve asks for
@@ -137,35 +182,39 @@ pub fn stricter(a: crate::config::KajiMode, b: crate::config::KajiMode) -> crate
 }
 
 /// The current mode of the session that started `session`, when `session`
-/// is a delegated agent's. A parent that cannot be read gives approve.
+/// is a delegated agent's, or of the session driving it. A parent that
+/// cannot be read gives approve.
 pub async fn parent_mode_now(
     session_manager: &crate::session::SessionManager,
     session: &crate::session::Session,
 ) -> Option<crate::config::KajiMode> {
-    if session.session_type != crate::session::SessionType::SubAgent {
-        return None;
-    }
-    let parent = session.parent_session_id.as_deref()?;
-    Some(inherited_mode(session_manager, parent).await)
+    let parent = match session.session_type {
+        crate::session::SessionType::SubAgent => session.parent_session_id.clone()?,
+        _ => driver_of(&session.id)?,
+    };
+    Some(inherited_mode(session_manager, &parent).await)
 }
 
-/// A delegated agent never runs under a mode more permissive than its
-/// parent's mode as it is now: `current` becomes the stricter of `own`, the
-/// mode the agent was started under, and the parent's. The parent switching
-/// to a stricter mode reaches agents already running; switching back never
-/// widens them past `own`. Both agent loops call this before they inspect a
-/// batch of calls.
+/// A delegated or driven agent never runs under a mode more permissive than
+/// its parent's or driver's mode as it is now: `current` becomes the
+/// stricter of `own`, the mode the agent was started under, and theirs. The
+/// parent switching to a stricter mode reaches agents already running;
+/// switching back never widens them past `own`, and a drive that ends gives
+/// the agent back `own`. Both agent loops call this before they assemble a
+/// call and before they inspect a batch of calls.
 pub async fn follow_parent_mode(
     session_manager: &crate::session::SessionManager,
     session: &crate::session::Session,
     own: &tokio::sync::Mutex<crate::config::KajiMode>,
     current: &tokio::sync::Mutex<crate::config::KajiMode>,
 ) -> crate::config::KajiMode {
-    if let Some(parent) = parent_mode_now(session_manager, session).await {
-        let own = *own.lock().await;
-        *current.lock().await = stricter(own, parent);
-    }
-    *current.lock().await
+    let own = *own.lock().await;
+    let mode = match parent_mode_now(session_manager, session).await {
+        Some(parent) => stricter(own, parent),
+        None => own,
+    };
+    *current.lock().await = mode;
+    mode
 }
 
 /// Denies at once every call in `message` that waits for an approval, with
@@ -256,6 +305,92 @@ mod tests {
             kaji_mode: crate::config::KajiMode::Approve,
             reason_reaches_model: true,
         }
+    }
+
+    async fn session(
+        manager: &crate::session::SessionManager,
+        session_type: crate::session::SessionType,
+        mode: crate::config::KajiMode,
+        parent: Option<&str>,
+    ) -> crate::session::Session {
+        let session = manager
+            .create_session(
+                std::path::PathBuf::from("/work"),
+                "s".to_string(),
+                session_type,
+                mode,
+            )
+            .await
+            .unwrap();
+        manager
+            .update(&session.id)
+            .parent_session_id(parent.map(str::to_string))
+            .apply()
+            .await
+            .unwrap();
+        manager.get_session(&session.id, false).await.unwrap()
+    }
+
+    /// A delegated agent's parent may itself be delegated, or driven: the
+    /// mode in effect is the strictest up the chain, not the parent's own.
+    #[tokio::test]
+    async fn the_inherited_mode_is_the_strictest_up_the_chain() {
+        use crate::config::KajiMode::*;
+        use crate::session::SessionType::*;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = crate::session::SessionManager::new(dir.path().to_path_buf());
+        let top = session(&manager, User, Chat, None).await;
+        let middle = session(&manager, SubAgent, Auto, Some(&top.id)).await;
+        assert_eq!(inherited_mode(&manager, &middle.id).await, Chat);
+
+        let driver = session(&manager, User, Approve, None).await;
+        let driven = session(&manager, User, Auto, None).await;
+        let below = session(&manager, SubAgent, Auto, Some(&driven.id)).await;
+        assert_eq!(inherited_mode(&manager, &driven.id).await, Auto);
+        {
+            let _drive = drive(&driven.id, &driver.id);
+            assert_eq!(inherited_mode(&manager, &driven.id).await, Approve);
+            assert_eq!(parent_mode_now(&manager, &driven).await, Some(Approve));
+            assert_eq!(parent_mode_now(&manager, &below).await, Some(Approve));
+        }
+        assert_eq!(parent_mode_now(&manager, &driven).await, None);
+        assert_eq!(inherited_mode(&manager, &driven.id).await, Auto);
+    }
+
+    /// A driven agent follows its driver while the drive lasts, then gets
+    /// its own mode back.
+    #[tokio::test]
+    async fn a_driven_agent_follows_its_driver_only_while_driven() {
+        use crate::config::KajiMode::*;
+        use crate::session::SessionType::*;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = crate::session::SessionManager::new(dir.path().to_path_buf());
+        let driver = session(&manager, User, Auto, None).await;
+        let driven = session(&manager, User, Auto, None).await;
+        let own = tokio::sync::Mutex::new(Auto);
+        let current = tokio::sync::Mutex::new(Auto);
+        {
+            let _drive = drive(&driven.id, &driver.id);
+            assert_eq!(
+                follow_parent_mode(&manager, &driven, &own, &current).await,
+                Auto
+            );
+            manager
+                .update(&driver.id)
+                .kaji_mode(Approve)
+                .apply()
+                .await
+                .unwrap();
+            assert_eq!(
+                follow_parent_mode(&manager, &driven, &own, &current).await,
+                Approve,
+                "the driver switching mid-drive reaches the driven agent"
+            );
+        }
+        assert_eq!(
+            follow_parent_mode(&manager, &driven, &own, &current).await,
+            Auto
+        );
     }
 
     #[test]

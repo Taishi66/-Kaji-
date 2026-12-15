@@ -551,6 +551,7 @@ impl OrchestratorClient {
             })?;
 
         let mut guard = CancelTokenGuard::new(manager.clone(), session_id.clone());
+        let _drive = crate::agents::subagent_approval::drive(&session_id, parent_session_id);
 
         let user_message = Message::user().with_text(&message_text);
         let session_config = SessionConfig {

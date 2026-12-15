@@ -38,12 +38,17 @@ struct Locked {
     api: Arc<DummyApi>,
     session_id: String,
     calculator: Arc<CalculatorExtension>,
+    _drive: Option<crate::agents::subagent_approval::DriveGuard>,
     _root: tempfile::TempDir,
 }
 
 /// An agent for a session saved under `saved`, built the way a resumed
 /// session's agent is (from the saved mode), under a team lock to approve.
 async fn locked_agent(saved: KajiMode) -> Result<Locked> {
+    agent_for(saved, Some(approve_lock())).await
+}
+
+async fn agent_for(saved: KajiMode, lock: Option<ModeLock>) -> Result<Locked> {
     crate::kaji::isolate_test_memory_dir();
     let api = Arc::new(DummyApi::start(ProviderFeatures::default()).await);
     let api_client = kaji_providers::api_client::ApiClient::new_with_tls(
@@ -75,7 +80,7 @@ async fn locked_agent(saved: KajiMode) -> Result<Locked> {
             true,
             KajiPlatform::KajiCli,
         )
-        .with_mode_lock(Some(approve_lock())),
+        .with_mode_lock(lock),
     );
     agent
         .update_provider(
@@ -109,6 +114,7 @@ async fn locked_agent(saved: KajiMode) -> Result<Locked> {
         api,
         session_id: session.id,
         calculator,
+        _drive: None,
         _root: root,
     })
 }
@@ -123,6 +129,41 @@ async fn a_session_saved_in_auto_resumes_under_the_locked_mode_in_both_engines()
             KajiMode::Approve,
             "engine={state_machine:?}"
         );
+        asks_and_is_denied(&locked, state_machine).await?;
+    }
+    Ok(())
+}
+
+/// The orchestrator's `send_message`: an agent in auto driven by a session
+/// in approve asks first, in both engines.
+#[tokio::test]
+async fn an_agent_driven_by_a_stricter_session_asks_first_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let mut driven = agent_for(KajiMode::Auto, None).await?;
+        let driver = driven
+            .agent
+            .config
+            .session_manager
+            .create_session(
+                std::path::PathBuf::from("/work"),
+                "driver".to_string(),
+                SessionType::User,
+                KajiMode::Approve,
+            )
+            .await?;
+        driven._drive = Some(crate::agents::subagent_approval::drive(
+            &driven.session_id,
+            &driver.id,
+        ));
+        asks_and_is_denied(&driven, state_machine).await?;
+    }
+    Ok(())
+}
+
+/// One call that must ask first; the test denies it and checks it never ran.
+async fn asks_and_is_denied(locked: &Locked, state_machine: Option<&str>) -> Result<()> {
+    {
         locked
             .api
             .on("add under the lock")
