@@ -17,8 +17,10 @@ use crate::permission::Permission;
 pub const NO_APPROVER_NOTE: &str = "No one can approve this delegated agent's tool call: \
      the session that started it has no one to ask (for example `kaji run`, or a front end \
      that does not show delegated approvals). The call was denied. A delegated agent never \
-     gets more rights than its parent session; to let it run such calls, run the parent \
-     session in auto mode or allow the tool in the permission settings.";
+     gets more rights than its parent session. To have such calls approved, start the work \
+     from the TUI, which shows delegated approvals; to let them run, allow the tool in the \
+     permission settings, or choose auto mode explicitly if the team settings do not lock \
+     the mode.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentApprovalRequest {

@@ -75,12 +75,13 @@ pub async fn handle_workflow_run(path: PathBuf, approve_all: bool) -> Result<()>
         kaji::model_config::model_config_from_user_config(&provider_name, &model_name)?;
 
     let working_dir = std::env::current_dir()?;
+    let mode = run_mode(config);
     let session = session_manager
         .create_session(
             working_dir.clone(),
             format!("workflow {}", spec.name),
             SessionType::Hidden,
-            KajiMode::Auto,
+            mode,
         )
         .await?;
     // Les agents descendent sur le provider de leur session parente : sans ce
@@ -108,6 +109,9 @@ pub async fn handle_workflow_run(path: PathBuf, approve_all: bool) -> Result<()>
         "kaji workflow: \"{}\" → session \"{}\"",
         spec.name, session.id
     );
+    if let Some(notice) = unattended_notice(mode) {
+        eprintln!("{notice}");
+    }
     let control = gate_control(approve_all, std::io::stdin().is_terminal());
 
     let mut run = tokio::spawn(executor.run());
@@ -307,6 +311,30 @@ fn read_spec(path: &Path) -> Result<WorkflowSpec> {
         .map_err(|error| anyhow!("spec \"{}\" unreadable: {error}", path.display()))?;
     WorkflowSpec::from_yaml(&yaml)
         .map_err(|error| anyhow!("spec \"{}\" invalid: {error}", path.display()))
+}
+
+/// The mode the run's agents work under: the one a session started here
+/// would take, team lock included.
+fn run_mode(config: &Config) -> KajiMode {
+    config.get_kaji_mode().unwrap_or_default()
+}
+
+/// What a run in `mode` cannot do with no one at the terminal to approve
+/// a call, and how to change it.
+fn unattended_notice(mode: KajiMode) -> Option<String> {
+    match mode {
+        KajiMode::Auto => None,
+        KajiMode::Chat => Some(
+            "kaji workflow: mode chat: the agents run no tool. Choose another mode with KAJI_MODE."
+                .to_string(),
+        ),
+        KajiMode::Approve | KajiMode::SmartApprove => Some(format!(
+            "kaji workflow: mode {mode}: no one can approve an agent's call here, so each call \
+             this mode does not allow on its own is refused. To approve them, run the workflow \
+             from the TUI (/workflow <file>). To let them run, choose auto mode explicitly \
+             (KAJI_MODE=auto kaji workflow run <file>), if your team settings do not lock the mode."
+        )),
+    }
 }
 
 fn gate_control(approve_all: bool, interactive: bool) -> GateControl {
@@ -642,6 +670,67 @@ stages:
 
     /// Une spec illisible ou invalide sort en 2, distinct de l'échec d'un
     /// workflow qui a bel et bien tourné.
+    fn config_with(team_file: Option<&str>, user: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("config.yaml");
+        std::fs::write(&user_path, user).unwrap();
+        let config =
+            Config::new_with_config_paths(vec![user_path], dir.path().join("secrets.yaml"))
+                .unwrap();
+        let config = match team_file {
+            Some(content) => config.with_team(
+                kaji::config::team::TeamConfig::parse(Path::new("/injected/team.yaml"), content)
+                    .unwrap(),
+            ),
+            None => config,
+        };
+        (dir, config)
+    }
+
+    /// `kaji workflow run` used to create its session in auto mode whatever
+    /// the configuration said, team lock included.
+    #[test]
+    fn a_workflow_run_takes_the_configured_mode_and_the_team_lock() {
+        const LOCKED_APPROVE: &str = "locked:\n  KAJI_MODE: approve\n";
+        {
+            let _env = env_lock::lock_env([("KAJI_MODE", None::<&str>)]);
+            let (_dir, config) = config_with(None, "KAJI_MODE: approve\n");
+            assert_eq!(run_mode(&config), KajiMode::Approve);
+
+            let (_dir, config) = config_with(None, "KAJI_MODE: chat\n");
+            assert_eq!(run_mode(&config), KajiMode::Chat);
+
+            let (_dir, config) = config_with(Some(LOCKED_APPROVE), "KAJI_MODE: auto\n");
+            assert_eq!(
+                run_mode(&config),
+                KajiMode::Approve,
+                "the team lock wins over the user's file"
+            );
+        }
+        let _env = env_lock::lock_env([("KAJI_MODE", Some("auto"))]);
+        let (_dir, config) = config_with(Some(LOCKED_APPROVE), "");
+        assert_eq!(
+            run_mode(&config),
+            KajiMode::Approve,
+            "the team lock wins over the environment"
+        );
+    }
+
+    #[test]
+    fn a_run_that_cannot_ask_says_what_is_refused_and_how_to_change_it() {
+        assert_eq!(unattended_notice(KajiMode::Auto), None);
+        for mode in [KajiMode::Approve, KajiMode::SmartApprove] {
+            let notice = unattended_notice(mode).unwrap();
+            assert!(notice.contains("refused"), "{notice}");
+            assert!(notice.contains("from the TUI"), "{notice}");
+            assert!(notice.contains("KAJI_MODE=auto"), "{notice}");
+            assert!(notice.contains("team settings"), "{notice}");
+        }
+        assert!(unattended_notice(KajiMode::Chat)
+            .unwrap()
+            .contains("run no tool"));
+    }
+
     #[test]
     fn an_invalid_spec_is_refused_before_any_session_is_created() {
         let error = read_spec(std::path::Path::new("/absent/workflow.yaml")).unwrap_err();
