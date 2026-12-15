@@ -2352,6 +2352,10 @@ impl Agent {
         note: Option<String>,
     ) {
         let note = note.filter(|_| !confirmation.permission.allows_execution());
+        let note = match note {
+            Some(note) if self.denial_notes_reach_model().await => Some(note),
+            _ => None,
+        };
         self.log_approval_event(&request_id, &confirmation, note.as_deref())
             .await;
         if let Some(note) = note {
@@ -2366,16 +2370,27 @@ impl Agent {
                     .handle_permission_confirmation(&request_id, &confirmation)
                     .await
             {
+                self.tool_confirmation_router.take_denial_note(&request_id);
                 return;
             }
         }
         if !self
             .tool_confirmation_router
-            .deliver(request_id, confirmation)
+            .deliver(request_id.clone(), confirmation)
             .await
         {
+            self.tool_confirmation_router.take_denial_note(&request_id);
             error!("Failed to deliver confirmation");
         }
+    }
+
+    /// Whether the reason given with a denial reaches the model. A provider
+    /// that takes the confirmation itself (`claude_code`, ACP) has no field
+    /// for it: the reason is dropped there, and a front end must say so.
+    pub async fn denial_notes_reach_model(&self) -> bool {
+        self.provider.lock().await.as_ref().is_none_or(|provider| {
+            provider.permission_routing() != PermissionRouting::ActionRequired
+        })
     }
 
     /// Appends an `approval` event to the log for the session/turn most
@@ -5723,6 +5738,49 @@ mod tests {
         // Verify the fallthrough went to confirmation_router
         let conf = rx.await.unwrap();
         assert_eq!(conf.permission, crate::permission::Permission::DenyOnce);
+    }
+
+    fn deny() -> PermissionConfirmation {
+        PermissionConfirmation {
+            principal_type: PrincipalType::Tool,
+            permission: crate::permission::Permission::DenyOnce,
+        }
+    }
+
+    /// A provider that takes the confirmation itself (`claude_code`, ACP)
+    /// has no way to carry the user's reason: the reason is not kept for a
+    /// later call that reuses the id.
+    #[tokio::test]
+    async fn a_reason_the_provider_cannot_carry_is_not_kept() {
+        let agent = Agent::new();
+        let provider = Arc::new(ActionRequiredProvider::new());
+        *agent.provider.lock().await =
+            Some(provider.clone() as Arc<dyn crate::providers::base::Provider>);
+        agent
+            .handle_confirmation_with_note("known".to_string(), deny(), Some("use make".into()))
+            .await;
+        assert_eq!(provider.handled.lock().await.len(), 1);
+        assert!(!agent.denial_notes_reach_model().await);
+        assert_eq!(
+            agent.tool_confirmation_router.take_denial_note("known"),
+            None,
+            "the reason never reached the model; it must not wait for the next call named `known`"
+        );
+    }
+
+    /// A denial no one waits for any more (the turn was cancelled) leaves no
+    /// reason behind for a later call that reuses the id.
+    #[tokio::test]
+    async fn a_reason_for_a_call_no_one_waits_for_is_not_kept() {
+        let agent = Agent::new();
+        agent
+            .handle_confirmation_with_note("call_0".to_string(), deny(), Some("use make".into()))
+            .await;
+        assert_eq!(
+            agent.tool_confirmation_router.take_denial_note("call_0"),
+            None
+        );
+        assert!(agent.denial_notes_reach_model().await);
     }
 
     #[tokio::test]
