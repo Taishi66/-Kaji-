@@ -1,13 +1,14 @@
 //! Connector tokens held in kaji's own environment never reach a child
 //! process: not through `configure_subprocess` (MCP extensions, InlinePython,
-//! CLI providers, ACP agents, shell), nor through recipe retry commands. A
-//! value an extension sets explicitly is kept. Own test binary: it sets the
-//! process environment.
+//! CLI providers, ACP agents, shell, background shell), nor through recipe
+//! retry commands. A value an extension sets explicitly is kept. Own test
+//! binary: it sets the process environment.
 
 #![cfg(unix)]
 
 kaji_test_support::isolated_home!();
 
+use kaji::agents::platform_extensions::developer::shell::{ShellParams, ShellTool};
 use kaji::subprocess::{configure_subprocess, SubprocessExt};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -55,6 +56,19 @@ async fn no_child_inherits_a_connector_token() {
             .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
+        "unset:unset"
+    );
+
+    let shell = ShellTool::new(false).unwrap();
+    let background = shell
+        .shell(ShellParams {
+            command: PROBE.to_owned(),
+            background: true,
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        background.structured_content.unwrap()["stdout"],
         "unset:unset"
     );
 }

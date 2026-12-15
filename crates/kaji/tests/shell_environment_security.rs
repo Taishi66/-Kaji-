@@ -72,6 +72,7 @@ mod unix {
         let result = tool.shell(ShellParams {
             command: "printf 'parent:%s:%s:%s:%s:%s\\n' \"${OPENAI_API_KEY-unset}\" \"${FIXTURE_PROVIDER_KEY-unset}\" \"${BASH_ENV-unset}\" \"${ENV-unset}\" \"$KAJI_SECURITY_DEV_VARIABLE\"; /bin/sh -c 'printf \"child:%s:%s\\n\" \"${OPENAI_API_KEY-unset}\" \"${FIXTURE_PROVIDER_KEY-unset}\"'".to_owned(),
             timeout_secs: Some(5),
+            ..Default::default()
         }).await;
         assert_eq!(result.is_error, Some(false));
         let stdout = result.structured_content.unwrap()["stdout"]
@@ -81,6 +82,18 @@ mod unix {
         assert_eq!(
             stdout,
             "parent:unset:unset:unset:unset:preserved-development-value\nchild:unset:unset"
+        );
+        let background = tool.shell(ShellParams {
+            command: "printf 'parent:%s:%s:%s:%s:%s\\n' \"${OPENAI_API_KEY-unset}\" \"${FIXTURE_PROVIDER_KEY-unset}\" \"${BASH_ENV-unset}\" \"${ENV-unset}\" \"$KAJI_SECURITY_DEV_VARIABLE\"; /bin/sh -c 'printf \"child:%s:%s\\n\" \"${OPENAI_API_KEY-unset}\" \"${FIXTURE_PROVIDER_KEY-unset}\"'".to_owned(),
+            timeout_secs: Some(5),
+            background: true,
+            ..Default::default()
+        }).await;
+        assert_eq!(background.is_error, Some(false));
+        assert_eq!(
+            background.structured_content.unwrap()["stdout"],
+            stdout,
+            "a background start scrubs the same environment as a foreground command"
         );
         assert_eq!(
             std::env::var("OPENAI_API_KEY").unwrap(),
@@ -96,6 +109,7 @@ mod unix {
                     "printf '%s:%s' \"${KAJI_GITLAB_TOKEN-unset}\" \"${KAJI_OKD_TOKEN-unset}\""
                         .to_owned(),
                 timeout_secs: Some(5),
+                ..Default::default()
             })
             .await;
         assert_eq!(result.is_error, Some(false));
@@ -118,6 +132,7 @@ mod unix {
         let result = tool.shell_with_cwd(ShellParams {
             command: "printf '%s:%s:%s' \"${REFRESHED_PROVIDER_KEY-unset}\" \"$AGENT_SESSION_ID\" \"$PWD\"".to_owned(),
             timeout_secs: Some(5),
+            ..Default::default()
         }, Some(&directory), Some("fixture-session"), tokio_util::sync::CancellationToken::new()).await;
         assert_eq!(result.is_error, Some(false));
         let stdout = result.structured_content.unwrap()["stdout"]
@@ -140,6 +155,7 @@ mod unix {
         let result = tool.shell(ShellParams {
             command: "printf '%s:%s' \"${FIXTURE_PROVIDER_KEY-unset}\" \"${REFRESHED_PROVIDER_KEY-unset}\"".to_owned(),
             timeout_secs: Some(5),
+            ..Default::default()
         }).await;
         assert_eq!(result.is_error, Some(false));
         assert_eq!(result.structured_content.unwrap()["stdout"], "unset:unset");

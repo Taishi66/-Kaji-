@@ -302,6 +302,16 @@ prompt: |
   including refreshed custom providers. Never print or change real credentials.
   This checks environment inheritance only; shell profiles/files remain accessible.
 
+  ### Background Processes
+  Start `python3 -u -m http.server 0 --bind 127.0.0.1` with shell `background: true` and
+  `wait_for: "Serving HTTP"`; verify the result header names `p1 running` and the output
+  gives the port. Request `http://127.0.0.1:<port>/` with
+  `python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:<port>/')"`
+  (loopback only, never another host). `process` with `action: read, id: p1` must return
+  only the new access-log line; a second read reports `no new output`. `process` with
+  `action: stop, id: p1` must report `stopped with TERM`, and `action: list` shows p1 as
+  `killed by SIGTERM`. Background processes are stopped when the session ends.
+
   ### Path Permission Denials
   From a kaji source checkout, run `cargo test -p kaji --no-default-features
   --features rustls-tls --test path_permission_denials` only in standard/deep mode
