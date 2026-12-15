@@ -550,6 +550,8 @@ pub enum TokenChoice {
     Import(String),
     Keep,
     Paste,
+    /// Leave an optional token for later.
+    Skip,
     Back,
 }
 
@@ -559,6 +561,7 @@ pub fn token_screen(
     kind: ConnectorKind,
     current: TokenStatus,
     env: &dyn Fn(&str) -> Option<String>,
+    skippable: bool,
 ) -> Screen<TokenChoice> {
     let mut rows = Vec::new();
     if let Some(variable) = kind
@@ -585,6 +588,9 @@ pub fn token_screen(
         TokenChoice::Paste,
         format!("Paste a {}", kind.token_name()),
     ));
+    if skippable {
+        rows.push(row(TokenChoice::Skip, "Skip for now"));
+    }
     let default = rows[0].value.clone();
     screen(
         format!("{} {}", kind.label(), kind.token_name()),

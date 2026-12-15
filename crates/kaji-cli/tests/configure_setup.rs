@@ -21,7 +21,7 @@ use kaji_cli::commands::configure::rows::{
     Suggestion, ValueChoice, MANUAL_MODEL_LABEL, RECOMMENDED_PROVIDERS,
 };
 use kaji_cli::commands::configure::{
-    first_run_gate, key_suggestions, load_inventory, setup_complete, FirstRun,
+    first_run_gate, key_suggestions, load_inventory, setup_complete, FirstRun, SetupEnd,
 };
 use kaji_cli::commands::doctor::{not_set_up_report, SetupFacts};
 
@@ -658,7 +658,7 @@ async fn a_successful_first_run_continues_into_the_session() {
 
     let gate = first_run_gate(&config, || async {
         kaji::config::set_active_provider(&config, "ollama", "qwen3:8b")?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
     })
     .await
     .unwrap();
@@ -671,9 +671,11 @@ async fn a_successful_first_run_continues_into_the_session() {
 async fn an_unfinished_first_run_stops_before_the_session() {
     let (_dir, config) = file_config();
 
-    let gate = first_run_gate(&config, || async { Ok::<(), anyhow::Error>(()) })
-        .await
-        .unwrap();
+    let gate = first_run_gate(&config, || async {
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Abandoned)
+    })
+    .await
+    .unwrap();
 
     assert_eq!(gate, FirstRun::Stop);
 }
@@ -686,7 +688,7 @@ async fn an_existing_configuration_skips_setup() {
     let mut setup_ran = false;
     let gate = first_run_gate(&config, || {
         setup_ran = true;
-        async { Ok::<(), anyhow::Error>(()) }
+        async { Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started) }
     })
     .await
     .unwrap();

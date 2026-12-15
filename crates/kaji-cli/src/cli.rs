@@ -16,8 +16,8 @@ use kaji_mcp::{AutoVisualiserRouter, ComputerControllerServer, TutorialServer};
 use crate::commands::configure::configure_telemetry_consent_dialog;
 use crate::commands::configure::scripted::Format as ConfigureFormat;
 use crate::commands::configure::{
-    first_run_gate, handle_configure, handle_configure_command, ConfigureAction, ConfigureRequest,
-    FirstRun,
+    blocked_message, first_run_gate, first_run_setup, handle_configure, handle_configure_command,
+    ConfigureAction, ConfigureRequest, FirstRun,
 };
 use crate::commands::info::handle_info;
 use crate::commands::metrics::{
@@ -2420,8 +2420,13 @@ fn refuse_broken_team_file() -> Result<()> {
 }
 
 async fn handle_default_session() -> Result<()> {
-    if first_run_gate(Config::global(), handle_configure).await? == FirstRun::Stop {
-        return Ok(());
+    match first_run_gate(Config::global(), first_run_setup).await? {
+        FirstRun::NotNeeded | FirstRun::Continue => {}
+        FirstRun::Stop => return Ok(()),
+        FirstRun::Blocked(items) => {
+            eprintln!("{}", blocked_message(&items));
+            std::process::exit(1);
+        }
     }
 
     #[cfg(feature = "telemetry")]

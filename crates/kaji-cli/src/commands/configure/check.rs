@@ -174,7 +174,7 @@ pub fn team_item(config: &Config) -> CheckItem {
     }
 }
 
-fn secret_fix(name: &str) -> String {
+pub fn secret_fix(name: &str) -> String {
     format!("kaji configure secret set {name} (value on stdin)")
 }
 
@@ -396,6 +396,13 @@ async fn connector_items(config: &Config, options: CheckOptions) -> Vec<CheckIte
         .get_param_from_files::<String>(settings::CA_CERT_KEY)
         .ok()
         .map(std::path::PathBuf::from);
+    let (from_team, required) = match config.team() {
+        Some(team) => (
+            super::team::TeamPreset::from_team(team).connectors,
+            super::team::required_connectors(team),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
     let mut items = Vec::new();
     for status in configured {
         let kind = status.kind;
@@ -409,10 +416,27 @@ async fn connector_items(config: &Config, options: CheckOptions) -> Vec<CheckIte
             continue;
         }
         let Ok(token) = config.get_secret::<String>(kind.secret_key()) else {
-            items.push(
+            let missing = if required.contains(&kind) {
+                item(
+                    Status::Fail,
+                    format!(
+                        "{url}: no {}, required by the team file: kaji does not start a session without it",
+                        kind.token_name()
+                    ),
+                )
+            } else if from_team.contains(&kind) {
+                item(
+                    Status::Warn,
+                    format!(
+                        "{url}: no {} yet, optional for your team; {} stays unusable until one is set",
+                        kind.token_name(),
+                        kind.label()
+                    ),
+                )
+            } else {
                 item(Status::Fail, format!("{url}: no {}", kind.token_name()))
-                    .fix(secret_fix(kind.secret_key())),
-            );
+            };
+            items.push(missing.fix(secret_fix(kind.secret_key())));
             continue;
         };
         if options.offline {

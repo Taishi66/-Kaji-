@@ -94,6 +94,7 @@ locked:
   connectors:
     gitlab:
       url: <GITLAB_URL>                  # e.g. https://gitlab.<your-domain>
+      required: true                     # no session until the developer's token is set
     redmine:
       url: <REDMINE_URL>
     sonarqube:
@@ -148,13 +149,21 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_MODE` | `auto`, `approve`, `smart_approve` or `chat` |
 | `never_allow` | list of rules, `locked:` only, `tool` or `tool(argument)`; a trailing ` *` matches any argument that starts with the text before it. Examples: `shell(rm -rf *)`, `shell(git push --force *)`, `fetch` |
 | `KAJI_SHELL_SANDBOX` | `off` or `workspace`; the environment variable of the same name wins unless the key is locked |
-| `connectors` | `gitlab`, `redmine`, `sonarqube`, `okd`, each with `url` (https, or http on loopback only), `ca_cert_path`, and for `okd` `namespaces` |
+| `connectors` | `gitlab`, `redmine`, `sonarqube`, `okd`, each with `url` (https, or http on loopback only), `ca_cert_path`, `required` (`true` or `false`, see below), and for `okd` `namespaces` |
 | `KAJI_CA_CERT_PATH` | absolute path of a PEM file with the company CA |
 | `otel_exporter_otlp_endpoint` | `http://` or `https://` address of an OTLP/HTTP collector |
 | `otel_exporter_otlp_timeout` | milliseconds |
 | `otel_instrumentation_genai_capture_message_content` | `true` or `false` (default `false`: no prompt, reply or tool argument is exported) |
 | `KAJI_TELEMETRY_TEAM` | 1 to 64 letters, digits, `-`, `_` or `.`; added to every exported metric as the label `kaji.team` and to traces and logs as the resource attribute `kaji.team` |
 | `extensions` | per extension: `enabled: true/false`, or a full extension entry without secrets |
+
+A connector whose `url` the team file sets is **optional** by default: the
+first run asks for its token with a "Skip for now" row, and
+`kaji configure --check` reports a missing token as `warn`. With
+`required: true` the token is **required**: the first run asks for it with no
+way to skip, `kaji configure --check` reports it missing as `fail`, and no
+session starts until it is set; kaji names the token and the command that
+stores it (`kaji configure secret set <NAME>`, value on stdin).
 
 The workspace sandbox needs `/usr/bin/bwrap` (bubblewrap) on Linux and
 `/usr/bin/sandbox-exec` on macOS; `kaji configure --check` says whether it
@@ -190,8 +199,13 @@ The name of the provider key depends on the provider: `kaji configure secret lis
 prints the names kaji reads for the configured provider and connectors, each as
 `set` or `not set`.
 
-When the provider key and the team's provider and model are all present, the
-first `kaji` start goes straight to a session: no setup screen.
+When the provider key, the team's provider and model, and the token of every
+connector the team file sets are all present, the first `kaji` start goes
+straight to a session: no setup screen. A missing **required** item (the
+provider key when the provider needs one, a token with `required: true`) stops
+every `kaji` start, first or not, with the list of what is missing and the
+command that provides each one; without a terminal nothing is asked and kaji
+exits with code 1.
 
 ## 7. First run by the developer (interactive)
 
@@ -203,9 +217,12 @@ and what is still needed, then asks only for that:
 2. the token of each connector the team file set; when `GITLAB_TOKEN`,
    `REDMINE_API_KEY` or `SONARQUBE_TOKEN` is already in the environment, one
    keystroke imports it; each token is checked read-only (who it belongs to)
-   before it is saved.
+   before it is saved. An optional token has a "Skip for now" row; a
+   required one has none.
 
-Esc at any point leaves nothing saved.
+Esc or "Quit without saving anything" at any point leaves nothing saved and
+starts no session. When a required item is still missing, kaji then lists it
+with the command that provides it.
 
 ## 8. Commands for scripts
 

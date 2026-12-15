@@ -164,19 +164,39 @@ impl Drop for CursorRestoreGuard {
     }
 }
 
+/// The setup `kaji` opens before a session: the first-run wizard, or with a
+/// team file the summary that asks for what is still missing. Without a
+/// terminal nothing can be asked, so a team setup ends at once and the gate
+/// decides from what is set.
+pub async fn first_run_setup() -> anyhow::Result<SetupEnd> {
+    let config = Config::global();
+    if !std::io::stdin().is_terminal() {
+        if config.team().is_some() {
+            return Ok(SetupEnd::Started);
+        }
+        bail_without_terminal()?;
+    }
+    let _cursor_restore = CursorRestoreGuard;
+    handle_first_time_setup(config, true).await
+}
+
+fn bail_without_terminal() -> anyhow::Result<()> {
+    anyhow::bail!(
+        "kaji configure requires an interactive terminal.\n\
+         If you installed via 'curl ... | bash', run 'kaji configure' separately after installation."
+    )
+}
+
 pub async fn handle_configure() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!(
-            "kaji configure requires an interactive terminal.\n\
-             If you installed via 'curl ... | bash', run 'kaji configure' separately after installation."
-        );
+        bail_without_terminal()?;
     }
 
     let _cursor_restore = CursorRestoreGuard;
     let config = Config::global();
 
     if !config.exists() {
-        handle_first_time_setup(config).await
+        handle_first_time_setup(config, false).await.map(|_| ())
     } else {
         handle_existing_config().await
     }
@@ -372,7 +392,10 @@ pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
     Ok(enabled)
 }
 
-async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
+async fn handle_first_time_setup(
+    config: &Config,
+    starts_session: bool,
+) -> anyhow::Result<SetupEnd> {
     println!();
     let welcome = if config.team().is_some() {
         "Welcome to kaji! Your team already set most of it up."
@@ -386,15 +409,15 @@ async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     );
     println!();
 
-    match run_first_run_wizard(config).await {
-        Ok(WizardEnd::Started) => Ok(()),
+    match run_first_run_wizard(config, starts_session).await {
+        Ok(WizardEnd::Started) => Ok(SetupEnd::Started),
         Ok(WizardEnd::Abandoned) => {
             cliclack::outro_cancel("Nothing was saved. Run kaji again to restart the setup.")?;
-            Ok(())
+            Ok(SetupEnd::Abandoned)
         }
         Err(error) => {
             print_manual_config_error(&error);
-            Ok(())
+            Ok(SetupEnd::Abandoned)
         }
     }
 }
@@ -404,7 +427,7 @@ pub fn setup_complete(config: &Config) -> bool {
     config.get_kaji_provider().is_ok() && config.get_kaji_model().is_ok()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirstRun {
     /// A configuration already exists: start normally.
     NotNeeded,
@@ -412,40 +435,130 @@ pub enum FirstRun {
     Continue,
     /// Setup was left unfinished: stop here.
     Stop,
+    /// The team file needs these from the developer before any session.
+    Blocked(Vec<PersonalItem>),
 }
 
-/// Runs `setup` when no configuration exists yet and says whether the
-/// session can start right after it, without asking the user to rerun kaji.
+/// How the setup ended: `Started` lets the session start once nothing
+/// required is missing; `Abandoned` (Esc, "Quit without saving") never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupEnd {
+    Started,
+    Abandoned,
+}
+
+/// A key or token only the developer can give, and the command that stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalItem {
+    pub label: String,
+    pub name: String,
+    pub command: String,
+}
+
+/// What a session needs and the team file leaves to the developer: the
+/// provider's missing keys and the token of each connector the team file
+/// marks `required`. Empty without a team file.
+pub async fn required_personal_items(config: &Config) -> Vec<PersonalItem> {
+    let Some(team) = config.team() else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    if let Ok(provider) = config.get_kaji_provider() {
+        let registry = providers().await;
+        if let Some((metadata, _)) = registry
+            .iter()
+            .find(|(metadata, _)| metadata.name == provider)
+        {
+            for name in check::missing_provider_keys(config, metadata) {
+                let key = metadata.config_keys.iter().find(|key| key.name == name);
+                let command = match key {
+                    Some(key) if key.oauth_flow => "kaji configure (sign in)".to_string(),
+                    Some(key) if key.secret => check::secret_fix(&name),
+                    _ => format!("kaji configure set {name} <value>"),
+                };
+                items.push(PersonalItem {
+                    label: format!("{} key", metadata.display_name),
+                    name,
+                    command,
+                });
+            }
+        }
+    }
+    items.extend(
+        tokens_not_set(config, &team::required_connectors(team))
+            .into_iter()
+            .map(|kind| PersonalItem {
+                label: format!("{} {}", kind.label(), kind.token_name()),
+                name: kind.secret_key().to_string(),
+                command: check::secret_fix(kind.secret_key()),
+            }),
+    );
+    items
+}
+
+/// The connectors among `kinds` that have no token on this machine.
+fn tokens_not_set(
+    config: &Config,
+    kinds: &[connectors::ConnectorKind],
+) -> Vec<connectors::ConnectorKind> {
+    if !cfg!(feature = "connectors") {
+        return Vec::new();
+    }
+    connectors::current_statuses(config)
+        .into_iter()
+        .filter(|status| kinds.contains(&status.kind) && !status.token.is_set())
+        .map(|status| status.kind)
+        .collect()
+}
+
+/// Why no session starts, with each missing item and the command that provides it.
+pub fn blocked_message(items: &[PersonalItem]) -> String {
+    let mut lines =
+        vec!["kaji does not start a session yet: your team file needs these from you.".to_string()];
+    lines.extend(
+        items
+            .iter()
+            .map(|item| format!("  {} ({}): {}", item.label, item.name, item.command)),
+    );
+    lines.push(
+        "Run `kaji` in a terminal to enter them on screen, or store each one with the command shown."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+/// Runs `setup` before the first session, and again whenever the team file
+/// requires a key or token that is missing; says whether the session can
+/// start right after it, without asking the user to rerun kaji.
 pub async fn first_run_gate<F, Fut>(config: &Config, setup: F) -> anyhow::Result<FirstRun>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
+    Fut: Future<Output = anyhow::Result<SetupEnd>>,
 {
-    if config.exists() || team_setup_complete(config).await {
+    let missing = required_personal_items(config).await;
+    let first_run = !config.exists() && !team_ready(config, &missing);
+    if !first_run && missing.is_empty() {
         return Ok(FirstRun::NotNeeded);
     }
-    setup().await?;
-    Ok(if setup_complete(config) {
-        FirstRun::Continue
-    } else {
-        FirstRun::Stop
+    let end = setup().await?;
+    let missing = required_personal_items(config).await;
+    Ok(match end {
+        _ if !missing.is_empty() => FirstRun::Blocked(missing),
+        SetupEnd::Started if setup_complete(config) => FirstRun::Continue,
+        _ => FirstRun::Stop,
     })
 }
 
-/// The team file and the developer's secrets already give everything the
-/// provider needs: no wizard, even before the user's own file exists.
-async fn team_setup_complete(config: &Config) -> bool {
-    if config.team().is_none() || !setup_complete(config) {
-        return false;
-    }
-    let Ok(provider) = config.get_kaji_provider() else {
+/// The team file and the developer's secrets already give everything, so
+/// the first start needs no screen: nothing required is missing and no
+/// connector the team set is waiting for its token.
+fn team_ready(config: &Config, missing: &[PersonalItem]) -> bool {
+    let Some(team) = config.team() else {
         return false;
     };
-    providers()
-        .await
-        .iter()
-        .find(|(metadata, _)| metadata.name == provider)
-        .is_some_and(|(metadata, _)| check::missing_provider_keys(config, metadata).is_empty())
+    setup_complete(config)
+        && missing.is_empty()
+        && tokens_not_set(config, &TeamPreset::from_team(team).connectors).is_empty()
 }
 
 fn print_manual_config_error(e: &anyhow::Error) {
@@ -672,8 +785,13 @@ async fn connectors_dialog() -> anyhow::Result<()> {
                         kind.token_name()
                     ));
                 }
+                let ask = if locked {
+                    TokenAsk::TokenOnly
+                } else {
+                    TokenAsk::WithAddress
+                };
                 if let Some(draft) =
-                    back_returns_none(edit_connector(config, status, None, columns, locked).await)?
+                    back_returns_none(edit_connector(config, status, None, columns, ask).await)?
                 {
                     let mut txn = SecretTransaction::new(config);
                     connectors::save(&mut txn, &draft)?;
@@ -1875,7 +1993,7 @@ enum WizardEnd {
 
 /// The first-run wizard: provider, model, permission mode, integrations,
 /// then a summary. Nothing stays written unless the summary is confirmed.
-async fn run_first_run_wizard(config: &Config) -> anyhow::Result<WizardEnd> {
+async fn run_first_run_wizard(config: &Config, _starts_session: bool) -> anyhow::Result<WizardEnd> {
     let (terminal_rows, columns) = terminal_size();
     let visible = rows::visible_rows(terminal_rows);
     let mut txn = SecretTransaction::new(config);
@@ -2080,12 +2198,16 @@ fn team_missing_items(
                 check::missing_provider_keys(config, metadata),
             )
         });
-    let tokens: Vec<connectors::ConnectorKind> = connectors::current_statuses(config)
-        .into_iter()
-        .filter(|status| preset.connectors.contains(&status.kind) && !status.token.is_set())
-        .map(|status| status.kind)
-        .collect();
-    team::missing_items(preset, provider.as_ref(), &tokens)
+    let required = config
+        .team()
+        .map(team::required_connectors)
+        .unwrap_or_default();
+    team::missing_items(
+        preset,
+        provider.as_ref(),
+        &tokens_not_set(config, &preset.connectors),
+        &required,
+    )
 }
 
 /// The team chose the model: one read-only call (the model list) checks
@@ -2170,6 +2292,10 @@ async fn team_tokens_step(
     columns: usize,
 ) -> anyhow::Result<Input> {
     let statuses = connectors::current_statuses(config);
+    let required = config
+        .team()
+        .map(team::required_connectors)
+        .unwrap_or_default();
     let mut drafts = entered.to_vec();
     for status in statuses
         .iter()
@@ -2178,7 +2304,12 @@ async fn team_tokens_step(
         if drafts.iter().any(|draft| draft.kind == status.kind) {
             continue;
         }
-        match back_returns_none(edit_connector(config, status, None, columns, true).await)? {
+        let token = if required.contains(&status.kind) {
+            TokenAsk::Required
+        } else {
+            TokenAsk::Optional
+        };
+        match back_returns_none(edit_connector(config, status, None, columns, token).await)? {
             Some(draft) => drafts.push(draft),
             None => return Ok(Input::IntegrationsBack(drafts)),
         }
@@ -2214,7 +2345,7 @@ async fn integrations_step(
                 };
                 let earlier = drafts.iter().find(|draft| draft.kind == kind).cloned();
                 if let Some(draft) = back_returns_none(
-                    edit_connector(config, status, earlier, columns, false).await,
+                    edit_connector(config, status, earlier, columns, TokenAsk::WithAddress).await,
                 )? {
                     drafts.retain(|existing| existing.kind != kind);
                     drafts.push(draft);
@@ -2247,17 +2378,29 @@ fn back_returns_none<T>(result: anyhow::Result<Option<T>>) -> anyhow::Result<Opt
     }
 }
 
+/// What `edit_connector` asks: the address and the token, or only the
+/// token of a connector whose address the team file sets, which the team
+/// may require or leave optional.
+#[cfg(feature = "connectors")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenAsk {
+    WithAddress,
+    TokenOnly,
+    Optional,
+    Required,
+}
+
 /// Asks for a connector's address, token (and OKD namespaces), then checks
-/// the connection. Returns what to save; nothing is written here. With
-/// `token_only` (the team file sets the address) only the token is asked.
+/// the connection. Returns what to save; nothing is written here.
 #[cfg(feature = "connectors")]
 async fn edit_connector(
     config: &Config,
     status: &ConnectorStatus,
     earlier: Option<ConnectorDraft>,
     columns: usize,
-    token_only: bool,
+    ask: TokenAsk,
 ) -> anyhow::Result<Option<ConnectorDraft>> {
+    let token_only = ask != TokenAsk::WithAddress;
     let kind = status.kind;
     let mut instance = earlier
         .as_ref()
@@ -2280,9 +2423,12 @@ async fn edit_connector(
             status.token
         };
         let _ = cliclack::log::remark(format!("Where to find it: {}", kind.token_steps()));
-        match pick(&connectors::token_screen(kind, current, &|name| {
-            std::env::var(name).ok()
-        }))? {
+        match pick(&connectors::token_screen(
+            kind,
+            current,
+            &|name| std::env::var(name).ok(),
+            ask == TokenAsk::Optional,
+        ))? {
             TokenChoice::Import(variable) => token = std::env::var(&variable).ok(),
             TokenChoice::Paste => {
                 let value: String = cliclack::password(format!(
@@ -2296,6 +2442,14 @@ async fn edit_connector(
                 token = Some(value.trim().to_string()).filter(|value| !value.is_empty());
             }
             TokenChoice::Keep => {}
+            TokenChoice::Skip => {
+                return Ok(Some(ConnectorDraft {
+                    kind,
+                    instance,
+                    token: None,
+                    check: None,
+                }))
+            }
             TokenChoice::Back => return Err(GoBack.into()),
         }
 
@@ -2306,6 +2460,14 @@ async fn edit_connector(
             Some(value) => {
                 let outcome = run_connector_check(config, kind, &instance, &value).await;
                 Some(outcome)
+            }
+            None if ask == TokenAsk::Required => {
+                let _ = cliclack::log::error(format!(
+                    "Your team file requires a {} {}: paste one, or press Esc to quit",
+                    kind.label(),
+                    kind.token_name()
+                ));
+                continue;
             }
             None => {
                 let _ = cliclack::log::warning(format!(

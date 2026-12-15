@@ -209,11 +209,11 @@ fn check_offline_reports_each_item_with_a_fix() {
 ok    Team file      <TEAM>: 3 locked, 5 defaults
 fail  Provider       OpenAI: OPENAI_API_KEY not set · fix: kaji configure secret set OPENAI_API_KEY (value on stdin)
 ok    Model          fixture-model, tool support not known
-fail  GitLab         http://<GITLAB>: no personal access token · fix: kaji configure secret set KAJI_GITLAB_TOKEN (value on stdin)
+warn  GitLab         http://<GITLAB>: no personal access token yet, optional for your team; GitLab stays unusable until one is set · fix: kaji configure secret set KAJI_GITLAB_TOKEN (value on stdin)
 ok    Company CA     system certificates only
 ok    Shell sandbox  off
 ok    Telemetry      OTLP export off
-2 failed, 0 warnings, 5 ok
+1 failed, 1 warning, 5 ok
 "
     );
     assert_eq!(output.status.code(), Some(1));

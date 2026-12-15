@@ -11,7 +11,7 @@ use kaji::config::team::TeamConfig;
 use kaji::config::{Config, KajiMode};
 use kaji_cli::commands::configure::check::{ca_item, telemetry_item, Status};
 use kaji_cli::commands::configure::connectors::{
-    self, ConnectorDraft, ConnectorKind, InstanceConfig,
+    self, ConnectorDraft, ConnectorKind, InstanceConfig, TokenChoice, TokenStatus,
 };
 use kaji_cli::commands::configure::recovery::SecretTransaction;
 use kaji_cli::commands::configure::rows::render_plain;
@@ -20,10 +20,11 @@ use kaji_cli::commands::configure::settings::{
     uri_suggestions, HubChoice, HubStatus, NetworkStatus, TelemetryStatus,
 };
 use kaji_cli::commands::configure::team::{
-    missing_items, render_summary, summary_body, summary_rows, summary_screen, summary_title,
-    HubLocks, TeamPreset,
+    missing_items, render_summary, required_connectors, summary_body, summary_rows, summary_screen,
+    summary_title, HubLocks, TeamPreset,
 };
 use kaji_cli::commands::configure::wizard::{apply, Applied, Effect, Input, Step, Wizard};
+use kaji_cli::commands::configure::{blocked_message, first_run_gate, FirstRun, SetupEnd};
 
 const TEAM_FILE: &str = "\
 locked:
@@ -86,6 +87,7 @@ fn the_first_run_summary_at_80_columns() {
         &preset,
         Some(&("LiteLLM".to_string(), vec!["LITELLM_API_KEY".to_string()])),
         &[ConnectorKind::GitLab],
+        &[],
     );
     let rows = summary_rows(&team, &display_name);
     let rendered = render_summary(
@@ -110,7 +112,7 @@ fn the_first_run_summary_at_80_columns() {
 │
 │  Still needed from you:
 │    LiteLLM key (LITELLM_API_KEY)
-│    GitLab personal access token (KAJI_GITLAB_TOKEN)
+│    GitLab personal access token (KAJI_GITLAB_TOKEN), optional
 │
 ◆  Team setup · Your team already set these up
 │  ● Continue: enter the 2 items above
@@ -124,7 +126,12 @@ fn the_first_run_summary_at_80_columns() {
 fn the_summary_says_when_nothing_is_left_to_ask() {
     let team = team();
     let preset = TeamPreset::from_team(&team);
-    let missing = missing_items(&preset, Some(&("LiteLLM".to_string(), Vec::new())), &[]);
+    let missing = missing_items(
+        &preset,
+        Some(&("LiteLLM".to_string(), Vec::new())),
+        &[],
+        &[],
+    );
     assert!(missing.is_empty());
     let body = summary_body(&summary_rows(&team, &display_name), &missing, 80);
     assert!(body.ends_with("Nothing else is needed from you."), "{body}");
@@ -135,7 +142,7 @@ fn the_summary_says_when_nothing_is_left_to_ask() {
 fn without_a_team_provider_the_summary_asks_for_the_open_steps() {
     let preset = TeamPreset::default();
     assert_eq!(
-        missing_items(&preset, None, &[]),
+        missing_items(&preset, None, &[], &[]),
         vec![
             "Provider: choose one",
             "Model: choose one",
@@ -557,4 +564,203 @@ async fn running_background_processes_leave_the_check_unchanged() {
         .await;
     }
     assert_eq!(during, before);
+}
+
+const KEYLESS_TEAM_WITH_GITLAB: &str = "\
+locked:
+  KAJI_PROVIDER: ollama
+  KAJI_MODEL: team-model
+  KAJI_MODE: smart_approve
+  connectors:
+    gitlab:
+      url: https://gitlab.example.test
+";
+
+const KEYLESS_TEAM_REQUIRING_GITLAB: &str = "\
+locked:
+  KAJI_PROVIDER: ollama
+  KAJI_MODEL: team-model
+  KAJI_MODE: smart_approve
+  connectors:
+    gitlab:
+      url: https://gitlab.example.test
+      required: true
+";
+
+fn config_with_team(text: &str) -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let team = TeamConfig::parse(Path::new("/etc/kaji/team.yaml"), text).unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap()
+    .with_team(team);
+    (dir, config)
+}
+
+fn names(gate: &FirstRun) -> Vec<String> {
+    match gate {
+        FirstRun::Blocked(items) => items.iter().map(|item| item.name.clone()).collect(),
+        other => panic!("expected Blocked, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn quitting_the_team_setup_never_starts_a_session() {
+    let _env = env_lock::lock_env([("LITELLM_API_KEY", None::<&str>)]);
+    let (_dir, config) = file_config_with_team();
+
+    let gate = first_run_gate(&config, || async {
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Abandoned)
+    })
+    .await
+    .unwrap();
+    assert_eq!(names(&gate), vec!["LITELLM_API_KEY"]);
+    let FirstRun::Blocked(items) = &gate else {
+        unreachable!()
+    };
+    let message = blocked_message(items);
+    assert!(
+        message.contains("LiteLLM key (LITELLM_API_KEY)")
+            && message.contains("kaji configure secret set LITELLM_API_KEY"),
+        "{message}"
+    );
+
+    let gate = first_run_gate(&config, || async {
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
+    })
+    .await
+    .unwrap();
+    assert_eq!(names(&gate), vec!["LITELLM_API_KEY"]);
+}
+
+#[tokio::test]
+async fn quitting_a_keyless_team_setup_does_not_start_a_session_either() {
+    let _env = env_lock::lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
+    let (_dir, config) = config_with_team(KEYLESS_TEAM_WITH_GITLAB);
+
+    let mut offered = false;
+    let gate = first_run_gate(&config, || {
+        offered = true;
+        async { Ok::<SetupEnd, anyhow::Error>(SetupEnd::Abandoned) }
+    })
+    .await
+    .unwrap();
+    assert!(offered, "the GitLab token is offered at first run");
+    assert_eq!(gate, FirstRun::Stop);
+
+    let gate = first_run_gate(&config, || async {
+        config.set_param("KAJI_MAX_TURNS", 50)?;
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
+    })
+    .await
+    .unwrap();
+    assert_eq!(gate, FirstRun::Continue, "an optional token may be skipped");
+}
+
+#[tokio::test]
+async fn a_token_the_team_requires_blocks_every_session_until_it_is_set() {
+    let _env = env_lock::lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
+    let (_dir, config) = config_with_team(KEYLESS_TEAM_REQUIRING_GITLAB);
+
+    let gate = first_run_gate(&config, || async {
+        config.set_param("KAJI_MAX_TURNS", 50)?;
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
+    })
+    .await
+    .unwrap();
+    assert_eq!(names(&gate), vec!["KAJI_GITLAB_TOKEN"]);
+
+    let gate = first_run_gate(&config, || async {
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        names(&gate),
+        vec!["KAJI_GITLAB_TOKEN"],
+        "the file exists now"
+    );
+
+    config
+        .set_secret("KAJI_GITLAB_TOKEN", &"glpat-fixture".to_string())
+        .unwrap();
+    let gate = first_run_gate(&config, || async {
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
+    })
+    .await
+    .unwrap();
+    assert_eq!(gate, FirstRun::NotNeeded);
+}
+
+#[test]
+fn the_summary_tells_required_tokens_from_optional_ones() {
+    let (_, required) = config_with_team(KEYLESS_TEAM_REQUIRING_GITLAB);
+    assert_eq!(
+        required_connectors(required.team().unwrap()),
+        vec![ConnectorKind::GitLab]
+    );
+    let (_, optional) = config_with_team(KEYLESS_TEAM_WITH_GITLAB);
+    let team = optional.team().unwrap();
+    assert!(required_connectors(team).is_empty());
+
+    let preset = TeamPreset::from_team(team);
+    let ollama = ("Ollama".to_string(), Vec::new());
+    assert_eq!(
+        missing_items(&preset, Some(&ollama), &[ConnectorKind::GitLab], &[]),
+        vec!["GitLab personal access token (KAJI_GITLAB_TOKEN), optional"]
+    );
+    assert_eq!(
+        missing_items(
+            &preset,
+            Some(&ollama),
+            &[ConnectorKind::GitLab],
+            &[ConnectorKind::GitLab]
+        ),
+        vec!["GitLab personal access token (KAJI_GITLAB_TOKEN)"]
+    );
+}
+
+#[test]
+fn an_optional_token_can_be_skipped_and_a_required_one_cannot() {
+    let optional =
+        connectors::token_screen(ConnectorKind::GitLab, TokenStatus::NotSet, &|_| None, true);
+    assert_eq!(
+        optional.labels(),
+        vec!["Paste a personal access token", "Skip for now", "← Back"]
+    );
+    let required =
+        connectors::token_screen(ConnectorKind::GitLab, TokenStatus::NotSet, &|_| None, false);
+    assert!(!required
+        .rows
+        .iter()
+        .any(|row| row.value == TokenChoice::Skip));
+}
+
+#[tokio::test]
+async fn the_check_warns_for_an_optional_team_token_and_fails_for_a_required_one() {
+    use kaji_cli::commands::configure::check::{run_check, CheckOptions};
+    let _env = env_lock::lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
+    let offline = CheckOptions { offline: true };
+    let gitlab = |report: kaji_cli::commands::configure::check::CheckReport| {
+        report
+            .items
+            .into_iter()
+            .find(|item| item.item == "gitlab")
+            .unwrap()
+    };
+
+    let (_dir, config) = config_with_team(KEYLESS_TEAM_WITH_GITLAB);
+    let item = gitlab(run_check(&config, offline).await);
+    assert_eq!(item.status, Status::Warn, "{item:?}");
+    assert!(item.fix.unwrap().contains("KAJI_GITLAB_TOKEN"));
+
+    let (_dir, config) = config_with_team(KEYLESS_TEAM_REQUIRING_GITLAB);
+    let item = gitlab(run_check(&config, offline).await);
+    assert_eq!(item.status, Status::Fail, "{item:?}");
+    assert!(
+        item.detail.contains("required by the team file"),
+        "{item:?}"
+    );
 }
