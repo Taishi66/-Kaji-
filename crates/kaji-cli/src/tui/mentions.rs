@@ -523,7 +523,7 @@ fn load_image(path: &Path, mime: &str, already_attached: usize) -> Result<Mentio
     if already_attached >= MAX_IMAGES {
         return Err(refused(
             &name,
-            &format!("{MAX_IMAGES} images maximum par message"),
+            &format!("{MAX_IMAGES} images at most per message"),
         ));
     }
     let file = super::fileio::open_regular(path).map_err(|e| refused(&name, &e.to_string()))?;
