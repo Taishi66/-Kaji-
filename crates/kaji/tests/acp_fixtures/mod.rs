@@ -770,6 +770,37 @@ pub trait Session: std::fmt::Debug {
     ) -> anyhow::Result<TestOutput>;
 }
 
+/// Gives one test its own cross-session memory store for as long as it holds
+/// `ACP_TEST_LOCK`. With one store per process, a test's prompt recalled the
+/// journal of every test before it, and once that journal reached the
+/// curation threshold a background curation sent the mock provider a request
+/// carrying those earlier prompts, which took the exchange the turn expected.
+struct TestMemoryStore {
+    _dir: tempfile::TempDir,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl TestMemoryStore {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("KAJI_MEMORY_DIR");
+        std::env::set_var("KAJI_MEMORY_DIR", dir.path());
+        Self {
+            _dir: dir,
+            previous,
+        }
+    }
+}
+
+impl Drop for TestMemoryStore {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(previous) => std::env::set_var("KAJI_MEMORY_DIR", previous),
+            None => std::env::remove_var("KAJI_MEMORY_DIR"),
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub fn run_test<F>(fut: F)
 where
@@ -779,6 +810,7 @@ where
     if std::env::var_os("KAJI_PATH_ROOT").is_none() {
         std::env::set_var("KAJI_PATH_ROOT", ACP_CONFIG_ROOT.path());
     }
+    let _memory = TestMemoryStore::new();
 
     let handle = std::thread::Builder::new()
         .name("acp-test".to_string())

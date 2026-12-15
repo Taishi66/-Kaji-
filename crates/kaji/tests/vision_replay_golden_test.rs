@@ -138,9 +138,12 @@ fn with_other_image(messages: &[Message]) -> Vec<Message> {
 
 async fn record_one_multimodal_turn(state_machine: Option<&str>) -> Result<()> {
     let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
-    let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
-
     let data_dir = tempfile::tempdir()?;
+    let memory_dir = data_dir.path().join("memory");
+    let _guard = env_lock::lock_env([
+        ("KAJI_STATE_MACHINE", state_machine),
+        ("KAJI_MEMORY_DIR", memory_dir.to_str()),
+    ]);
     let working_dir = data_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
 
