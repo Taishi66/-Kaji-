@@ -349,9 +349,17 @@ pub fn draw(frame: &mut Frame, app: &App, request: &ToolApprovalRequest) {
         app.approval_ui.shown_in_full.set(false);
         chrome::draw_notice(
             frame,
-            &format!(
-                "Terminal too small to show the call · {} · enlarge it, or n/Esc deny",
-                title(request)
+            &chrome::fitting(
+                &[
+                    &format!(
+                        "Terminal too small to show the call · {} · enlarge it, or n/Esc deny",
+                        title(request)
+                    ),
+                    "Too small to show the call · n/Esc deny",
+                    "Too small · n/Esc deny",
+                    "n/Esc deny",
+                ],
+                usize::from(full.width),
             ),
         );
         return;

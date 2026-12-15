@@ -171,7 +171,34 @@ pub fn modal_area(full: Rect, body: &str, max_width: u16) -> Rect {
 /// What an overlay draws when it cannot draw itself: it still owns the
 /// keyboard, so the screen has to say so and how to leave.
 pub fn draw_too_small(frame: &mut Frame, what: &str) {
-    draw_notice(frame, &format!("Terminal too small · Esc close · {what}"));
+    let width = usize::from(frame.area().width);
+    draw_notice(frame, &too_small_text(what, width));
+}
+
+/// The too-small notice for `width` cells: the way out (`Esc close`) is the
+/// last thing to go.
+pub fn too_small_text(what: &str, width: usize) -> String {
+    fitting(
+        &[
+            &format!("Terminal too small · Esc close · {what}"),
+            "Terminal too small · Esc close",
+            "Too small · Esc close",
+            "Esc close",
+        ],
+        width,
+    )
+}
+
+/// The first notice that fits a `width`-cell notice row (one blank cell
+/// each side), else the last one cut.
+pub fn fitting(candidates: &[&str], width: usize) -> String {
+    let room = width.saturating_sub(2);
+    candidates
+        .iter()
+        .find(|text| gitstatus::display_width(text) <= room)
+        .or(candidates.last())
+        .map(|text| gitstatus::truncate_cells(text, room))
+        .unwrap_or_default()
 }
 
 /// One reversed line across the middle of the screen.
@@ -208,6 +235,22 @@ mod tests {
             key_hints(PS, 80),
             "↑↓ select · Enter open · x stop · Esc close"
         );
+    }
+
+    #[test]
+    fn the_too_small_notice_keeps_the_way_out_at_every_width() {
+        assert_eq!(
+            too_small_text("the help", 80),
+            "Terminal too small · Esc close · the help"
+        );
+        assert_eq!(
+            too_small_text("the help", 34),
+            "Terminal too small · Esc close"
+        );
+        assert_eq!(too_small_text("the help", 28), "Too small · Esc close");
+        assert_eq!(too_small_text("the help", 12), "Esc close");
+        let tiny = too_small_text("the help", 6);
+        assert!(tiny.starts_with("Esc") && gitstatus::display_width(&tiny) <= 4);
     }
 
     #[test]

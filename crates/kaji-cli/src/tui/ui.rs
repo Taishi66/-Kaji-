@@ -3381,7 +3381,13 @@ mod tests {
                 size,
             );
             if size.0 >= 20 {
-                assert!(content.contains("too small"), "{size:?}:\n{content}");
+                assert!(content.contains("n/Esc deny"), "{size:?}:\n{content}");
+            }
+            if size.0 >= 40 {
+                assert!(
+                    content.to_lowercase().contains("too small"),
+                    "{size:?}:\n{content}"
+                );
             }
         }
     }
