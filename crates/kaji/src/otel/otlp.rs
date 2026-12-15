@@ -274,6 +274,16 @@ pub fn promote_config_to_env(config: &crate::config::Config) {
     }
 }
 
+/// Random per process. A collector needs it to tell apart the cumulative
+/// series of two kaji processes that carry the same labels; it is never a
+/// metric label and carries no session or user information.
+fn service_instance_id() -> String {
+    static INSTANCE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE_ID
+        .get_or_init(|| uuid::Uuid::now_v7().to_string())
+        .clone()
+}
+
 fn identity_attributes() -> Vec<KeyValue> {
     use crate::session_context::session_host;
     use crate::telemetry_policy::{project_hash, user_hash};
@@ -284,6 +294,7 @@ fn identity_attributes() -> Vec<KeyValue> {
         KeyValue::new("service.namespace", "kaji"),
         KeyValue::new("host.name", session_host()),
         KeyValue::new("user.hash", user_hash()),
+        KeyValue::new("service.instance.id", service_instance_id()),
     ];
     if let Ok(working_dir) = env::current_dir() {
         attributes.push(KeyValue::new(
@@ -833,6 +844,16 @@ mod tests {
         assert_eq!(user_hash.len(), 16);
         assert_ne!(user_hash, session_user());
         assert!(get("kaji.project.hash").is_some());
+        let instance = get("service.instance.id").expect("service.instance.id should be set");
+        let again = create_resource()
+            .iter()
+            .find(|(key, _)| key.as_str() == "service.instance.id")
+            .map(|(_, value)| value.to_string());
+        assert_eq!(
+            again.as_deref(),
+            Some(instance.as_str()),
+            "one instance id per process"
+        );
     }
 
     #[test]
