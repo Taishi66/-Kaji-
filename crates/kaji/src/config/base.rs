@@ -1337,7 +1337,43 @@ config_value!(CODEX_SKIP_GIT_CHECK, String, "false");
 config_value!(CHATGPT_CODEX_REASONING_EFFORT, String, "medium");
 
 config_value!(KAJI_SEARCH_PATHS, Vec<String>);
-config_value!(KAJI_MODE, KajiMode);
+
+impl Config {
+    /// KAJI_MODE, team lock included. Unset is `NotFound`, which callers read
+    /// as auto; a value that names no mode reads as approve, the safest mode
+    /// that still runs tools, and [`Config::kaji_mode_problem`] says what is
+    /// wrong.
+    pub fn get_kaji_mode(&self) -> Result<KajiMode, ConfigError> {
+        match self.get_param::<KajiMode>("KAJI_MODE") {
+            Err(ConfigError::NotFound(key)) => Err(ConfigError::NotFound(key)),
+            Err(_) => Ok(KajiMode::Approve),
+            mode => mode,
+        }
+    }
+
+    /// What the user reads when KAJI_MODE names no mode.
+    pub fn kaji_mode_problem(&self) -> Option<String> {
+        match self.get_param::<KajiMode>("KAJI_MODE") {
+            Ok(_) | Err(ConfigError::NotFound(_)) => None,
+            Err(_) => {
+                let value = match self.get_param::<serde_json::Value>("KAJI_MODE") {
+                    Ok(serde_json::Value::String(text)) => text,
+                    Ok(other) => other.to_string(),
+                    Err(_) => "an unreadable value".to_string(),
+                };
+                Some(format!(
+                    "KAJI_MODE is set to \"{value}\", which is not a mode, so kaji runs in \
+                     approve mode. Accepted values: {}.",
+                    <KajiMode as strum::VariantNames>::VARIANTS.join(", ")
+                ))
+            }
+        }
+    }
+
+    pub fn set_kaji_mode(&self, v: impl Into<KajiMode>) -> Result<(), ConfigError> {
+        self.set_param("KAJI_MODE", &v.into())
+    }
+}
 // KAJI_PROVIDER and KAJI_MODEL are handled by crate::config::providers
 // which checks the structured `providers:` block first and falls back to
 // the legacy flat keys. The accessors below delegate to that module.

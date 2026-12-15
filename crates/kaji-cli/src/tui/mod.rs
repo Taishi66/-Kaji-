@@ -1312,6 +1312,9 @@ async fn event_loop(
     app.mouse_enabled = mouse_enabled();
     app.kaji_mode = agent.kaji_mode().await;
     app.mode_lock = agent.config.mode_lock.clone();
+    if let Some(problem) = Config::global().kaji_mode_problem() {
+        app.push_system(&problem);
+    }
     let session_manager = SessionManager::instance();
     let working_dir = session_working_dir(&session_manager, session_id).await;
     app.set_working_dir(working_dir.clone());

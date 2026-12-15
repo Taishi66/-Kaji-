@@ -1001,6 +1001,9 @@ pub const SCHEDULED_NO_APPROVER_NOTE: &str = "No one can approve this call: a sc
 /// A scheduled job runs under the mode a session started now would take,
 /// team lock included.
 fn scheduled_job_mode(config: &Config) -> KajiMode {
+    if let Some(problem) = config.kaji_mode_problem() {
+        tracing::warn!("{problem}");
+    }
     config.get_kaji_mode().unwrap_or_default()
 }
 

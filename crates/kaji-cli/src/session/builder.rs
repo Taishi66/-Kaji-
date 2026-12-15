@@ -501,6 +501,9 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     kaji::posthog::set_session_context("cli", session_config.resume);
 
     let config = Config::global();
+    if let Some(problem) = config.kaji_mode_problem() {
+        eprintln!("{}", style(format!("warning: {problem}")).yellow());
+    }
     let agent: Agent = Agent::new();
 
     if session_config.container.is_some() {

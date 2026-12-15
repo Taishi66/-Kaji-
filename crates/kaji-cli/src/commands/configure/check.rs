@@ -138,7 +138,7 @@ pub struct CheckOptions {
 }
 
 pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
-    let mut items = vec![team_item(config)];
+    let mut items = vec![team_item(config), mode_item(config)];
     items.extend(provider_items(config, options).await);
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
@@ -178,6 +178,22 @@ pub fn team_item(config: &Config) -> CheckItem {
         }
         None => CheckItem::new("team", "Team file", Status::Ok, "none"),
     }
+}
+
+/// The mode new sessions take: a KAJI_MODE that names no mode is flagged,
+/// sessions then run in approve mode.
+pub fn mode_item(config: &Config) -> CheckItem {
+    if let Some(problem) = config.kaji_mode_problem() {
+        return CheckItem::new("mode", "Mode", Status::Warn, problem)
+            .fix("kaji configure set KAJI_MODE approve (or auto, smart_approve, chat)");
+    }
+    let mode = config.get_kaji_mode().unwrap_or_default();
+    let detail = if config.is_locked(&["KAJI_MODE"]) {
+        format!("{mode} (locked by the team file)")
+    } else {
+        mode.to_string()
+    };
+    CheckItem::new("mode", "Mode", Status::Ok, detail)
 }
 
 pub fn secret_fix(name: &str) -> String {

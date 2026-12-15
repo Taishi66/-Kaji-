@@ -109,6 +109,9 @@ pub async fn handle_workflow_run(path: PathBuf, approve_all: bool) -> Result<()>
         "kaji workflow: \"{}\" → session \"{}\"",
         spec.name, session.id
     );
+    if let Some(problem) = config.kaji_mode_problem() {
+        eprintln!("kaji workflow: {problem}");
+    }
     if let Some(notice) = unattended_notice(mode) {
         eprintln!("{notice}");
     }

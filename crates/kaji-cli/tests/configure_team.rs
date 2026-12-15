@@ -9,7 +9,7 @@ use std::path::Path;
 
 use kaji::config::team::TeamConfig;
 use kaji::config::{Config, KajiMode};
-use kaji_cli::commands::configure::check::{ca_item, telemetry_item, Status};
+use kaji_cli::commands::configure::check::{ca_item, mode_item, telemetry_item, Status};
 use kaji_cli::commands::configure::connectors::{
     self, ConnectorDraft, ConnectorKind, InstanceConfig, TokenChoice, TokenStatus,
 };
@@ -43,6 +43,54 @@ defaults:
       url: https://gitlab.example.test
   KAJI_TELEMETRY_TEAM: platform
 ";
+
+/// A KAJI_MODE that names no mode never falls back to auto: sessions run
+/// in approve mode, and `kaji doctor` / `kaji configure --check` say why.
+#[test]
+fn a_mode_that_names_no_mode_runs_as_approve_and_is_flagged() {
+    let _env = env_lock::lock_env([("KAJI_MODE", None::<&str>)]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = |content: &str| {
+        std::fs::write(dir.path().join("config.yaml"), content).unwrap();
+        Config::new_with_file_secrets(
+            dir.path().join("config.yaml"),
+            dir.path().join("secrets.yaml"),
+        )
+        .unwrap()
+    };
+
+    let typo = file("KAJI_MODE: aprove\n");
+    assert_eq!(typo.get_kaji_mode().unwrap(), KajiMode::Approve);
+    let item = mode_item(&typo);
+    assert_eq!(item.status, Status::Warn);
+    assert_eq!(
+        item.detail,
+        "KAJI_MODE is set to \"aprove\", which is not a mode, so kaji runs in approve mode. \
+         Accepted values: auto, approve, smart_approve, chat."
+    );
+
+    let unset = file("KAJI_THEME: dark\n");
+    assert!(unset.get_kaji_mode().is_err(), "unset stays unset: auto");
+    assert_eq!(mode_item(&unset).status, Status::Ok);
+    assert_eq!(unset.kaji_mode_problem(), None);
+
+    let set = file("KAJI_MODE: smart_approve\n");
+    assert_eq!(set.get_kaji_mode().unwrap(), KajiMode::SmartApprove);
+    assert_eq!(mode_item(&set).detail, "smart_approve");
+}
+
+#[test]
+fn a_mode_in_the_environment_that_names_no_mode_runs_as_approve() {
+    let _env = env_lock::lock_env([("KAJI_MODE", Some("aprove"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+    assert_eq!(config.get_kaji_mode().unwrap(), KajiMode::Approve);
+    assert!(config.kaji_mode_problem().unwrap().contains("\"aprove\""));
+}
 
 fn team() -> TeamConfig {
     TeamConfig::parse(Path::new("/etc/kaji/team.yaml"), TEAM_FILE).unwrap()
