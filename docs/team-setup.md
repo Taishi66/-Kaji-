@@ -85,7 +85,11 @@ locked:
   KAJI_PROVIDER: litellm
   LITELLM_HOST: <GATEWAY_URL>            # e.g. https://llm-gateway.<your-domain>
   KAJI_CA_CERT_PATH: /etc/ssl/certs/<company-ca>.pem
-  KAJI_SHELL_SANDBOX: workspace          # 'off' or 'workspace'
+  # Lock the shell sandbox only after `kaji configure --check` reports
+  # `ok  Shell sandbox  workspace, available` on your machines: see
+  # "Shell sandbox prerequisites" below. Locked but unable to start, it
+  # refuses every shell command.
+  # KAJI_SHELL_SANDBOX: workspace
   never_allow:
     - shell(rm -rf *)
     - shell(git push --force *)
@@ -94,6 +98,7 @@ locked:
   connectors:
     gitlab:
       url: <GITLAB_URL>                  # e.g. https://gitlab.<your-domain>
+      required: true                     # no session until the developer's token is set
     redmine:
       url: <REDMINE_URL>
     sonarqube:
@@ -128,7 +133,7 @@ Check the file on the machine where it is installed:
 kaji configure --check --offline
 ```
 
-The first line reports the team file: `ok    Team file      /etc/kaji/team.yaml: 8 locked, 5 defaults` (one per top-level key),
+The first line reports the team file: `ok    Team file      /etc/kaji/team.yaml: 7 locked, 5 defaults` (one per top-level key; 8 locked once `KAJI_SHELL_SANDBOX` is uncommented),
 or `fail` with the key at fault.
 
 ## 5. Keys a team file accepts
@@ -148,7 +153,7 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_MODE` | `auto`, `approve`, `smart_approve` or `chat` |
 | `never_allow` | list of rules, `locked:` only, `tool` or `tool(argument)`; a trailing ` *` matches any argument that starts with the text before it. Examples: `shell(rm -rf *)`, `shell(git push --force *)`, `fetch` |
 | `KAJI_SHELL_SANDBOX` | `off` or `workspace`; the environment variable of the same name wins unless the key is locked |
-| `connectors` | `gitlab`, `redmine`, `sonarqube`, `okd`, each with `url` (https, or http on loopback only), `ca_cert_path`, and for `okd` `namespaces` |
+| `connectors` | `gitlab`, `redmine`, `sonarqube`, `okd`, each with `url` (https, or http on loopback only), `ca_cert_path`, `required` (`true` or `false`, see below), and for `okd` `namespaces` |
 | `KAJI_CA_CERT_PATH` | absolute path of a PEM file with the company CA |
 | `otel_exporter_otlp_endpoint` | `http://` or `https://` address of an OTLP/HTTP collector |
 | `otel_exporter_otlp_timeout` | milliseconds |
@@ -156,9 +161,62 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_TELEMETRY_TEAM` | 1 to 64 letters, digits, `-`, `_` or `.`; added to every exported metric as the label `kaji.team` and to traces and logs as the resource attribute `kaji.team` |
 | `extensions` | per extension: `enabled: true/false`, or a full extension entry without secrets |
 
-The workspace sandbox needs `/usr/bin/bwrap` (bubblewrap) on Linux and
-`/usr/bin/sandbox-exec` on macOS; `kaji configure --check` says whether it
-works on the machine.
+A connector whose `url` the team file sets is **optional** by default: the
+first run asks for its token with a "Skip for now" row, and
+`kaji configure --check` reports a missing token as `warn`. With
+`required: true` the token is **required**: the first run asks for it with no
+way to skip, `kaji configure --check` reports it missing as `fail`, and no
+session starts until it is set; kaji names the token and the command that
+stores it (`kaji configure secret set <NAME>`, value on stdin).
+
+### Shell sandbox prerequisites
+
+`KAJI_SHELL_SANDBOX: workspace` runs every shell command of the agent inside a
+sandbox limited to the project directory. When the sandbox cannot start, the
+command is refused with the cause; kaji never runs it outside the sandbox
+instead, and background processes are always refused under `workspace`. A
+team file that locks `workspace` on machines where the sandbox cannot start
+therefore leaves developers with no shell command at all. Run
+`kaji configure --check --offline` on one machine of each kind first: the
+`Shell sandbox` line must read `ok`.
+
+- **macOS** needs `/usr/bin/sandbox-exec` (part of macOS).
+- **Linux** needs bubblewrap at `/usr/bin/bwrap` and unprivileged user
+  namespaces.
+- **Ubuntu 24.04**: on the Ubuntu 24.04.5 host kaji was tested on
+  (bubblewrap 0.9.0, AppArmor 4.0.1), installing bubblewrap was not enough.
+  The sysctl `kernel.apparmor_restrict_unprivileged_userns` is `1` and no
+  AppArmor profile in `/etc/apparmor.d` names `bwrap`, so bubblewrap gets no
+  capability inside its user namespace and the check fails with
+  `Cause: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`, then
+  names the sysctl. Check the value with
+  `sysctl kernel.apparmor_restrict_unprivileged_userns` (reading it needs no
+  privilege).
+
+What an administrator can do on such a host. **Neither step was verified on
+the test host**; re-run `kaji configure --check --offline` afterwards:
+
+1. Give `/usr/bin/bwrap` an AppArmor profile that allows user namespaces,
+   modelled on Ubuntu's own `/etc/apparmor.d/lxc-usernsexec`. As root, write
+   `/etc/apparmor.d/bwrap`:
+
+   ```
+   abi <abi/4.0>,
+   include <tunables/global>
+
+   profile bwrap /usr/bin/bwrap flags=(unconfined) {
+     userns,
+     include if exists <local/bwrap>
+   }
+   ```
+
+   then load it with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. This
+   lets every user run bubblewrap with user namespaces, not only kaji.
+2. Or set `kernel.apparmor_restrict_unprivileged_userns=0`, which lifts the
+   restriction for every program on the host.
+
+Until one of them works, keep `KAJI_SHELL_SANDBOX: off` (or leave the key out)
+on those machines.
 
 ## 6. Silent rollout (no question asked)
 
@@ -190,8 +248,13 @@ The name of the provider key depends on the provider: `kaji configure secret lis
 prints the names kaji reads for the configured provider and connectors, each as
 `set` or `not set`.
 
-When the provider key and the team's provider and model are all present, the
-first `kaji` start goes straight to a session: no setup screen.
+When the provider key, the team's provider and model, and the token of every
+connector the team file sets are all present, the first `kaji` start goes
+straight to a session: no setup screen. A missing **required** item (the
+provider key when the provider needs one, a token with `required: true`) stops
+every `kaji` start, first or not, with the list of what is missing and the
+command that provides each one; without a terminal nothing is asked and kaji
+exits with code 1.
 
 ## 7. First run by the developer (interactive)
 
@@ -203,9 +266,12 @@ and what is still needed, then asks only for that:
 2. the token of each connector the team file set; when `GITLAB_TOKEN`,
    `REDMINE_API_KEY` or `SONARQUBE_TOKEN` is already in the environment, one
    keystroke imports it; each token is checked read-only (who it belongs to)
-   before it is saved.
+   before it is saved. An optional token has a "Skip for now" row; a
+   required one has none.
 
-Esc at any point leaves nothing saved.
+Esc or "Quit without saving anything" at any point leaves nothing saved and
+starts no session. When a required item is still missing, kaji then lists it
+with the command that provides it.
 
 ## 8. Commands for scripts
 
@@ -216,7 +282,7 @@ an unknown key or an invalid value, 3 for a key the team file locks. Add
 | Command | What it does |
 |---|---|
 | `kaji configure --check [--offline]` | one line per item (team file, provider, model, each connector, CA, shell sandbox, telemetry) with `ok`, `warn` or `fail` and the fix; `--offline` contacts nothing |
-| `kaji doctor` | the same report on a configured machine |
+| `kaji doctor` | the same report on a configured machine; an invalid team file is reported first, and exit code 1 when the team file is invalid, a check fails or kaji is not set up yet |
 | `kaji configure --print-effective` | every key, its value and its source; secrets as `set` or `not set` |
 | `kaji configure get <KEY>` | the effective value |
 | `kaji configure set <KEY> <VALUE>` | saves a non-secret setting in the developer's file, checked like the settings screen; lists as comma-separated values (`KAJI_RECOMMENDED_MODELS a,b`); connector fields as `connectors.gitlab.url` |

@@ -103,6 +103,10 @@ pub struct TelemetryStatus {
     /// `OTEL_SDK_DISABLED=true` turns every export off.
     pub disabled_by_env: bool,
     pub team: Option<String>,
+    /// The team file locks the content switch.
+    pub capture_locked: bool,
+    /// The team file locks the OTLP endpoint.
+    pub endpoint_locked: bool,
 }
 
 /// What the exporter will do, read the way it reads it. `env` is the
@@ -110,7 +114,13 @@ pub struct TelemetryStatus {
 pub fn telemetry_status(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> TelemetryStatus {
     let settings = kaji::telemetry_policy::TelemetrySettings::resolve(config, env);
     let from_env = |source| source == kaji::telemetry_policy::SettingSource::Environment;
+    let locked = |source| source == kaji::telemetry_policy::SettingSource::Locked;
     TelemetryStatus {
+        capture_locked: locked(settings.capture.source),
+        endpoint_locked: settings
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| locked(endpoint.source)),
         endpoint_from_env: settings
             .endpoint
             .as_ref()
@@ -132,21 +142,33 @@ fn from_env(text: String, env: bool) -> String {
     }
 }
 
-pub fn export_state(status: &TelemetryStatus) -> String {
-    match &status.endpoint {
-        _ if status.disabled_by_env => "off (OTEL_SDK_DISABLED)".to_string(),
-        Some(endpoint) => from_env(format!("on, {endpoint}"), status.endpoint_from_env),
-        None => "off".to_string(),
+fn locked_by_team(text: String, locked: bool) -> String {
+    if locked {
+        format!("{text} · locked by the team file")
+    } else {
+        text
     }
 }
 
-pub fn capture_state(status: &TelemetryStatus) -> String {
-    let state = if status.capture {
-        "on: prompts and replies are exported"
-    } else {
-        "off (default)"
+pub fn export_state(status: &TelemetryStatus) -> String {
+    let state = match &status.endpoint {
+        _ if status.disabled_by_env => "off (OTEL_SDK_DISABLED)".to_string(),
+        Some(endpoint) => from_env(format!("on, {endpoint}"), status.endpoint_from_env),
+        None => "off".to_string(),
     };
-    from_env(state.to_string(), status.capture_from_env)
+    locked_by_team(state, status.endpoint_locked)
+}
+
+pub fn capture_state(status: &TelemetryStatus) -> String {
+    let state = match (status.capture, status.capture_locked) {
+        (true, _) => "on: prompts and replies are exported",
+        (false, true) => "off",
+        (false, false) => "off (default)",
+    };
+    locked_by_team(
+        from_env(state.to_string(), status.capture_from_env),
+        status.capture_locked,
+    )
 }
 
 pub fn telemetry_summary(status: &TelemetryStatus) -> String {
@@ -157,9 +179,15 @@ pub fn telemetry_summary(status: &TelemetryStatus) -> String {
     } else {
         "no content"
     };
-    match &status.team {
+    let summary = match &status.team {
         Some(team) if exporting => format!("{export} · {capture} · team {team}"),
         _ => format!("{export} · {capture}"),
+    };
+    match (status.endpoint_locked, status.capture_locked) {
+        (true, true) => summary,
+        (true, false) => format!("{summary} · export locked"),
+        (false, true) => format!("{summary} · content locked"),
+        (false, false) => summary,
     }
 }
 
@@ -178,7 +206,7 @@ pub fn telemetry_screen(status: &TelemetryStatus, columns: usize) -> Screen<Tele
         TelemetryChoice::Endpoint,
         cell("OTLP export", &export_state(status)),
     )];
-    if status.endpoint.is_some() && !status.endpoint_from_env {
+    if status.endpoint.is_some() && !status.endpoint_from_env && !status.endpoint_locked {
         rows.push(row(
             TelemetryChoice::ExportOff,
             "Turn OTLP export off".to_string(),

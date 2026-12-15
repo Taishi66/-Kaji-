@@ -15,7 +15,19 @@ use kaji::providers::base::{ConfigKey, ProviderMetadata, ProviderType};
 use super::rows::{Detection, ProviderInfo, ProviderKind, Readiness};
 
 pub const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
-pub const DETECTION_BUDGET: Duration = Duration::from_millis(1500);
+pub const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DETECTION_BUDGET: Duration = Duration::from_millis(2500);
+
+/// The probe timeout for a server at `base_url`: short at the default local
+/// address, longer at an address the user or the team configured, which may
+/// be a tunnel or another host.
+pub fn probe_timeout(base_url: &str, default_url: &str) -> Duration {
+    if base_url == default_url {
+        LOCAL_PROBE_TIMEOUT
+    } else {
+        REMOTE_PROBE_TIMEOUT
+    }
+}
 pub const OLLAMA_DEFAULT_URL: &str = "http://localhost:11434";
 pub const LMSTUDIO_DEFAULT_URL: &str = "http://localhost:1234";
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -112,26 +124,56 @@ pub fn models_url(engine: &str, api_url: &str) -> Option<String> {
 }
 
 /// Model ids a new custom endpoint serves, if it answers within a few seconds.
+/// What an endpoint answered when asked for its models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointModels {
+    Listed(Vec<String>),
+    /// No list: no answer, an error other than a refused key, or an empty list.
+    Unlisted,
+    /// The endpoint refused the key (HTTP 401 or 403).
+    Rejected(u16),
+}
+
 pub async fn fetch_endpoint_models(
     engine: &str,
     api_url: &str,
     api_key: Option<&str>,
-) -> Option<Vec<String>> {
-    let url = models_url(engine, api_url)?;
-    let client = reqwest::Client::builder()
+) -> EndpointModels {
+    let Some(url) = models_url(engine, api_url) else {
+        return EndpointModels::Unlisted;
+    };
+    let Ok(client) = reqwest::Client::builder()
         .connect_timeout(ENDPOINT_TIMEOUT)
         .timeout(ENDPOINT_TIMEOUT)
         .build()
-        .ok()?;
+    else {
+        return EndpointModels::Unlisted;
+    };
     let mut request = client.get(&url);
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
     }
-    let response = request.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let Ok(response) = request.send().await else {
+        return EndpointModels::Unlisted;
+    };
+    let status = response.status();
+    if matches!(status.as_u16(), 401 | 403) {
+        return EndpointModels::Rejected(status.as_u16());
     }
-    let body: serde_json::Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
+    if !status.is_success() {
+        return EndpointModels::Unlisted;
+    }
+    let Ok(bytes) = response.bytes().await else {
+        return EndpointModels::Unlisted;
+    };
+    match model_ids(engine, &bytes) {
+        Some(models) if !models.is_empty() => EndpointModels::Listed(models),
+        _ => EndpointModels::Unlisted,
+    }
+}
+
+fn model_ids(engine: &str, body: &[u8]) -> Option<Vec<String>> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
     let (list, field) = match engine {
         "ollama_compatible" => (body.get("models")?, "name"),
         _ => (body.get("data")?, "id"),
@@ -270,8 +312,11 @@ pub async fn detect(
         .to_string();
     let probes = async {
         tokio::join!(
-            probe_ollama(&ollama_url, LOCAL_PROBE_TIMEOUT),
-            probe_openai_compatible(&lmstudio_url, LOCAL_PROBE_TIMEOUT)
+            probe_ollama(&ollama_url, probe_timeout(&ollama_url, OLLAMA_DEFAULT_URL)),
+            probe_openai_compatible(
+                &lmstudio_url,
+                probe_timeout(&lmstudio_url, LMSTUDIO_DEFAULT_URL)
+            )
         )
     };
     let (ollama, lmstudio) = tokio::time::timeout(DETECTION_BUDGET, probes)

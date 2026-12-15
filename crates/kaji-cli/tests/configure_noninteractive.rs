@@ -209,11 +209,11 @@ fn check_offline_reports_each_item_with_a_fix() {
 ok    Team file      <TEAM>: 3 locked, 5 defaults
 fail  Provider       OpenAI: OPENAI_API_KEY not set · fix: kaji configure secret set OPENAI_API_KEY (value on stdin)
 ok    Model          fixture-model, tool support not known
-fail  GitLab         http://<GITLAB>: no personal access token · fix: kaji configure secret set KAJI_GITLAB_TOKEN (value on stdin)
+warn  GitLab         http://<GITLAB>: no personal access token yet, optional for your team; GitLab stays unusable until one is set · fix: kaji configure secret set KAJI_GITLAB_TOKEN (value on stdin)
 ok    Company CA     system certificates only
 ok    Shell sandbox  off
 ok    Telemetry      OTLP export off
-2 failed, 0 warnings, 5 ok
+1 failed, 1 warning, 5 ok
 "
     );
     assert_eq!(output.status.code(), Some(1));
@@ -609,5 +609,86 @@ fn a_team_file_with_a_typo_stops_kaji_but_not_the_check() {
         stdout(&output).contains("kaji configure secret set OPENAI_API_KEY"),
         "{}",
         describe(&output)
+    );
+}
+
+#[test]
+fn doctor_and_info_name_an_invalid_team_file_before_anything_else() {
+    let machine = Machine::new(fake_server());
+    machine.save_provider_key();
+    std::fs::write(
+        &machine.team_file,
+        "defaults:\n  KAJI_MODLE: fixture-model\n",
+    )
+    .unwrap();
+    let team_file = machine.team_file.display().to_string();
+
+    let doctor = machine.run(&["doctor"]);
+    assert_eq!(doctor.status.code(), Some(1), "{}", describe(&doctor));
+    let text = stdout(&doctor);
+    let first_finding = text
+        .lines()
+        .find(|line| line.starts_with("fail") || line.starts_with("warn"))
+        .unwrap_or_default();
+    assert!(
+        first_finding.starts_with("fail  Team file")
+            && first_finding.contains(&team_file)
+            && first_finding.contains("unknown key `KAJI_MODLE`"),
+        "{}",
+        describe(&doctor)
+    );
+    assert!(!text.contains("pick a provider"), "{}", describe(&doctor));
+
+    let info = machine.run(&["info"]);
+    let text = stdout(&info);
+    assert!(
+        text.contains(&team_file) && text.contains("unknown key `KAJI_MODLE`"),
+        "{}",
+        describe(&info)
+    );
+}
+
+#[test]
+fn doctor_fails_on_a_machine_that_is_not_set_up() {
+    let machine = Machine::new(fake_server());
+    let doctor = machine
+        .command(&["doctor"])
+        .env_remove("KAJI_TEAM_CONFIG")
+        .env("OLLAMA_HOST", "127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert_eq!(doctor.status.code(), Some(1), "{}", describe(&doctor));
+    assert!(
+        stdout(&doctor).contains("kaji is not set up yet"),
+        "{}",
+        describe(&doctor)
+    );
+}
+
+#[cfg(feature = "otel")]
+#[test]
+fn with_the_content_switch_off_the_log_export_keeps_only_warnings_and_errors() {
+    let machine = Machine::new(fake_server());
+    let output = machine
+        .command(&["run", "-t", "hi"])
+        .env("OTEL_TRACES_EXPORTER", "console")
+        .env("OTEL_METRICS_EXPORTER", "console")
+        .env("OTEL_LOGS_EXPORTER", "console")
+        .env(
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+            "false",
+        )
+        .output()
+        .unwrap();
+    let exported = stdout(&output);
+    let severities: Vec<&str> = exported
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("SeverityText: "))
+        .collect();
+    assert!(
+        severities
+            .iter()
+            .all(|severity| *severity == "\"WARN\"" || *severity == "\"ERROR\""),
+        "{severities:?}\n{exported}"
     );
 }

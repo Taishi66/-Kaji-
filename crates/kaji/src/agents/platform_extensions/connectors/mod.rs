@@ -74,6 +74,9 @@ pub struct InstanceSettings {
     pub url: Option<String>,
     #[serde(default)]
     pub ca_cert_path: Option<PathBuf>,
+    /// Set by a team file: the developer must give a token before any session.
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -83,6 +86,9 @@ pub struct OkdSettings {
     pub url: Option<String>,
     #[serde(default)]
     pub ca_cert_path: Option<PathBuf>,
+    /// Set by a team file: the developer must give a token before any session.
+    #[serde(default)]
+    pub required: bool,
     /// Optional allow-list: any other namespace is refused before the network.
     #[serde(default)]
     pub namespaces: Vec<String>,

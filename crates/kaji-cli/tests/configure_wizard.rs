@@ -373,6 +373,8 @@ fn hub_fixture() -> HubStatus {
             capture_from_env: false,
             disabled_by_env: false,
             team: None,
+            capture_locked: false,
+            endpoint_locked: false,
         },
         network: NetworkStatus {
             ca_cert: None,
@@ -453,7 +455,11 @@ fn connector_fixture() -> Vec<ConnectorStatus> {
 
 #[test]
 fn connectors_screen_at_80_columns() {
-    let rendered = render_plain(&connectors::connectors_screen(&connector_fixture(), 80));
+    let rendered = render_plain(&connectors::connectors_screen(
+        &connector_fixture(),
+        80,
+        &[],
+    ));
     assert_eq!(
         rendered,
         "\
@@ -467,7 +473,11 @@ fn connectors_screen_at_80_columns() {
     );
     assert_eq!(
         rendered,
-        render_plain(&connectors::connectors_screen(&connector_fixture(), 60))
+        render_plain(&connectors::connectors_screen(
+            &connector_fixture(),
+            60,
+            &[]
+        ))
     );
 }
 
@@ -499,7 +509,7 @@ fn the_integrations_step_continues_by_default_and_shows_entered_connectors() {
 #[test]
 fn a_token_in_the_shell_is_offered_first_without_showing_it() {
     let env = |name: &str| (name == "GITLAB_TOKEN").then(|| "glpat-from-shell".to_string());
-    let screen = connectors::token_screen(ConnectorKind::GitLab, TokenStatus::Saved, &env);
+    let screen = connectors::token_screen(ConnectorKind::GitLab, TokenStatus::Saved, &env, false);
     assert_eq!(
         screen.default,
         TokenChoice::Import("GITLAB_TOKEN".to_string())
@@ -518,7 +528,8 @@ fn a_token_in_the_shell_is_offered_first_without_showing_it() {
 
 #[test]
 fn without_a_shell_token_pasting_is_the_default() {
-    let screen = connectors::token_screen(ConnectorKind::Okd, TokenStatus::NotSet, &|_| None);
+    let screen =
+        connectors::token_screen(ConnectorKind::Okd, TokenStatus::NotSet, &|_| None, false);
     assert_eq!(screen.default, TokenChoice::Paste);
 }
 

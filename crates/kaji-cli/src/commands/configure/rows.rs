@@ -765,6 +765,22 @@ impl ModelCatalog {
         self.models.iter().find(|model| model.id == id)
     }
 
+    /// The models a session can chat with: embedding models are left out.
+    fn chat_models(&self) -> impl Iterator<Item = &ModelFacts> {
+        self.models
+            .iter()
+            .filter(|model| !model.id.to_lowercase().contains("embed"))
+    }
+
+    /// A model kaji has a reason to recommend: in use, the provider's default
+    /// or fast model, or one it knows.
+    fn grounded(&self, id: &str) -> bool {
+        self.current_model.as_deref() == Some(id)
+            || self.default_model == id
+            || self.fast_model.as_deref() == Some(id)
+            || self.known_models.iter().any(|known| known == id)
+    }
+
     /// Current model, provider default, fast model, then the provider's known
     /// models that the endpoint serves; with none of those, the first models
     /// not known to lack tool support. At most five.
@@ -782,10 +798,13 @@ impl ModelCatalog {
             }
         }
         if picks.is_empty() {
-            picks = self
-                .models
-                .iter()
+            let (remote, on_machine): (Vec<&ModelFacts>, Vec<&ModelFacts>) = self
+                .chat_models()
                 .filter(|model| model.tools != Some(false))
+                .partition(|model| self.local && model.id.ends_with(":cloud"));
+            picks = on_machine
+                .into_iter()
+                .chain(remote)
                 .map(|model| model.id.clone())
                 .collect();
         }
@@ -806,7 +825,7 @@ impl ModelCatalog {
     fn badge(&self, id: &str) -> &'static str {
         if self.current_model.as_deref() == Some(id) {
             "in use"
-        } else if self.default_choice().as_deref() == Some(id) {
+        } else if self.default_choice().as_deref() == Some(id) && self.grounded(id) {
             "recommended"
         } else if self.fast_model.as_deref() == Some(id) {
             "fast"
@@ -817,7 +836,7 @@ impl ModelCatalog {
 
     pub fn vendors(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for model in &self.models {
+        for model in self.chat_models() {
             *counts.entry(model_vendor(&model.id)).or_default() += 1;
         }
         let mut vendors: Vec<(String, usize)> = counts.into_iter().collect();
@@ -898,7 +917,9 @@ fn model_label(catalog: &ModelCatalog, id: &str, columns: usize) -> String {
     };
     let badge = catalog.badge(id);
     if wide {
-        let price = if catalog.local {
+        let price = if catalog.local && id.ends_with(":cloud") {
+            "cloud".to_string()
+        } else if catalog.local {
             "local".to_string()
         } else {
             facts.and_then(|facts| facts.price).map_or_else(
@@ -951,12 +972,12 @@ fn manual_row() -> Row<ModelChoice> {
 pub fn model_screen(catalog: &ModelCatalog, columns: usize, visible: usize) -> Screen<ModelChoice> {
     let recommended = catalog.recommended();
     let mut ids = recommended.clone();
-    let short = catalog.models.len() <= SHORT_LIST_MAX;
+    let total = catalog.chat_models().count();
+    let short = total <= SHORT_LIST_MAX;
     if short {
         ids.extend(
             catalog
-                .models
-                .iter()
+                .chat_models()
                 .map(|model| model.id.clone())
                 .filter(|id| !recommended.contains(id)),
         );
@@ -965,7 +986,7 @@ pub fn model_screen(catalog: &ModelCatalog, columns: usize, visible: usize) -> S
     if !short {
         rows.push(Row::new(
             ModelChoice::ShowAll,
-            format!("Show all {} models…", catalog.models.len()),
+            format!("Show all {total} models…"),
         ));
     }
     rows.push(manual_row());
@@ -1010,8 +1031,7 @@ pub fn model_list_screen(
     visible: usize,
 ) -> Screen<ModelChoice> {
     let ids: Vec<String> = catalog
-        .models
-        .iter()
+        .chat_models()
         .map(|model| model.id.clone())
         .filter(|id| vendor.is_none_or(|vendor| model_vendor(id) == vendor))
         .collect();
@@ -1025,7 +1045,7 @@ pub fn model_list_screen(
     rows.push(manual_row());
     let prompt = match vendor {
         Some(vendor) => format!("{vendor} models"),
-        None => format!("All {} models", catalog.models.len()),
+        None => format!("All {} models", ids.len()),
     };
     Screen::new(prompt, rows, default, visible)
 }

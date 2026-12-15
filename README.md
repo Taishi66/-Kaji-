@@ -147,6 +147,38 @@ For all default features, use `just release-binary` or:
 cargo build --release -p kaji-cli --bin kaji
 ```
 
+The default features add embedded local inference (`local-inference`), which
+compiles llama.cpp and needs clang on the build machine (see below). To add it to
+a lean build, append `local-inference` to the feature list. Team setups that use
+connectors ([team setup](docs/team-setup.md)) need `connectors` in the list too:
+`--features tui,rustls-tls,system-keyring,update,connectors`.
+
+### Build prerequisites
+
+`source bin/activate-hermit` provides Rust (rustup 1.28.2, toolchain from
+`rust-toolchain.toml`), `just` 1.40.0, `cmake` 4.2.3 and `protoc` 31.1. The system
+packages below are what is established for each build; "not verified" means
+nobody built it that way for this document.
+
+- **Lean, Ubuntu 24.04 x86_64** (`just release-lean`, also with `connectors` and
+  `otel`): built on Ubuntu 24.04.5 on 2026-12-15 with `build-essential`,
+  `libssl-dev`, `libxcb1-dev` and `pkg-config` installed, and without
+  `libdbus-1-dev`, `cmake`, `protobuf-compiler` or clang. The CI job
+  `terminal-platforms.yml` (`ubuntu-24.04`) installs
+  `libdbus-1-dev libxcb1-dev bubblewrap` before the same lean build.
+- **Default, Ubuntu 24.04** (`just release-binary`): bindgen needs libclang and
+  clang's own headers. With only `libclang1-18` installed, the build stops at
+  `ggml.h:211:10: fatal error: 'stdbool.h' file not found`. On Ubuntu 24.04 these
+  headers are in `libclang-common-18-dev`, which `clang` pulls in through
+  `clang-18` (apt metadata). Not verified: that installing `clang` is enough to
+  finish the build. The release container job (`build-cli-linux.yml`, AlmaLinux)
+  installs `clang` and `cmake` for it.
+- **macOS, lean and default**: CI builds the lean set on `macos-15` and
+  `macos-15-intel` (`terminal-platforms.yml`) and the default set on
+  `macos-latest` and `macos-15-intel` (`bundle-macos.yml`), with no package step.
+  Not verified: which preinstalled runner tools (for example the Xcode command
+  line tools) these builds rely on.
+
 The full binary is in `target/release/kaji`. Build variants select optional
 components; they do not change your saved sessions or configuration. A local
 Apple M2 baseline measured about 136 MiB for lean and 266 MiB for full. Idle RAM

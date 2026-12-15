@@ -401,7 +401,10 @@ pub fn parse_base_url(kind: &str, raw: &str) -> Result<Url> {
     match url.scheme() {
         "https" => {}
         "http" if loopback => {}
-        other => bail!("connectors.{kind}.url must use https (got {other})"),
+        other => bail!(
+            "connectors.{kind}.url must use https (got {other}); http is accepted only for \
+             this machine: localhost, 127.0.0.1 or ::1"
+        ),
     }
     if !url.username().is_empty() || url.password().is_some() {
         bail!("connectors.{kind}.url must not carry credentials; use the secret store");

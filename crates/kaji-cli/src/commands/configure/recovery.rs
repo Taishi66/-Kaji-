@@ -26,6 +26,7 @@ pub struct SecretTransaction<'a> {
     config_file: PathBuf,
     config_before: Option<Vec<u8>>,
     created_files: Vec<PathBuf>,
+    created_secrets: Vec<String>,
     committed: bool,
 }
 
@@ -39,6 +40,7 @@ impl<'a> SecretTransaction<'a> {
             config_file,
             config_before,
             created_files: Vec::new(),
+            created_secrets: Vec::new(),
             committed: false,
         }
     }
@@ -81,9 +83,15 @@ impl<'a> SecretTransaction<'a> {
     /// go away on rollback.
     pub fn created_provider(&mut self, definition: PathBuf, secret: &str) {
         self.created_files.push(definition);
+        self.created_secrets.push(secret.to_string());
         if !self.previous.iter().any(|(name, _)| name == secret) {
             self.previous.push((secret.to_string(), None));
         }
+    }
+
+    /// The secret was typed while creating a provider in this setup.
+    pub fn created_secret(&self, secret: &str) -> bool {
+        self.created_secrets.iter().any(|name| name == secret)
     }
 
     pub fn touched_keys(&self) -> Vec<&str> {
@@ -291,6 +299,18 @@ pub fn recovery_screen(
         default,
         max_rows: None,
     }
+}
+
+/// The recovery screen when the team file sets the provider: changing it is
+/// not offered.
+pub fn fixed_provider(mut screen: Screen<Recovery>) -> Screen<Recovery> {
+    screen
+        .rows
+        .retain(|row| row.value != Recovery::ChooseAnotherProvider);
+    if screen.default == Recovery::ChooseAnotherProvider {
+        screen.default = Recovery::TryAgain;
+    }
+    screen
 }
 
 #[cfg(test)]

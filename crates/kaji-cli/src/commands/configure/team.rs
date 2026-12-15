@@ -186,6 +186,7 @@ pub fn missing_items(
     preset: &TeamPreset,
     provider: Option<&(String, Vec<String>)>,
     tokens: &[ConnectorKind],
+    required: &[ConnectorKind],
 ) -> Vec<String> {
     let mut items = Vec::new();
     match provider {
@@ -199,14 +200,38 @@ pub fn missing_items(
         items.push("Permission mode: choose one".to_string());
     }
     items.extend(tokens.iter().map(|kind| {
-        format!(
+        let item = format!(
             "{} {} ({})",
             kind.label(),
             kind.token_name(),
             kind.secret_key()
-        )
+        );
+        if required.contains(kind) {
+            item
+        } else {
+            format!("{item}, optional")
+        }
     }));
     items
+}
+
+/// Connectors whose address the team file sets with `required: true`: no
+/// session starts until the developer gives their token.
+pub fn required_connectors(team: &TeamConfig) -> Vec<ConnectorKind> {
+    let Some((section, _)) = team.value("connectors") else {
+        return Vec::new();
+    };
+    TeamPreset::from_team(team)
+        .connectors
+        .into_iter()
+        .filter(|kind| {
+            section
+                .get(kind.config_name())
+                .and_then(|entry| entry.get("required"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 pub fn summary_title(team: &TeamConfig) -> String {
@@ -288,8 +313,9 @@ impl HubLocks {
 
     /// Why a setting cannot be changed here.
     pub fn reason(&self, what: &str) -> String {
+        let verb = if what.contains(" and ") { "are" } else { "is" };
         format!(
-            "{what} is locked by the team file {}; ask your administrator to change it",
+            "{what} {verb} locked by the team file {}; ask your administrator to change it",
             self.team_file.as_deref().unwrap_or("")
         )
     }

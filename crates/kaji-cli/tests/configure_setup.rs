@@ -21,7 +21,7 @@ use kaji_cli::commands::configure::rows::{
     Suggestion, ValueChoice, MANUAL_MODEL_LABEL, RECOMMENDED_PROVIDERS,
 };
 use kaji_cli::commands::configure::{
-    first_run_gate, key_suggestions, load_inventory, setup_complete, FirstRun,
+    first_run_gate, key_suggestions, load_inventory, setup_complete, FirstRun, SetupEnd,
 };
 use kaji_cli::commands::doctor::{not_set_up_report, SetupFacts};
 
@@ -658,7 +658,7 @@ async fn a_successful_first_run_continues_into_the_session() {
 
     let gate = first_run_gate(&config, || async {
         kaji::config::set_active_provider(&config, "ollama", "qwen3:8b")?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started)
     })
     .await
     .unwrap();
@@ -671,9 +671,11 @@ async fn a_successful_first_run_continues_into_the_session() {
 async fn an_unfinished_first_run_stops_before_the_session() {
     let (_dir, config) = file_config();
 
-    let gate = first_run_gate(&config, || async { Ok::<(), anyhow::Error>(()) })
-        .await
-        .unwrap();
+    let gate = first_run_gate(&config, || async {
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Abandoned)
+    })
+    .await
+    .unwrap();
 
     assert_eq!(gate, FirstRun::Stop);
 }
@@ -686,7 +688,7 @@ async fn an_existing_configuration_skips_setup() {
     let mut setup_ran = false;
     let gate = first_run_gate(&config, || {
         setup_ran = true;
-        async { Ok::<(), anyhow::Error>(()) }
+        async { Ok::<SetupEnd, anyhow::Error>(SetupEnd::Started) }
     })
     .await
     .unwrap();
@@ -776,4 +778,124 @@ fn custom_endpoints_list_models_from_the_usual_paths() {
         Some("http://localhost:11434/api/tags".to_string())
     );
     assert_eq!(models_url("anthropic_compatible", "https://x"), None);
+}
+
+/// Serves one HTTP response with `status` and `body`, after `delay`.
+fn serve_status_once(status: &'static str, body: &'static str, delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            std::thread::sleep(delay);
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn an_endpoint_that_rejects_the_key_is_told_apart_from_one_without_a_list() {
+    use kaji_cli::commands::configure::detect::{fetch_endpoint_models, EndpointModels};
+    let url = serve_status_once(
+        "401 Unauthorized",
+        r#"{"error":"Incorrect API key provided"}"#,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        fetch_endpoint_models("openai_compatible", &format!("{url}/v1"), Some("wrong")).await,
+        EndpointModels::Rejected(401)
+    );
+    let url = serve_status_once("404 Not Found", "{}", Duration::ZERO);
+    assert_eq!(
+        fetch_endpoint_models("openai_compatible", &format!("{url}/v1"), None).await,
+        EndpointModels::Unlisted
+    );
+    let url = serve_once(r#"{"data":[{"id":"m1"}]}"#);
+    assert_eq!(
+        fetch_endpoint_models("openai_compatible", &format!("{url}/v1"), None).await,
+        EndpointModels::Listed(vec!["m1".to_string()])
+    );
+}
+
+#[test]
+fn ollama_without_a_known_model_recommends_nothing_and_hides_embedding_models() {
+    let catalog = ModelCatalog {
+        default_model: "qwen3".to_string(),
+        fast_model: None,
+        known_models: Vec::new(),
+        current_model: None,
+        local: true,
+        models: [
+            "deepseek-v4-flash:cloud",
+            "glm-5.2:cloud",
+            "nomic-embed-text:v1.5",
+            "qwen3.5:4b",
+        ]
+        .map(ModelFacts::bare)
+        .to_vec(),
+    };
+    let text = render_plain(&model_screen(&catalog, 80, VISIBLE));
+    assert!(!text.contains("recommended"), "{text}");
+    assert!(!text.contains("nomic-embed-text"), "{text}");
+    let row = |id: &str| {
+        text.lines()
+            .find(|line| line.contains(id))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(
+        row("glm-5.2:cloud").contains("cloud ") && !row("glm-5.2:cloud").contains("local"),
+        "{text}"
+    );
+    assert!(row("qwen3.5:4b").contains("local"), "{text}");
+}
+
+#[test]
+fn a_value_taken_from_the_environment_is_not_announced_as_saved() {
+    let note = kaji_cli::commands::configure::env_value_note("OLLAMA_HOST");
+    assert!(!note.starts_with("Saved"), "{note}");
+    assert!(note.contains("OLLAMA_HOST"), "{note}");
+    assert!(note.contains("when you confirm"), "{note}");
+}
+
+#[tokio::test]
+async fn a_configured_server_over_a_slow_link_is_still_detected() {
+    use kaji_cli::commands::configure::detect::{probe_timeout, OLLAMA_DEFAULT_URL};
+    let url = serve_status_once("200 OK", OLLAMA_TAGS, Duration::from_millis(900));
+    assert!(
+        probe_ollama(&url, probe_timeout(&url, OLLAMA_DEFAULT_URL))
+            .await
+            .is_some(),
+        "a server answering in 0.9 s at a configured address"
+    );
+    assert_eq!(
+        probe_timeout(OLLAMA_DEFAULT_URL, OLLAMA_DEFAULT_URL),
+        Duration::from_millis(400)
+    );
+}
+
+#[tokio::test]
+async fn the_detection_line_in_team_mode_names_the_team_provider() {
+    use kaji_cli::commands::configure::detection_summary;
+    let inventory = load_inventory().await;
+    let line = detection_summary(&inventory, &Detection::default(), Some("ollama"));
+    assert!(!line.contains("pick a provider"), "{line}");
+    assert!(line.contains("Ollama"), "{line}");
+    let line = detection_summary(&inventory, &Detection::default(), None);
+    assert!(line.contains("pick a provider"), "{line}");
+}
+
+#[test]
+fn a_custom_endpoint_created_in_this_setup_is_known_to_the_transaction() {
+    let (dir, config) = file_config();
+    let mut txn = SecretTransaction::new(&config);
+    txn.created_provider(dir.path().join("custom_x.json"), "CUSTOM_X_API_KEY");
+    assert!(txn.created_secret("CUSTOM_X_API_KEY"));
+    assert!(!txn.created_secret("OPENAI_API_KEY"));
 }

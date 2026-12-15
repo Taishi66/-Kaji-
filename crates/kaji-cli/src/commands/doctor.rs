@@ -13,6 +13,13 @@ use crate::session::SessionBuilderConfig;
 
 pub async fn handle_doctor() -> Result<()> {
     let config = Config::global();
+    if config.team_error().is_some() {
+        let report = run_check(config, CheckOptions { offline: true }).await;
+        println!("kaji doctor: {}\n", config.path());
+        println!("{}", report.render_text());
+        println!("\n{BROKEN_TEAM_FILE}");
+        std::process::exit(1);
+    }
     if !setup_complete(config) {
         let inventory: ProviderInventory = load_inventory().await;
         let detection = detect_providers(config, &inventory).await;
@@ -26,7 +33,7 @@ pub async fn handle_doctor() -> Result<()> {
             "{}",
             not_set_up_report(&facts, &detection, &inventory.infos)
         );
-        return Ok(());
+        std::process::exit(1);
     }
 
     let report = run_check(config, CheckOptions::default()).await;
@@ -49,6 +56,9 @@ pub async fn handle_doctor() -> Result<()> {
 
     session.interactive(Some("/doctor".to_string())).await
 }
+
+const BROKEN_TEAM_FILE: &str = "kaji does not start while the team file cannot be applied. \
+Correct the file named above, or ask your administrator; the other lines are checked without it.";
 
 pub struct SetupFacts {
     pub config_path: String,

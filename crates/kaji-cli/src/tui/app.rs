@@ -3697,10 +3697,21 @@ impl App {
         self.spec_panel_forced = Some(!self.spec_panel_visible());
     }
 
+    /// The tool's clock restarts here: the time the user spent on the
+    /// dialog is not the tool's.
     pub fn take_tool_approval(&mut self) -> Option<ToolApprovalRequest> {
         self.approval_detail = None;
         self.approval_ui = approval::ApprovalUi::default();
-        self.tool_approval.take()
+        let approval = self.tool_approval.take()?;
+        if let Some(tool) = self
+            .pending_tools
+            .get(&approval.id)
+            .and_then(|idx| self.chat.get_mut(*idx))
+            .and_then(|line| line.tool.as_mut())
+        {
+            tool.started = Instant::now();
+        }
+        Some(approval)
     }
 
     /// Opens the approval dialog on `request`. The call's text is built here,
@@ -3800,10 +3811,12 @@ impl App {
     }
 
     pub fn running_tool(&self) -> Option<RunningTool> {
+        let awaiting_approval = self.tool_approval.as_ref().map(|request| &request.id);
         let running: Vec<&ToolLineState> = self
             .pending_tools
-            .values()
-            .filter_map(|idx| self.chat.get(*idx)?.tool.as_ref())
+            .iter()
+            .filter(|(id, _)| Some(*id) != awaiting_approval)
+            .filter_map(|(_, idx)| self.chat.get(*idx)?.tool.as_ref())
             .collect();
         let oldest = running.iter().min_by_key(|tool| tool.started)?;
         Some(RunningTool {

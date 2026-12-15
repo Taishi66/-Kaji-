@@ -17,6 +17,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
+/// Writes the secrets to `path`, or removes the file when none is left, so a
+/// cancelled setup leaves no empty secrets file behind.
+fn store_secrets_file(path: &Path, values: &HashMap<String, Value>) -> Result<(), ConfigError> {
+    if values.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    write_secrets_file(path, &serde_yaml::to_string(values)?)?;
+    Ok(())
+}
+
 fn write_secrets_file(path: &Path, content: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -1123,10 +1136,7 @@ impl Config {
                     Err(e) => return Err(e),
                 }
             }
-            SecretStorage::File { path } => {
-                let yaml_value = serde_yaml::to_string(values)?;
-                write_secrets_file(path, &yaml_value)?;
-            }
+            SecretStorage::File { path } => store_secrets_file(path, values)?,
         }
 
         self.invalidate_secrets_cache();
@@ -1244,11 +1254,10 @@ impl Config {
     /// Write secrets to file storage (used for fallback)
     #[cfg(feature = "system-keyring")]
     fn write_secrets_to_file(&self, values: &HashMap<String, Value>) -> Result<(), ConfigError> {
-        std::fs::create_dir_all(Paths::config_dir())?;
-        let path = Self::secrets_file_path();
-        let yaml_value = serde_yaml::to_string(values)?;
-        write_secrets_file(&path, &yaml_value)?;
-        Ok(())
+        if !values.is_empty() {
+            std::fs::create_dir_all(Paths::config_dir())?;
+        }
+        store_secrets_file(&Self::secrets_file_path(), values)
     }
 
     pub fn invalidate_secrets_cache(&self) {
@@ -2985,5 +2994,19 @@ extensions:
             Some(ThinkingEffort::High)
         );
         assert_eq!(Config::legacy_gemini3_thinking_effort("auto"), None);
+    }
+
+    #[test]
+    fn removing_the_last_secret_leaves_no_secrets_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets.yaml");
+        let config =
+            Config::new_with_file_secrets(dir.path().join("config.yaml"), &secrets).unwrap();
+        config
+            .set_secret("SOME_API_KEY", &"value".to_string())
+            .unwrap();
+        assert!(secrets.exists());
+        config.delete_secret("SOME_API_KEY").unwrap();
+        assert!(!secrets.exists(), "{:?}", std::fs::read_to_string(&secrets));
     }
 }
