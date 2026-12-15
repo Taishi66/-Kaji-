@@ -518,6 +518,24 @@ async fn record_llm_failure(
     record.record_llm_error(turn_seq, call_idx, error).await;
 }
 
+/// How long a cancelled inference may still take to deliver its usage.
+pub(crate) const USAGE_AFTER_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The usage carried by the next chunk of an inference cancelled mid-stream,
+/// if that chunk arrives within [`USAGE_AFTER_CANCEL_WAIT`]. A cancel aimed at
+/// a requested tool lands while the stream is still open, and the inference
+/// that requested the tool was paid for. Both agent loops count it this way.
+pub(crate) async fn usage_after_cancel<S, E>(stream: &mut S) -> Option<ProviderUsage>
+where
+    S: futures::Stream<Item = std::result::Result<(Option<Message>, Option<ProviderUsage>), E>>
+        + Unpin,
+{
+    match tokio::time::timeout(USAGE_AFTER_CANCEL_WAIT, stream.next()).await {
+        Ok(Some(Ok((_, usage)))) => usage,
+        _ => None,
+    }
+}
+
 #[tracing::instrument(
     skip(
         provider,

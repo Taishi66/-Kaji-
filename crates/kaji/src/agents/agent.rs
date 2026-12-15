@@ -3591,11 +3591,28 @@ impl Agent {
                 // reasoning without hiding final-only non-streaming thoughts.
                 let mut surfaced_thinking_in_turn = false;
 
-                while let Some(next) = stream.next().await {
-                    if is_token_cancelled(&cancel_token) || exit_chat {
-                        // A tool runs while the stream is still open, so the
-                        // usage chunk that follows it is read after a cancel:
-                        // the inference was paid for and is still counted.
+                loop {
+                    let next = match &cancel_token {
+                        Some(token) => tokio::select! {
+                            biased;
+                            _ = token.cancelled() => None,
+                            next = stream.next() => Some(next),
+                        },
+                        None => Some(stream.next().await),
+                    };
+                    let next = match next {
+                        Some(Some(next)) => next,
+                        Some(None) => break,
+                        None => {
+                            if let Some(usage) = crate::agents::reply_parts::usage_after_cancel(&mut stream).await {
+                                let enriched = self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &usage, None).await?;
+                                yield AgentEvent::Usage(enriched.clone());
+                                turn_total_usage += enriched.usage;
+                            }
+                            break;
+                        }
+                    };
+                    if exit_chat {
                         if let Ok((_, Some(usage))) = &next {
                             let enriched = self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), usage, None).await?;
                             yield AgentEvent::Usage(enriched.clone());

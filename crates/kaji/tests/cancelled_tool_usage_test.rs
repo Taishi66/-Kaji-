@@ -17,14 +17,22 @@ use kaji_providers::errors::ProviderError;
 use kaji_providers::model::ModelConfig;
 use rmcp::model::{CallToolRequestParams, Tool};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const INPUT_TOKENS: i32 = 10_993;
 const OUTPUT_TOKENS: i32 = 44;
 
+#[derive(Clone, Copy)]
+enum UsageTiming {
+    Immediate,
+    After(Duration),
+    Never,
+}
+
 /// Streams a tool call, then the usage of that inference in a final chunk,
 /// the way OpenAI-compatible providers report it.
-struct ToolCallingProvider;
+struct ToolCallingProvider(UsageTiming);
 
 #[async_trait]
 impl Provider for ToolCallingProvider {
@@ -45,14 +53,25 @@ impl Provider for ToolCallingProvider {
             "mock-model".to_string(),
             Usage::new(Some(INPUT_TOKENS), Some(OUTPUT_TOKENS), None),
         );
-        Ok(Box::pin(futures::stream::iter([
-            Ok((Some(call), None)),
-            Ok((None, Some(usage))),
-        ])))
+        let timing = self.0;
+        let usage = futures::stream::once(async move {
+            match timing {
+                UsageTiming::Immediate => {}
+                UsageTiming::After(delay) => tokio::time::sleep(delay).await,
+                UsageTiming::Never => futures::future::pending::<()>().await,
+            }
+            Ok((None, Some(usage)))
+        });
+        Ok(Box::pin(
+            futures::stream::iter([Ok((Some(call), None))]).chain(usage),
+        ))
     }
 }
 
-async fn input_tokens_after_cancelling_the_tool(state_machine: Option<&str>) -> Option<i32> {
+async fn input_tokens_after_cancelling_the_tool(
+    state_machine: Option<&str>,
+    timing: UsageTiming,
+) -> Option<i32> {
     let tmp = tempfile::tempdir().unwrap();
     let _guard = env_lock::lock_env([
         ("KAJI_PATH_ROOT", Some(tmp.path().to_str().unwrap())),
@@ -83,7 +102,7 @@ async fn input_tokens_after_cancelling_the_tool(state_machine: Option<&str>) -> 
         .unwrap();
     agent
         .update_provider(
-            Arc::new(ToolCallingProvider),
+            Arc::new(ToolCallingProvider(timing)),
             ModelConfig::new("mock-model"),
             &session.id,
         )
@@ -127,14 +146,33 @@ async fn input_tokens_after_cancelling_the_tool(state_machine: Option<&str>) -> 
 
 #[tokio::test]
 async fn both_agent_loops_count_the_inference_before_a_cancelled_tool() {
-    assert_eq!(
-        input_tokens_after_cancelling_the_tool(None).await,
-        Some(INPUT_TOKENS),
-        "legacy loop"
-    );
-    assert_eq!(
-        input_tokens_after_cancelling_the_tool(Some("1")).await,
-        Some(INPUT_TOKENS),
-        "state machine"
-    );
+    for timing in [
+        UsageTiming::Immediate,
+        UsageTiming::After(Duration::from_millis(200)),
+    ] {
+        assert_eq!(
+            input_tokens_after_cancelling_the_tool(None, timing).await,
+            Some(INPUT_TOKENS),
+            "legacy loop"
+        );
+        assert_eq!(
+            input_tokens_after_cancelling_the_tool(Some("1"), timing).await,
+            Some(INPUT_TOKENS),
+            "state machine"
+        );
+    }
+}
+
+/// A cancel does not wait on a usage chunk that never comes.
+#[tokio::test]
+async fn both_agent_loops_bound_the_wait_for_a_usage_that_never_comes() {
+    for state_machine in [None, Some("1")] {
+        let started = std::time::Instant::now();
+        input_tokens_after_cancelling_the_tool(state_machine, UsageTiming::Never).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{state_machine:?} waited {:?}",
+            started.elapsed()
+        );
+    }
 }

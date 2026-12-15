@@ -20,7 +20,7 @@ use crate::session::Session;
 use crate::tool_inspection::ToolInspectionManager;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use kaji_providers::errors::ProviderError;
 use kaji_providers::model::ModelConfig;
 use tokio::sync::Mutex;
@@ -648,10 +648,9 @@ impl Inference for InferenceRunner<'_> {
                 tokio::select! {
                     biased;
                     _ = emit.cancelled() => {
-                        // A cancel aimed at the requested tool lands while the stream is
-                        // still open: the usage chunk that follows the call may already be
-                        // in, and that inference was paid for.
-                        if let Some(Some(Ok((_, Some(usage))))) = stream.next().now_or_never() {
+                        if let Some(usage) =
+                            crate::agents::reply_parts::usage_after_cancel(&mut stream).await
+                        {
                             record_chat_usage(&tracing::Span::current(), &usage);
                             usage_effects.push(StateEffect::RecordUsage(usage));
                         }
