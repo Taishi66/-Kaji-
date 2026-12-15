@@ -1520,3 +1520,54 @@ pub async fn run_shell_terminal_true<C: Connection>() {
     terminal.assert_called();
     expected_session_id.assert_matches(&session.session_id().0);
 }
+
+/// Under `KAJI_SHELL_SANDBOX=workspace` the shell never runs in the client's
+/// terminal, which is outside the sandbox, even when the client offers one.
+pub async fn run_shell_terminal_workspace_sandbox<C: Connection>() {
+    let expected_session_id = C::expected_session_id();
+    let prompt = format!("Run the command echo {SHELL_TEST_CONTENT} and output only its result.");
+    let openai = OpenAiFixture::new(
+        vec![
+            (
+                prompt.clone(),
+                include_str!("../acp_test_data/openai_shell_tool_call.txt"),
+            ),
+            (
+                SHELL_TEST_CONTENT.into(),
+                include_str!("../acp_test_data/openai_shell_tool_result.txt"),
+            ),
+        ],
+        expected_session_id.clone(),
+    )
+    .await;
+
+    let tid = String::from("term-1");
+    let terminal = TerminalFixture::new(vec![
+        TerminalCall::Create(format!("echo {SHELL_TEST_CONTENT}"), tid.clone()),
+        TerminalCall::WaitForExit(tid.clone(), 0),
+        TerminalCall::Output(tid.clone(), format!("{SHELL_TEST_CONTENT}\n"), 0),
+        TerminalCall::Release(tid),
+    ]);
+    let config = TestConnectionConfig {
+        builtins: vec!["developer".to_string()],
+        terminal: Some(terminal.clone()),
+        cwd: Some(tempfile::tempdir().unwrap()),
+        ..Default::default()
+    };
+    let mut conn = C::new(config, openai).await;
+    let SessionData { mut session, .. } = conn.new_session().await.unwrap();
+    expected_session_id.set(&session.session_id().0);
+
+    session
+        .prompt(&prompt, PermissionDecision::AllowOnce)
+        .await
+        .unwrap();
+    assert!(
+        !session
+            .notifications()
+            .contains(&Notification::ToolCallContent("terminal".into())),
+        "the shell ran in the client terminal: {:?}",
+        session.notifications()
+    );
+    terminal.assert_not_called();
+}

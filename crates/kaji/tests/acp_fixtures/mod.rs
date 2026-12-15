@@ -672,6 +672,17 @@ impl TerminalFixture {
             "terminal fixture has unconsumed calls: {queue:?}"
         );
     }
+
+    #[allow(dead_code)]
+    pub fn assert_not_called(&self) {
+        let errors = self.errors.lock().unwrap();
+        assert!(errors.is_empty(), "terminal fixture errors: {errors:?}");
+        let queue = self.queue.lock().unwrap();
+        assert!(
+            matches!(queue.front(), Some(TerminalCall::Create(..))),
+            "the client terminal was used: {queue:?}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
