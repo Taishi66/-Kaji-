@@ -1,13 +1,15 @@
-//! Lines of mission control for a given width and height. Pure: the scene in,
-//! styled lines out, one per screen row, none wider than the screen.
+//! Mission control for a given width and height: the shared frame (title on
+//! top, keys in the bottom border), and inside it lines built from the scene,
+//! one per row, none wider than the frame.
 
-use super::{duration, money, scene, selection, Detail, Item, Need, Row, Scene};
+use super::{duration, money, scene, selection, Detail, Enter, Item, Need, Row, Scene};
 use crate::tui::app::App;
+use crate::tui::chrome::{self, Hint};
 use crate::tui::{gitstatus, statusbar, theme};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use std::time::Instant;
 
@@ -25,60 +27,83 @@ const MIN_TEXT_CELLS: usize = 6;
 const DETAIL_LABEL_CELLS: usize = 10;
 /// Fewest detail rows worth a section of their own under the list.
 const MIN_DETAIL_ROWS: usize = 3;
+/// Under this the frame, the summary and one row do not fit: the view says
+/// so rather than hiding while it keeps the keyboard.
+pub const MIN_WIDTH: u16 = 30;
+pub const MIN_HEIGHT: u16 = 5;
 
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, area);
     let scene = scene(app, Instant::now());
     let selected = selection(app, &scene);
+    render(frame, &scene, selected, area);
+}
+
+pub fn render(frame: &mut Frame, scene: &Scene, selected: usize, area: Rect) {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        chrome::draw_too_small(frame, "mission control");
+        return;
+    }
+    let inner = chrome::draw_frame(frame, block(scene, selected, area.width), area);
     frame.render_widget(
-        Paragraph::new(screen_lines(&scene, selected, area.width, area.height)),
-        area,
+        Paragraph::new(screen_lines(scene, selected, inner.width, inner.height)),
+        inner,
     );
 }
 
-/// Exactly `height` lines, none wider than `width` cells.
+/// The shared frame: the title on top, the keys the selected row answers in
+/// the bottom border, or the pending question in their place.
+pub fn block(scene: &Scene, selected: usize, width: u16) -> Block<'static> {
+    let room = usize::from(width.saturating_sub(4));
+    let title = title_text(scene, room);
+    let block = match &scene.confirm {
+        Some(question) => chrome::titled_block(
+            &title,
+            Line::from(Span::styled(
+                format!(" {} ", fit(question, room)),
+                theme::accent(),
+            )),
+            width,
+        ),
+        None => chrome::frame_block(&title, &footer_hints(scene, selected), width),
+    };
+    if scene.ascii {
+        block.border_set(chrome::ASCII_BORDER)
+    } else {
+        block
+    }
+}
+
+/// The inside of the frame: exactly `height` lines, none wider than `width`.
 pub fn screen_lines(scene: &Scene, selected: usize, width: u16, height: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let height = usize::from(height);
     if height == 0 {
         return Vec::new();
     }
-    let footer = Line::from(Span::styled(
-        fit(&footer_text(scene, selected, width), width),
-        theme::dim(),
-    ));
-    if height == 1 {
-        return vec![footer];
-    }
     let mut lines = vec![Line::from(Span::styled(
-        fit(&title_text(scene, width), width),
-        theme::title(),
-    ))];
-    if height == 2 {
-        lines.push(footer);
-        return lines;
-    }
-    lines.push(Line::from(Span::styled(
         fit(
             &format!(" {}", summary_text(scene, width.saturating_sub(1))),
             width,
         ),
         theme::text(),
-    )));
-    let notice = scene.notice.as_ref().filter(|_| height > 4).map(|notice| {
+    ))];
+    if height == 1 {
+        return lines;
+    }
+    let notice = scene.notice.as_ref().filter(|_| height > 2).map(|notice| {
         Line::from(Span::styled(
             fit(&format!(" {notice}"), width),
             theme::accent(),
         ))
     });
-    let body_rows = height - 3 - usize::from(notice.is_some());
+    let body_rows = height - 1 - usize::from(notice.is_some());
     if width >= WIDE {
         lines.extend(wide_body(scene, selected, width, body_rows));
     } else {
         lines.extend(narrow_body(scene, selected, width, body_rows));
     }
     lines.extend(notice);
-    lines.push(footer);
     lines
 }
 
@@ -107,10 +132,14 @@ fn rule_char(scene: &Scene) -> &'static str {
 }
 
 fn marker(scene: &Scene, selected: bool) -> &'static str {
-    match (selected, scene.ascii) {
-        (false, _) => "  ",
-        (true, false) => "▸ ",
-        (true, true) => "> ",
+    chrome::glyph_marker(selected, scene.ascii)
+}
+
+fn column_rule(scene: &Scene) -> &'static str {
+    if scene.ascii {
+        "|"
+    } else {
+        "│"
     }
 }
 
@@ -127,21 +156,21 @@ fn title_text(scene: &Scene, width: usize) -> String {
         .map(|workflow| format!(" · workflow {workflow}"));
     let candidates = [
         format!(
-            " {accent}Mission control{}{}",
+            "{accent}Mission control{}{}",
             session.clone().unwrap_or_default(),
             workflow.clone().unwrap_or_default()
         ),
         format!(
-            " {accent}Mission control{}",
+            "{accent}Mission control{}",
             workflow.clone().unwrap_or_default()
         ),
-        format!(" {accent}Mission control"),
+        format!("{accent}Mission control"),
     ];
     candidates
         .iter()
         .find(|candidate| gitstatus::display_width(candidate) <= width)
         .cloned()
-        .unwrap_or_else(|| " Mission control".to_string())
+        .unwrap_or_else(|| "Mission control".to_string())
 }
 
 /// Context, session cost with the agents' share, elapsed time and mode, in
@@ -207,14 +236,16 @@ pub fn summary_text(scene: &Scene, width: usize) -> String {
         .unwrap_or_else(|| fit(&candidates[3], width))
 }
 
-/// The keys the selected row answers, in the `/ps` pattern.
-pub fn footer_text(scene: &Scene, selected: usize, width: usize) -> String {
-    if let Some(question) = &scene.confirm {
-        return fit(&format!(" {question}"), width);
-    }
+/// The keys the selected row answers, in the shared hint pattern. Enter is
+/// left out on an approval or a SPEC gate: their dialog is in front and
+/// takes every key, Enter included.
+pub fn footer_hints(scene: &Scene, selected: usize) -> Vec<Hint<'static>> {
     let item = scene.item(selected);
-    let mut hints: Vec<(&str, &str)> = vec![("↑↓", "select")];
-    if let Some(enter) = item.and_then(|item| item.enter) {
+    let mut hints: Vec<Hint<'static>> = vec![("↑↓", "select")];
+    if let Some(enter) = item
+        .and_then(|item| item.enter)
+        .filter(|enter| **enter != Enter::Dialog)
+    {
         hints.push(("Enter", enter.verb()));
     }
     if item.and_then(|item| item.stop).is_some() {
@@ -223,28 +254,17 @@ pub fn footer_text(scene: &Scene, selected: usize, width: usize) -> String {
     if item.and_then(|item| item.pause).is_some() {
         hints.push(("p", "pause"));
     }
-    let close = ("Esc", "close");
-    let budget = width.saturating_sub(1);
-    let join = |hints: &[(&str, &str)]| {
-        hints
-            .iter()
-            .chain(std::iter::once(&close))
-            .map(|(key, verb)| format!("{key} {verb}"))
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
-    while !hints.is_empty() {
-        let text = join(&hints);
-        if gitstatus::display_width(&text) <= budget {
-            return format!(" {text}");
-        }
-        hints.pop();
+    hints.push(("Esc", "close"));
+    hints
+}
+
+/// The bottom border's text in `width` cells: the keys, or the question
+/// waiting for its answer.
+pub fn footer_text(scene: &Scene, selected: usize, width: usize) -> String {
+    match &scene.confirm {
+        Some(question) => fit(question, width),
+        None => chrome::key_hints(&footer_hints(scene, selected), width),
     }
-    let close_only = join(&[]);
-    if gitstatus::display_width(&close_only) <= budget {
-        return format!(" {close_only}");
-    }
-    fit(" Esc", width)
 }
 
 fn rule(scene: &Scene, title: &str, width: usize, labels: &[(usize, &str)]) -> Line<'static> {
@@ -279,7 +299,7 @@ fn rule_text(scene: &Scene, title: &str, width: usize, labels: &[(usize, &str)])
 
 fn selected_style(style: Style, selected: bool) -> Style {
     if selected {
-        style.add_modifier(Modifier::REVERSED)
+        chrome::selected(style)
     } else {
         style
     }
@@ -387,11 +407,20 @@ pub fn activity_line(scene: &Scene, row: &Row, selected: bool, width: usize) -> 
     Line::from(spans)
 }
 
+/// What the right of a need says: the Enter verb, or where the answer goes
+/// when a dialog is in front.
+fn need_hint(enter: &Enter) -> String {
+    match enter {
+        Enter::Dialog => "answer in dialog".to_string(),
+        enter => format!("Enter {}", enter.verb()),
+    }
+}
+
 fn verb_cells(needs: &[Need]) -> usize {
     needs
         .iter()
         .filter_map(|need| need.enter.as_ref())
-        .map(|enter| "Enter ".len() + enter.verb().len())
+        .map(|enter| gitstatus::display_width(&need_hint(enter)))
         .max()
         .unwrap_or(0)
 }
@@ -427,11 +456,7 @@ pub fn need_line(
         ),
     ];
     if with_verb {
-        let verb = need
-            .enter
-            .as_ref()
-            .map(|enter| format!("Enter {}", enter.verb()))
-            .unwrap_or_default();
+        let verb = need.enter.as_ref().map(need_hint).unwrap_or_default();
         spans.push(Span::styled(
             format!("  {}", right(&verb, verb_width)),
             selected_style(theme::dim(), selected),
@@ -582,7 +607,7 @@ fn wide_body(scene: &Scene, selected: usize, width: usize, rows: usize) -> Vec<L
             if used < left_width {
                 spans.push(Span::raw(" ".repeat(left_width - used)));
             }
-            spans.push(Span::styled("│", theme::dim()));
+            spans.push(Span::styled(column_rule(scene), theme::dim()));
             spans.extend(details.spans);
             Line::from(spans)
         })

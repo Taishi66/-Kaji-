@@ -9,7 +9,7 @@
 
 mod view;
 
-pub use view::{draw, footer_text, screen_lines, summary_text};
+pub use view::{draw, footer_text, render, screen_lines, summary_text};
 
 use crate::tui::app::{App, ForgeThread, ToolApprovalRequest};
 use crate::tui::forge::{ForgeStatus, ForgeTask};

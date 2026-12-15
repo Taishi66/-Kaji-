@@ -11,6 +11,7 @@ use kaji::workflow::{
 };
 use kaji_core::workflow::Gate;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::Paragraph;
 use ratatui::Terminal;
@@ -219,10 +220,11 @@ fn screen(app: &App, now: Instant, width: u16, height: u16) -> Vec<String> {
             } else {
                 u16::from(height >= 3)
             };
-            let top = Rect::new(0, 0, width, height - bar);
-            frame.render_widget(
-                Paragraph::new(screen_lines(&scene, selected, width, top.height)),
-                top,
+            render(
+                frame,
+                &scene,
+                selected,
+                Rect::new(0, 0, width, height - bar),
             );
             if bar == 2 {
                 frame.render_widget(
@@ -273,121 +275,121 @@ fn assert_screen(actual: &[String], expected: &[&str]) {
 }
 
 const SCREEN_80X24: &[&str] = &[
-    " 炉 Mission control · session 20261215-3 · workflow review",
-    " Context 62% (124k of 200k) · Cost $1.84 (agents $0.69) · 12m04s · approve",
-    " NEEDS YOU (2) ─────────────────────────────────────────────────────────────────",
-    "▸ ◔ Approve shell: cargo test -p kaji-cli                           Enter answer",
-    "  ✗ Agent validate › verdict failed: token budget exceeded            Enter view",
-    " ACTIVITY (9) ──────────────────────────────────────── state ─────── time ─ cost",
-    "  Main agent  waiting for approval: shell              ◔ needs you    14s  $1.15",
-    "  Agent       review-api · developer__shell            ● running    3m40s  $0.31",
-    "  Agent       docs-sync                                ● running    1m35s  $0.11",
-    "  Stage       review › collect (2 agents)              ✓ done         12s  $0.21",
-    "  Stage       review › validate                        ✗ failed     2m02s  $0.06",
-    "  Agent       validate › verdict                       ✗ failed     2m02s  $0.06",
-    "  Stage       review › report                          ○ queued         -      -",
-    "  Process p1  npm run dev                              ● running    8m15s      -",
-    "  Process p2  cargo test --workspace                   ✓ exit 0       48s      -",
-    " DETAILS · Approval shell ──────────────────────────────────────────────────────",
-    "  Tool      shell",
-    "  Asks      cargo test -p kaji-cli",
-    "  Rule      cargo test * (used by s and a)",
-    "  Answer    in the dialog: y once · s session · a always · n deny",
-    "",
-    " ↑↓ select · Enter answer · Esc close",
+    "╭ 炉 Mission control · session 20261215-3 · workflow review ───────────────────╮",
+    "│ Context 62% (124k of 200k) · Cost $1.84 (agents $0.69) · 12m04s · approve    │",
+    "│ NEEDS YOU (2) ───────────────────────────────────────────────────────────────│",
+    "│▸ ◔ Approve shell: cargo test -p kaji-cli                     answer in dialog│",
+    "│  ✗ Agent validate › verdict failed: token budget exceeded          Enter view│",
+    "│ ACTIVITY (9) ────────────────────────────────────── state ─────── time ─ cost│",
+    "│  Main agent  waiting for approval: shell            ◔ needs you    14s  $1.15│",
+    "│  Agent       review-api · developer__shell          ● running    3m40s  $0.31│",
+    "│  Agent       docs-sync                              ● running    1m35s  $0.11│",
+    "│  Stage       review › collect (2 agents)            ✓ done         12s  $0.21│",
+    "│  Stage       review › validate                      ✗ failed     2m02s  $0.06│",
+    "│  Agent       validate › verdict                     ✗ failed     2m02s  $0.06│",
+    "│  Stage       review › report                        ○ queued         -      -│",
+    "│  Process p1  npm run dev                            ● running    8m15s      -│",
+    "│  Process p2  cargo test --workspace                 ✓ exit 0       48s      -│",
+    "│ DETAILS · Approval shell ────────────────────────────────────────────────────│",
+    "│  Tool      shell                                                             │",
+    "│  Asks      cargo test -p kaji-cli                                            │",
+    "│  Rule      cargo test * (used by s and a)                                    │",
+    "│  Answer    in the dialog: y once · s session · a always · n deny             │",
+    "│                                                                              │",
+    "╰ ↑↓ select · Esc close ───────────────────────────────────────────────────────╯",
     "STATUS-1",
     "STATUS-2",
 ];
 
 const SCREEN_60X20: &[&str] = &[
-    " 炉 Mission control · session 20261215-3 · workflow review",
-    " Ctx 62% (124k/200k) · $1.84 · 12m04s · approve",
-    " NEEDS YOU (2) ─────────────────────────────────────────────",
-    "▸ ◔ Approve shell: cargo test -p kaji-cli       Enter answer",
-    "  ✗ Agent validate › verdict failed: token bu…    Enter view",
-    " ACTIVITY (9) ─────────────────────────── state ─────── time",
-    "  Main   waiting for approval: shell      ◔ needs you    14s",
-    "  Agent  review-api · developer__shell    ● running    3m40s",
-    "  Agent  docs-sync                        ● running    1m35s",
-    "  Stage  review › collect (2 agents)      ✓ done         12s",
-    "  Stage  review › validate                ✗ failed     2m02s",
-    "  Agent  validate › verdict               ✗ failed     2m02s",
-    "  Stage  review › report                  ○ queued         -",
-    "  Proc   p1 npm run dev                   ● running    8m15s",
-    "  Proc   p2 cargo test --workspace        ✓ exit 0       48s",
-    "",
-    "",
-    " ↑↓ select · Enter answer · Esc close",
+    "╭ 炉 Mission control · workflow review ────────────────────╮",
+    "│ Ctx 62% (124k/200k) · $1.84 · 12m04s · approve           │",
+    "│ NEEDS YOU (2) ───────────────────────────────────────────│",
+    "│▸ ◔ Approve shell: cargo test -p kaji-c…  answer in dialog│",
+    "│  ✗ Agent validate › verdict failed: to…        Enter view│",
+    "│ ACTIVITY (9) ───────────────────────── state ─────── time│",
+    "│  Main   waiting for approval: shell    ◔ needs you    14s│",
+    "│  Agent  review-api · developer__shell  ● running    3m40s│",
+    "│  Agent  docs-sync                      ● running    1m35s│",
+    "│  Stage  review › collect (2 agents)    ✓ done         12s│",
+    "│  Stage  review › validate              ✗ failed     2m02s│",
+    "│  Agent  validate › verdict             ✗ failed     2m02s│",
+    "│  Stage  review › report                ○ queued         -│",
+    "│  Proc   p1 npm run dev                 ● running    8m15s│",
+    "│  Proc   p2 cargo test --workspace      ✓ exit 0       48s│",
+    "│                                                          │",
+    "│                                                          │",
+    "╰ ↑↓ select · Esc close ───────────────────────────────────╯",
     "STATUS-1",
     "STATUS-2",
 ];
 
 const SCREEN_120X40: &[&str] = &[
-    " 炉 Mission control · session 20261215-3 · workflow review",
-    " Context 62% (124k of 200k tokens) · Cost $1.84 this session (agents $0.69) · Session 12m04s · Mode approve",
-    " NEEDS YOU (2) ────────────────────────────────────────────────────────────────│ DETAILS · Approval shell ──────────────",
-    "▸ ◔ Approve shell: cargo test -p kaji-cli                          Enter answer│  Tool      shell",
-    "  ✗ Agent validate › verdict failed: token budget exceeded           Enter view│  Asks      cargo test -p kaji-cli",
-    " ACTIVITY (9) ─────────────────────────────────────── state ─────── time ─ cost│  Rule      cargo test * (used by s and",
-    "  Main agent  waiting for approval: shell             ◔ needs you    14s  $1.15│            a)",
-    "  Agent       review-api · developer__shell           ● running    3m40s  $0.31│  Answer    in the dialog: y once · s",
-    "  Agent       docs-sync                               ● running    1m35s  $0.11│            session · a always · n deny",
-    "  Stage       review › collect (2 agents)             ✓ done         12s  $0.21│",
-    "  Stage       review › validate                       ✗ failed     2m02s  $0.06│",
-    "  Agent       validate › verdict                      ✗ failed     2m02s  $0.06│",
-    "  Stage       review › report                         ○ queued         -      -│",
-    "  Process p1  npm run dev                             ● running    8m15s      -│",
-    "  Process p2  cargo test --workspace                  ✓ exit 0       48s      -│",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    "                                                                               │",
-    " ↑↓ select · Enter answer · Esc close",
+    "╭ 炉 Mission control · session 20261215-3 · workflow review ───────────────────────────────────────────────────────────╮",
+    "│ Context 62% (124k of 200k tokens) · Cost $1.84 this session (agents $0.69) · Session 12m04s · Mode approve           │",
+    "│ NEEDS YOU (2) ───────────────────────────────────────────────────────────────│ DETAILS · Approval shell ─────────────│",
+    "│▸ ◔ Approve shell: cargo test -p kaji-cli                     answer in dialog│  Tool      shell                      │",
+    "│  ✗ Agent validate › verdict failed: token budget exceeded          Enter view│  Asks      cargo test -p kaji-cli     │",
+    "│ ACTIVITY (9) ────────────────────────────────────── state ─────── time ─ cost│  Rule      cargo test * (used by s and│",
+    "│  Main agent  waiting for approval: shell            ◔ needs you    14s  $1.15│            a)                         │",
+    "│  Agent       review-api · developer__shell          ● running    3m40s  $0.31│  Answer    in the dialog: y once · s  │",
+    "│  Agent       docs-sync                              ● running    1m35s  $0.11│            session · a always · n deny│",
+    "│  Stage       review › collect (2 agents)            ✓ done         12s  $0.21│                                       │",
+    "│  Stage       review › validate                      ✗ failed     2m02s  $0.06│                                       │",
+    "│  Agent       validate › verdict                     ✗ failed     2m02s  $0.06│                                       │",
+    "│  Stage       review › report                        ○ queued         -      -│                                       │",
+    "│  Process p1  npm run dev                            ● running    8m15s      -│                                       │",
+    "│  Process p2  cargo test --workspace                 ✓ exit 0       48s      -│                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "│                                                                              │                                       │",
+    "╰ ↑↓ select · Esc close ───────────────────────────────────────────────────────────────────────────────────────────────╯",
     "STATUS-1",
     "STATUS-2",
 ];
 
 const EMPTY_80X24: &[&str] = &[
-    " 炉 Mission control · session 20261215-3",
-    " Context ? · Cost $? · 5s · approve",
-    " ACTIVITY (1) ──────────────────────────────────────── state ─────── time ─ cost",
-    "▸ Main agent  waiting for your message                 ◦ idle           -      -",
-    "  Subagents, workflow stages (/workflow) and background processes appear here.",
-    " DETAILS · Main agent ──────────────────────────────────────────────────────────",
-    "  State     ◦ idle",
-    "  Doing     waiting for your message",
-    "  Model     claude-sonnet-4.5",
-    "  Mode      approve",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    " ↑↓ select · Enter chat · Esc close",
+    "╭ 炉 Mission control · session 20261215-3 ─────────────────────────────────────╮",
+    "│ Context ? · Cost $? · 5s · approve                                           │",
+    "│ ACTIVITY (1) ────────────────────────────────────── state ─────── time ─ cost│",
+    "│▸ Main agent  waiting for your message               ◦ idle           -      -│",
+    "│  Subagents, workflow stages (/workflow) and background processes appear here.│",
+    "│ DETAILS · Main agent ────────────────────────────────────────────────────────│",
+    "│  State     ◦ idle                                                            │",
+    "│  Doing     waiting for your message                                          │",
+    "│  Model     claude-sonnet-4.5                                                 │",
+    "│  Mode      approve                                                           │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "│                                                                              │",
+    "╰ ↑↓ select · Enter chat · Esc close ──────────────────────────────────────────╯",
     "STATUS-1",
     "STATUS-2",
 ];
@@ -518,7 +520,9 @@ fn ascii_glyphs_replace_every_state_symbol_and_the_kanji() {
             assert!(!row.contains(glyph), "{glyph} in {row:?}");
         }
     }
-    assert!(rows[3].starts_with("> ? Approve shell"), "{:?}", rows[3]);
+    assert!(rows[0].starts_with("+ Mission control"), "{:?}", rows[0]);
+    assert!(rows[3].starts_with("|> ? Approve shell"), "{:?}", rows[3]);
+    assert!(rows[21].starts_with("+ ↑↓ select"), "{:?}", rows[21]);
     assert!(rows[13].contains("* running"), "{:?}", rows[13]);
 }
 
@@ -829,28 +833,29 @@ fn the_footer_offers_only_the_keys_the_row_answers() {
                 .expect("a row")
     };
 
-    assert_eq!(
-        footer_text(&scene, 0, 80),
-        " ↑↓ select · Enter answer · Esc close"
-    );
+    assert_eq!(footer_text(&scene, 0, 80), "↑↓ select · Esc close");
     assert_eq!(
         footer_text(&scene, index(&blade_target("t1")), 80),
-        " ↑↓ select · Enter view · x stop · Esc close"
+        "↑↓ select · Enter view · x stop · Esc close"
     );
     assert_eq!(
         footer_text(&scene, index(&process_target("p1")), 80),
-        " ↑↓ select · Enter output · x stop · Esc close"
+        "↑↓ select · Enter output · x stop · Esc close"
     );
     assert_eq!(
         footer_text(&scene, index(&stage_target("report")), 80),
-        " ↑↓ select · p pause · Esc close"
+        "↑↓ select · p pause · Esc close"
+    );
+    assert_eq!(
+        footer_text(&scene, index(&blade_target("t1")), 36),
+        "↑↓ select · Enter view · Esc close"
     );
     assert_eq!(
         footer_text(&scene, index(&blade_target("t1")), 30),
-        " ↑↓ select · Esc close"
+        "↑↓ select · Esc close"
     );
-    assert_eq!(footer_text(&scene, 0, 12), " Esc close");
-    assert_eq!(footer_text(&scene, 0, 4), " Esc");
+    assert_eq!(footer_text(&scene, 0, 12), "Esc close");
+    assert!(gitstatus::display_width(&footer_text(&scene, 0, 4)) <= 4);
 }
 
 #[test]
@@ -862,7 +867,7 @@ fn a_pending_confirmation_takes_the_footer() {
 
     assert_eq!(
         footer_text(&scene, 0, 80),
-        " stop p1? y: TERM then KILL · other key: keep it"
+        "stop p1? y: TERM then KILL · other key: keep it"
     );
 }
 
@@ -1002,4 +1007,115 @@ fn the_cursor_follows_its_actor_when_a_need_appears_above() {
 
     assert_eq!(after.item(resolved).expect("a row").target, &target);
     assert_eq!(resolved, index + 1);
+}
+
+/// `NO_COLOR`: not one cell keeps a colour; every state still reads as a
+/// glyph and a word, and the selection as the marker and reverse video.
+#[test]
+fn no_color_keeps_every_state_and_the_selection_readable() {
+    let _theme = theme::test_guard();
+    theme::set_active("gruvbox").expect("built-in theme");
+    theme::set_no_color(true);
+    let now = Instant::now();
+    let app = realistic(now);
+    let scene = scene(&app, now);
+    let selected = selection(&app, &scene);
+    let mut terminal = Terminal::new(TestBackend::new(80, 22)).expect("terminal");
+    terminal
+        .draw(|frame| render(frame, &scene, selected, Rect::new(0, 0, 80, 22)))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            let cell = &buffer[(x, y)];
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (ratatui::style::Color::Reset, ratatui::style::Color::Reset),
+                "cell ({x},{y}) {:?} keeps a colour",
+                cell.symbol()
+            );
+        }
+    }
+    let rows = rows_of(buffer);
+    for state in [
+        "◔ needs you",
+        "● running",
+        "✓ done",
+        "✗ failed",
+        "○ queued",
+        "✓ exit 0",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.contains(state)),
+            "{state}: {rows:#?}"
+        );
+    }
+    assert!(rows[3].starts_with("│▸ ◔ Approve shell"), "{:?}", rows[3]);
+    assert!((1..79).all(|x| buffer[(x, 3)].modifier.contains(Modifier::REVERSED)));
+    assert!(!buffer[(1, 4)].modifier.contains(Modifier::REVERSED));
+}
+
+/// An approval is answered in its dialog, never from the list: the dialog is
+/// drawn over mission control and takes every key, so ↓ and Enter act in the
+/// dialog, the view's cursor stays where it was, and the row says where the
+/// answer goes instead of offering an Enter that would never reach it.
+#[test]
+fn an_approval_is_answered_in_its_dialog_in_front_of_mission_control() {
+    let _theme = theme::test_guard();
+    let now = Instant::now();
+    let mut app = realistic(now);
+    let request = app.tool_approval.take().expect("the scene's approval");
+    app.approval_guard = Duration::ZERO;
+    app.open_tool_approval(request);
+    let cursor = (app.mission.selected, app.mission.selected_key().cloned());
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    terminal.draw(|frame| ui::draw(frame, &app)).expect("draw");
+    let rows = rows_of(terminal.backend().buffer());
+    assert!(
+        rows.iter().any(|row| row.contains("Allow shell?")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("Mission control")),
+        "{rows:#?}"
+    );
+
+    let scene = scene(&app, now);
+    let need = view::need_line(&scene, &scene.needs[0], true, 16, 78).to_string();
+    assert!(need.ends_with("answer in dialog"), "{need:?}");
+    assert!(!footer_text(&scene, 0, 78).contains("Enter"));
+
+    assert_eq!(app.on_event(&key(KeyCode::Enter)), app::Action::None);
+    assert!(app.tool_approval.is_some() && app.mission.open);
+    app.on_event(&key(KeyCode::Down));
+    assert_eq!(app.approval_ui.choice, Some(0));
+    assert_eq!(
+        (app.mission.selected, app.mission.selected_key().cloned()),
+        cursor
+    );
+    assert_eq!(
+        app.on_event(&key(KeyCode::Enter)),
+        app::Action::ToolAnswer(kaji::permission::Permission::AllowOnce)
+    );
+    assert!(app.mission.open, "answering leaves mission control open");
+}
+
+/// `g` and `G` jump to the first and last row, as in every other list.
+#[test]
+fn g_goes_to_the_top_and_capital_g_to_the_bottom() {
+    let now = Instant::now();
+    let mut app = realistic(now);
+    app.tool_approval = None;
+    let last = scene(&app, now).len() - 1;
+
+    app.on_event(&key(KeyCode::Char('G')));
+    assert_eq!(selection(&app, &scene(&app, now)), last);
+    app.on_event(&key(KeyCode::Char('g')));
+    assert_eq!(selection(&app, &scene(&app, now)), 0);
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }

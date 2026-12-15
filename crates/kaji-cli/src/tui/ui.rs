@@ -8,7 +8,7 @@ use crate::tui::{
 };
 use kaji_core::sdd::StageStatus;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
@@ -662,7 +662,7 @@ fn draw_palette(frame: &mut Frame, app: &App, input_area: Rect) {
         .unwrap_or(0);
     let inner_w = matches
         .iter()
-        .map(|c| name_w + 2 + gitstatus::display_width(c.desc) + 2)
+        .map(|c| name_w + 2 + gitstatus::display_width(&c.summary()) + 2)
         .max()
         .unwrap_or(0) as u16;
     // Ceiling last: the 20-column floor must never win over the space
@@ -707,7 +707,7 @@ fn draw_palette(frame: &mut Frame, app: &App, input_area: Rect) {
     for (i, cmd) in matches.iter().enumerate().skip(first).take(slots) {
         let selected = i == app.palette_selected;
         if inline {
-            let description = gitstatus::truncate_cells(cmd.desc, content_width - name_w - 4);
+            let description = gitstatus::truncate_cells(&cmd.summary(), content_width - name_w - 4);
             lines.push(chrome::list_row(
                 selected,
                 vec![
@@ -717,7 +717,7 @@ fn draw_palette(frame: &mut Frame, app: &App, input_area: Rect) {
             ));
         } else {
             let name = gitstatus::truncate_cells(cmd.name, content_width - 2);
-            let description = gitstatus::truncate_cells(cmd.desc, content_width - 2);
+            let description = gitstatus::truncate_cells(&cmd.summary(), content_width - 2);
             lines.push(chrome::list_row(
                 selected,
                 vec![Span::styled(name, theme::text())],
@@ -1251,7 +1251,7 @@ fn draw_explorer(frame: &mut Frame, app: &App, explorer: &ExplorerState, area: R
 
 /// Ce que le volet promet en pied, et qui n'a de sens qu'avec une lame à
 /// désigner — les touches sont celles de la task 4.
-const FORGE_FOOTER: &str = " ⏎ sheet · x stop · f full ";
+const FORGE_HINTS: &[chrome::Hint<'static>] = &[("Enter", "view"), ("x", "stop"), ("f", "full")];
 
 /// Deux lignes par lame : la première la nomme, la seconde dit ce qu'elle
 /// brûle. Le main agent ouvre la liste sur le même patron, sans être
@@ -1277,7 +1277,7 @@ fn draw_forge(frame: &mut Frame, app: &App, area: Rect) {
             theme::title(),
         ));
     if !app.forge.tasks.is_empty() {
-        block = block.title_bottom(Line::from(FORGE_FOOTER).style(theme::dim()));
+        block = block.title_bottom(chrome::footer(FORGE_HINTS, area.width));
     }
 
     let content = pane_content_rect(block.inner(area));
@@ -1312,7 +1312,7 @@ fn forge_lines(app: &App, width: u16, rows: usize) -> Vec<Line<'static>> {
         let (mark, mut style) = forge_mark(task);
         let mut marker = " ";
         if rank == app.forge.selected {
-            style = style.add_modifier(Modifier::REVERSED);
+            style = chrome::selected(style);
             marker = cursor;
         }
         lines.push(Line::from(Span::styled(
@@ -1885,6 +1885,7 @@ mod tests {
     use ratatui::crossterm::event::{
         Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
     };
+    use ratatui::style::Modifier;
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent {
@@ -4215,10 +4216,11 @@ mod tests {
     /// que rien ne le dise.
     #[test]
     fn the_forge_footer_fits_the_column_it_hangs_under() {
+        let footer = chrome::footer(FORGE_HINTS, FORGE_WIDTH).to_string();
+        assert_eq!(footer, " Enter view · x stop · f full ");
         assert!(
-            gitstatus::display_width(FORGE_FOOTER) <= usize::from(FORGE_WIDTH - 2),
-            "{FORGE_FOOTER:?} fait {} cellules",
-            gitstatus::display_width(FORGE_FOOTER)
+            gitstatus::display_width(&footer) <= usize::from(FORGE_WIDTH - 2),
+            "{footer:?}"
         );
     }
 
@@ -5128,7 +5130,8 @@ mod tests {
         for word in ["cut", "cancel?"] {
             assert!(!content.contains(word), "{word}: {content}");
         }
-        assert!(!FORGE_FOOTER.contains("cut"), "{FORGE_FOOTER}");
-        assert!(FORGE_FOOTER.contains("x stop"), "{FORGE_FOOTER}");
+        let footer = chrome::footer(FORGE_HINTS, FORGE_WIDTH).to_string();
+        assert!(!footer.contains("cut"), "{footer}");
+        assert!(footer.contains("x stop"), "{footer}");
     }
 }

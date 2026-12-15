@@ -9,6 +9,7 @@
 use crate::tui::{gitstatus, theme};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
@@ -21,11 +22,31 @@ const HINT_SEPARATOR: &str = " · ";
 /// position such as `3/20`.
 pub type Hint<'a> = (&'a str, &'a str);
 
+/// `KAJI_GLYPHS=ascii`: the frame and the marker drawn in plain ASCII.
+pub const ASCII_SELECTED_MARKER: &str = "> ";
+pub const ASCII_BORDER: border::Set<'static> = border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
 pub fn marker(selected: bool) -> &'static str {
     if selected {
         SELECTED_MARKER
     } else {
         UNSELECTED_MARKER
+    }
+}
+
+pub fn glyph_marker(selected: bool, ascii: bool) -> &'static str {
+    match (selected, ascii) {
+        (true, true) => ASCII_SELECTED_MARKER,
+        _ => marker(selected),
     }
 }
 
