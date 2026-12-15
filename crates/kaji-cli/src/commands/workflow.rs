@@ -131,7 +131,7 @@ pub async fn handle_workflow_run(path: PathBuf, approve_all: bool) -> Result<()>
 
     let code = exit_code(&outcome, drive.interrupted);
     if code != 0 {
-        std::process::exit(code);
+        super::exit_stopping_processes(code).await;
     }
     Ok(())
 }
@@ -223,7 +223,7 @@ where
                 // Le second Ctrl+C ne laisse plus de grâce : le premier a déjà
                 // demandé l'arrêt, et tokio garde la main sur le signal.
                 if interrupted {
-                    std::process::exit(EXIT_INTERRUPTED);
+                    super::exit_stopping_processes(EXIT_INTERRUPTED).await;
                 }
                 interrupted = true;
                 pending = None;

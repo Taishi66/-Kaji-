@@ -2243,6 +2243,12 @@ impl Agent {
         self.extension_manager.cancel_subagent(task_id).await
     }
 
+    /// Stops the background processes started through this agent's shell
+    /// tool; returns their ids. Called where a session ends.
+    pub async fn shutdown_processes(&self) -> Vec<String> {
+        self.extension_manager.shutdown_processes().await
+    }
+
     /// Handle a confirmation response for a tool request
     pub async fn handle_confirmation(
         &self,

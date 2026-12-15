@@ -2323,6 +2323,16 @@ impl ExtensionManager {
         }
     }
 
+    pub async fn shutdown_processes(&self) -> Vec<String> {
+        match self
+            .get_server_client(crate::agents::platform_extensions::developer::EXTENSION_NAME)
+            .await
+        {
+            Some(client) => client.shutdown_processes().await,
+            None => Vec::new(),
+        }
+    }
+
     async fn get_server_client(&self, name: impl Into<String>) -> Option<McpClientBox> {
         let normalized = name_to_key(&name.into());
         self.extensions

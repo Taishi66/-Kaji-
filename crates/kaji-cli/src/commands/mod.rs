@@ -17,3 +17,10 @@ pub mod tui;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod workflow;
+
+/// `std::process::exit` skips every destructor, so background processes are
+/// stopped first.
+pub(crate) async fn exit_stopping_processes(code: i32) -> ! {
+    kaji::agents::platform_extensions::developer::process::shutdown_all().await;
+    std::process::exit(code)
+}

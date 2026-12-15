@@ -186,6 +186,12 @@ pub trait McpClientTrait: Send + Sync {
     async fn cancel_subagent(&self, _task_id: &str) -> bool {
         false
     }
+
+    /// Stops the background processes the extension started and returns
+    /// their ids; empty unless it runs any (developer overrides this).
+    async fn shutdown_processes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 struct ActiveToolCallGuard {

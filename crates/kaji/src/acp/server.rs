@@ -2244,8 +2244,11 @@ impl KajiAcpAgent {
         }
 
         let mut sessions = self.sessions.lock().await;
-        sessions.remove(session_id);
+        let closed = sessions.remove(session_id);
         drop(sessions);
+        if let Some(closed) = closed {
+            closed.agent.shutdown_processes().await;
+        }
 
         self.agent_manager
             .remove_session_if_loaded(session_id)

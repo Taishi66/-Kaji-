@@ -63,6 +63,7 @@ async fn run() -> Result<()> {
     }
 
     let result = cli().await;
+    kaji::agents::platform_extensions::developer::process::shutdown_all().await;
 
     #[cfg(feature = "otel")]
     if kaji::otel::otlp::is_otlp_initialized() {

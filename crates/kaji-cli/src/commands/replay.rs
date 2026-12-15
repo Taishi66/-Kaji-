@@ -63,7 +63,7 @@ pub async fn handle_replay_subcommand(
             };
             let (message, code) = unavailable_report(unavailable, retention_days());
             eprintln!("kaji replay: {message}");
-            std::process::exit(code);
+            super::exit_stopping_processes(code).await;
         }
     };
 
@@ -157,7 +157,7 @@ pub async fn handle_replay_subcommand(
                                 eprintln!(
                                     "kaji replay: divergence at turn {turn_seq} — {divergence}"
                                 );
-                                std::process::exit(EXIT_DIVERGENCE);
+                                super::exit_stopping_processes(EXIT_DIVERGENCE).await;
                             }
                         }
                     }
@@ -169,7 +169,7 @@ pub async fn handle_replay_subcommand(
                         eprintln!(
                             "kaji replay: cannot replay the workflow at turn {turn_seq} — {error}"
                         );
-                        std::process::exit(EXIT_DIVERGENCE);
+                        super::exit_stopping_processes(EXIT_DIVERGENCE).await;
                     }
                 }
                 continue;
@@ -200,7 +200,7 @@ pub async fn handle_replay_subcommand(
             }
             Err(error) => {
                 eprintln!("kaji replay: divergence at turn {turn_seq} — {error}");
-                std::process::exit(EXIT_DIVERGENCE);
+                super::exit_stopping_processes(EXIT_DIVERGENCE).await;
             }
         }
     }
