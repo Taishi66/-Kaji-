@@ -80,6 +80,9 @@ pub(super) fn tool_span(tool_name: &str, tool_call_id: &str, session_id: &str) -
         "gen_ai.operation.name" = "execute_tool",
         "gen_ai.tool.name" = %tool_name,
         "gen_ai.tool.call.id" = %tool_call_id,
+        "gen_ai.tool.call.arguments" = tracing::field::Empty,
+        "gen_ai.tool.call.result" = tracing::field::Empty,
+        "gen_ai.conversation.id" = %session_id,
         "error.type" = tracing::field::Empty,
         session.id = %session_id,
     )
@@ -197,6 +200,13 @@ impl<'a> ToolExecutionOperation<'a> {
                 }
                 _ => {}
             }
+            if crate::agents::gen_ai_telemetry::capture_message_content() {
+                if let Some(output) =
+                    crate::agents::gen_ai_telemetry::successful_tool_result_json(&result)
+                {
+                    tracing::Span::current().record("gen_ai.tool.call.result", output.as_str());
+                }
+            }
             let event = match &result {
                 Ok(result) if result.is_error != Some(true) => HookEvent::PostToolUse,
                 _ => HookEvent::PostToolUseFailure,
@@ -273,6 +283,15 @@ impl<'a> ToolExecutionOperation<'a> {
                 .arguments
                 .as_ref()
                 .map(|arguments| serde_json::Value::Object(arguments.clone()));
+            if crate::agents::gen_ai_telemetry::capture_message_content() {
+                let arguments = tool_input
+                    .clone()
+                    .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+                tracing::Span::current().record(
+                    "gen_ai.tool.call.arguments",
+                    tracing::field::display(arguments),
+                );
+            }
             // L'id de corrélation de l'appel : la clé sous laquelle le journal
             // range ce que les hooks d'outil ont produit pour lui.
             let tool_call_id = request_id.clone();

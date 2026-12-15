@@ -1244,6 +1244,15 @@ impl Agent {
         let fut = async move {
             let processed_result =
                 super::large_response_handler::process_tool_response(result.result.await);
+            match &processed_result {
+                Ok(call_result) if call_result.is_error == Some(true) => {
+                    span.record("error.type", "tool_error");
+                }
+                Err(_) => {
+                    span.record("error.type", "tool_execution_error");
+                }
+                Ok(_) => {}
+            }
             if capture_message_content {
                 let output = gen_ai_telemetry::tool_result_json(&processed_result);
                 span.record("output", output.as_str());
@@ -1760,6 +1769,7 @@ impl Agent {
     #[instrument(
         skip(self, tool_call, request_id, cancellation_token, session),
         fields(
+            otel.name = "execute_tool",
             input,
             output,
             session.id = %session.id,
@@ -1769,6 +1779,7 @@ impl Agent {
             gen_ai.tool.call.id = %request_id,
             gen_ai.tool.call.arguments = tracing::field::Empty,
             gen_ai.tool.call.result = tracing::field::Empty,
+            error.type = tracing::field::Empty,
         )
     )]
     /// Runs a call the permission inspector already let through: the context
@@ -1831,6 +1842,7 @@ impl Agent {
                 )
                 .await
             {
+                tracing::Span::current().record("error.type", "hook_denied");
                 return (
                     request_id,
                     Err(ErrorData::new(
@@ -1864,6 +1876,7 @@ impl Agent {
                     Ok(self.with_post_tool_hook(result, &tool_call, session, tool_call_id.clone())),
                 )
             } else {
+                tracing::Span::current().record("error.type", "tool_execution_error");
                 (
                     request_id,
                     Err(ErrorData::new(
