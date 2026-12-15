@@ -164,6 +164,24 @@ pub struct ToolLineState {
     pub started: Instant,
 }
 
+/// Token figures of the last completed model call, as its usage event
+/// reported them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastCall {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: Option<i64>,
+    pub time_to_first_token_ms: Option<u64>,
+}
+
+/// The oldest tool still awaiting its response, and how many others run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningTool {
+    pub name: String,
+    pub elapsed: Duration,
+    pub others: usize,
+}
+
 /// Un span de bloc pré-rendu : son texte et son rôle sémantique, jamais un
 /// `Style` — la couleur est résolue à chaque frame par
 /// `ui::push_rendered_lines`, donc un `/theme` en session re-colore les blocs
@@ -791,6 +809,7 @@ pub struct App {
     pub show_thinking: bool,
     pub tokens_turn_in: i64,
     pub tokens_turn_out: i64,
+    pub last_call: Option<LastCall>,
     pub tokens_total_in: i64,
     pub tokens_total_out: i64,
     pub cost_turn: Option<f64>,
@@ -1040,6 +1059,7 @@ impl App {
             show_thinking: false,
             tokens_turn_in: 0,
             tokens_turn_out: 0,
+            last_call: None,
             tokens_total_in: 0,
             tokens_total_out: 0,
             cost_turn: None,
@@ -3409,6 +3429,20 @@ impl App {
         Some(self.chat.get(idx)?.tool.as_ref()?.name.as_str())
     }
 
+    pub fn running_tool(&self) -> Option<RunningTool> {
+        let running: Vec<&ToolLineState> = self
+            .pending_tools
+            .values()
+            .filter_map(|idx| self.chat.get(*idx)?.tool.as_ref())
+            .collect();
+        let oldest = running.iter().min_by_key(|tool| tool.started)?;
+        Some(RunningTool {
+            name: oldest.name.clone(),
+            elapsed: oldest.started.elapsed(),
+            others: running.len() - 1,
+        })
+    }
+
     /// Arms the `/restore <id>` y/n modal — mirrors `start_pass` pushing its
     /// "Intent : …" line before setting `gate_open`. Destructive by design
     /// (spec §3: "jamais automatique" — always confirmed): this only ever
@@ -4366,6 +4400,15 @@ impl App {
         let output = i64::from(usage.usage.output_tokens.unwrap_or(0));
         self.tokens_turn_in += input;
         self.tokens_turn_out += output;
+        self.last_call = Some(LastCall {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: usage.usage.cache_read_input_tokens.map(i64::from),
+            time_to_first_token_ms: usage
+                .stats
+                .as_ref()
+                .and_then(|stats| stats.time_to_first_token_ms),
+        });
         if let Some(cost) = usage.cost {
             self.cost_turn = Some(self.cost_turn.unwrap_or(0.0) + cost);
         }

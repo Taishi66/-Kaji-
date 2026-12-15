@@ -85,152 +85,214 @@ fn metric_count(value: i64) -> String {
     }
 }
 
+/// Cost as the bar shows it: `$0.31`, `≥$0.31` when some calls are unpriced,
+/// `$?` when nothing could be priced. A positive cost never rounds to zero.
 pub fn format_cost(cost: Option<f64>, partial: bool) -> String {
     match cost.filter(|value| value.is_finite() && *value >= 0.0) {
-        None => "cost ?".to_string(),
+        None => "$?".to_string(),
         Some(value) => {
-            let amount = if value == 0.0 || value >= 0.01 {
+            let amount = if value >= 10_000.0 {
+                format!("${value:.0e}")
+            } else if value == 0.0 || value >= 0.01 {
                 format!("${value:.2}")
             } else if value >= 0.0001 {
                 format!("${value:.4}")
             } else {
                 "$<0.0001".to_string()
             };
-            format!("{} {amount}", if partial { "partial" } else { "est." })
+            if partial {
+                format!("≥{amount}")
+            } else {
+                amount
+            }
         }
     }
 }
 
+/// One figure of the telemetry line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Figure {
+    Context,
+    Cost,
+    Last,
+    Ttfb,
+    Tool,
+    Agents,
+}
+
+const FIGURE_SEPARATOR: &str = " · ";
+
+/// A narrow terminal drops figures in this order; the context share is never
+/// dropped, only cut.
+const DROP_ORDER: [Figure; 5] = [
+    Figure::Agents,
+    Figure::Ttfb,
+    Figure::Last,
+    Figure::Tool,
+    Figure::Cost,
+];
+
+/// The live figures of the telemetry line, already worded. `None` hides a
+/// figure: no call made yet, no tool running, no agent alive.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveFigures {
+    pub context: String,
+    pub cost: String,
+    pub last: Option<String>,
+    pub ttfb: Option<String>,
+    pub tool: Option<String>,
+    pub agents: Option<String>,
+}
+
+impl LiveFigures {
+    pub fn from_app(app: &App) -> Self {
+        let stale = if app.context_refreshing { "…" } else { "" };
+        let context = match (
+            app.context_used,
+            app.context_limit.filter(|limit| *limit > 0),
+        ) {
+            (Some(used), Some(limit)) => format!(
+                "ctx {}%{stale}",
+                (((used as f64 / limit as f64) * 100.0).round() as u64).min(999)
+            ),
+            (Some(used), None) => format!(
+                "ctx ≈{}/?{stale}",
+                metric_count(i64::try_from(used).unwrap_or(i64::MAX))
+            ),
+            _ => format!("ctx {}", if app.context_refreshing { "…" } else { "?" }),
+        };
+        let last = app.last_call.map(|call| {
+            let cache = call
+                .cache_read_tokens
+                .filter(|_| call.input_tokens > 0)
+                .map(|cached| {
+                    let share = (cached as f64 / call.input_tokens as f64 * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0);
+                    format!(" (cache {share:.0}%)")
+                })
+                .unwrap_or_default();
+            format!(
+                "last in {}{cache} out {}",
+                metric_count(call.input_tokens),
+                metric_count(call.output_tokens)
+            )
+        });
+        let ttfb = app
+            .last_call
+            .and_then(|call| call.time_to_first_token_ms)
+            .map(|ms| format!("ttfb {:.1}s", ms as f64 / 1000.0));
+        let tool = app.running_tool().map(|tool| {
+            let others = if tool.others > 0 {
+                format!(" +{}", tool.others)
+            } else {
+                String::new()
+            };
+            format!(
+                "{} {}s{others}",
+                truncate_tool_name(&tool.name),
+                tool.elapsed.as_secs()
+            )
+        });
+        let agents = match app.forge.running_count() {
+            0 => None,
+            1 => Some("1 agent".to_string()),
+            count => Some(format!("{count} agents")),
+        };
+        Self {
+            context,
+            cost: format_cost(app.cost_total, app.cost_partial),
+            last,
+            ttfb,
+            tool,
+            agents,
+        }
+    }
+
+    fn shown(&self) -> Vec<(Figure, &str)> {
+        [
+            (Figure::Context, Some(self.context.as_str())),
+            (Figure::Cost, Some(self.cost.as_str())),
+            (Figure::Last, self.last.as_deref()),
+            (Figure::Ttfb, self.ttfb.as_deref()),
+            (Figure::Tool, self.tool.as_deref()),
+            (Figure::Agents, self.agents.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(figure, text)| Some((figure, text?)))
+        .collect()
+    }
+
+    /// The figures that fit in `width` cells once joined by ` · `.
+    pub fn fit(&self, width: usize) -> Vec<(Figure, String)> {
+        if width == 0 {
+            return Vec::new();
+        }
+        let mut shown = self.shown();
+        for dropped in DROP_ORDER {
+            if joined_width(&shown) <= width {
+                break;
+            }
+            shown.retain(|(figure, _)| *figure != dropped);
+        }
+        shown
+            .into_iter()
+            .map(|(figure, text)| (figure, gitstatus::truncate_cells(text, width)))
+            .collect()
+    }
+
+    pub fn fit_text(&self, width: usize) -> String {
+        self.fit(width)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join(FIGURE_SEPARATOR)
+    }
+}
+
+fn joined_width(figures: &[(Figure, &str)]) -> usize {
+    figures
+        .iter()
+        .map(|(_, text)| gitstatus::display_width(text))
+        .sum::<usize>()
+        + gitstatus::display_width(FIGURE_SEPARATOR) * figures.len().saturating_sub(1)
+}
+
+/// The model name, then the live figures. The figures get the room first; the
+/// model keeps at least a few cells and is cut, never dropped.
 pub fn render_telemetry(app: &App, width: u16) -> Line<'static> {
+    const MODEL_MIN_CELLS: usize = 8;
     let width = usize::from(width);
-    let count = |value: usize| metric_count(i64::try_from(value).unwrap_or(i64::MAX));
-    let stale = if app.context_refreshing { "…" } else { "" };
-    let context = match (
-        app.context_used,
-        app.context_limit.filter(|limit| *limit > 0),
-    ) {
-        (Some(used), Some(limit)) => format!("ctx ≈{}/{} budget{stale}", count(used), count(limit)),
-        (Some(used), None) => format!("ctx ≈{}/?{stale}", count(used)),
-        _ => format!("ctx {}", if app.context_refreshing { "…" } else { "?" }),
-    };
-    let context_compact = match (
-        app.context_used,
-        app.context_limit.filter(|limit| *limit > 0),
-    ) {
-        (Some(used), Some(limit)) => format!(
-            "ctx≈{}%{stale}",
-            (((used as f64 / limit as f64) * 100.0).round() as u64).min(999)
-        ),
-        (Some(used), None) => format!("ctx≈{}/?{stale}", count(used)),
-        _ => format!("ctx{}", if app.context_refreshing { "…" } else { "?" }),
-    };
-    let pending = if app.usage_refreshing { "…" } else { "" };
-    let input = metric_count(app.tokens_total_in);
-    let output = metric_count(app.tokens_total_out);
-    let usage = if app.usage_ready {
-        format!("session tokens{pending} {input}↑ {output}↓")
-    } else {
-        format!("session {}", if app.usage_refreshing { "…" } else { "?" })
-    };
-    let usage_compact = if app.usage_ready {
-        format!("tok{pending}{input}↑{output}↓")
-    } else {
-        format!("tok{}", if app.usage_refreshing { "…" } else { "?" })
-    };
-    let usage_total = if app.usage_ready {
-        format!(
-            "tok{}{pending}",
-            metric_count(app.tokens_total_in.saturating_add(app.tokens_total_out))
-        )
-    } else {
-        usage_compact.clone()
-    };
-    let cost = format_cost(app.cost_total, app.cost_partial);
-    let cost_compact = cost
-        .replace("cost ?", "$?")
-        .replace("est. ", "≈")
-        .replace("partial ", "*")
-        .replace("$0.", "$.")
-        .replace("$<0.", "$<.");
-    let cost_short = if app
-        .cost_total
-        .is_some_and(|value| value >= 10000.0 && value.is_finite())
-    {
-        format!(
-            "{}${:.0e}",
-            if app.cost_partial { "*" } else { "≈" },
-            app.cost_total.unwrap_or_default()
-        )
-    } else {
-        cost_compact.clone()
-    };
-    let candidates = [
-        ([context, usage, cost], " · "),
-        ([context_compact.clone(), usage_compact, cost_compact], " "),
-        ([context_compact, usage_total, cost_short], " "),
-    ];
     let model_name = if app.model.is_empty() {
         "model ?"
     } else {
         &app.model
     };
-    let model_reserve = if width >= 60 {
-        gitstatus::display_width(model_name).clamp(8, 24)
-    } else {
-        8
-    };
-    let fits = |candidate: &([String; 3], &str), reserve: usize| {
-        candidate
-            .0
-            .iter()
-            .map(|group| gitstatus::display_width(group))
-            .sum::<usize>()
-            + gitstatus::display_width(candidate.1) * 2
-            <= width.saturating_sub(width.min(reserve) + 3)
-    };
-    let (groups, separator) = candidates
+    let figures =
+        LiveFigures::from_app(app).fit(width.saturating_sub(
+            width.min(MODEL_MIN_CELLS) + gitstatus::display_width(FIGURE_SEPARATOR),
+        ));
+    let figures_width = figures
         .iter()
-        .find(|candidate| fits(candidate, model_reserve))
-        .or_else(|| candidates.iter().find(|candidate| fits(candidate, 8)))
-        .cloned()
-        .unwrap_or_else(|| {
-            (
-                ["ctx?".to_string(), "tok?".to_string(), "$?".to_string()],
-                " ",
-            )
-        });
-    let detail_width = groups
-        .iter()
-        .map(|group| gitstatus::display_width(group))
+        .map(|(_, text)| gitstatus::display_width(text))
         .sum::<usize>()
-        + gitstatus::display_width(separator) * 2;
-    let model_budget = width.saturating_sub(detail_width + 3);
-    let model = gitstatus::truncate_cells(
-        if app.model.is_empty() {
-            "model ?"
-        } else {
-            &app.model
-        },
-        model_budget,
-    );
-    let mut spans = vec![
-        Span::styled(model, theme::text()),
-        Span::styled(" · ", theme::dim()),
-    ];
+        + gitstatus::display_width(FIGURE_SEPARATOR) * figures.len();
+    let model = gitstatus::truncate_cells(model_name, width.saturating_sub(figures_width));
     let pressure = app
         .context_used
         .zip(app.context_limit)
         .is_some_and(|(used, limit)| limit > 0 && used as f64 / limit as f64 >= 0.8);
-    for (index, group) in groups.into_iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(separator, theme::dim()));
-        }
-        let style = if (index == 0 && pressure) || (index == 2 && app.cost_total.is_some()) {
-            theme::gold()
-        } else {
-            theme::text()
+    let mut spans = vec![Span::styled(model, theme::text())];
+    for (figure, text) in figures {
+        spans.push(Span::styled(FIGURE_SEPARATOR, theme::dim()));
+        let style = match figure {
+            Figure::Context if pressure => theme::gold(),
+            Figure::Cost if app.cost_total.is_some() => theme::gold(),
+            Figure::Tool => theme::accent(),
+            Figure::Agents => theme::dim(),
+            _ => theme::text(),
         };
-        spans.push(Span::styled(group, style));
+        spans.push(Span::styled(text, style));
     }
     Line::from(bounded_spans(spans, width))
 }
@@ -351,18 +413,204 @@ mod tests {
     use crate::tui::icons::IconSet;
     use kaji::agents::AgentEvent;
     use kaji::conversation::message::Message;
-    use rmcp::model::CallToolRequestParams;
+    use kaji::providers::base::{ProviderStats, ProviderUsage, Usage};
+    use rmcp::model::{CallToolRequestParams, CallToolResult};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use test_case::test_case;
 
     #[test]
     fn positive_costs_never_round_to_zero_and_unknown_is_explicit() {
-        assert_eq!(format_cost(None, false), "cost ?");
-        assert_eq!(format_cost(Some(0.0), false), "est. $0.00");
-        assert_eq!(format_cost(Some(0.0012), false), "est. $0.0012");
-        assert_eq!(format_cost(Some(0.000001), true), "partial $<0.0001");
-        assert_eq!(format_cost(Some(f64::NAN), false), "cost ?");
+        assert_eq!(format_cost(None, false), "$?");
+        assert_eq!(format_cost(Some(0.0), false), "$0.00");
+        assert_eq!(format_cost(Some(0.31), false), "$0.31");
+        assert_eq!(format_cost(Some(0.0012), false), "$0.0012");
+        assert_eq!(format_cost(Some(0.000001), true), "≥$<0.0001");
+        assert_eq!(format_cost(Some(12_345.0), false), "$1e4");
+        assert_eq!(format_cost(Some(f64::NAN), false), "$?");
+    }
+
+    fn full_figures() -> LiveFigures {
+        LiveFigures {
+            context: "ctx 42%".to_string(),
+            cost: "$0.31".to_string(),
+            last: Some("last in 12k (cache 83%) out 640".to_string()),
+            ttfb: Some("ttfb 0.8s".to_string()),
+            tool: Some("shell 12s".to_string()),
+            agents: Some("2 agents".to_string()),
+        }
+    }
+
+    #[test_case(0, ""; "width_0")]
+    #[test_case(20, "ctx 42% · $0.31"; "width_20")]
+    #[test_case(40, "ctx 42% · $0.31 · shell 12s"; "width_40")]
+    #[test_case(80, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · ttfb 0.8s · shell 12s"; "width_80")]
+    #[test_case(120, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · ttfb 0.8s · shell 12s · 2 agents"; "width_120")]
+    fn figures_drop_from_the_least_needed_when_narrow(width: usize, expected: &str) {
+        assert_eq!(full_figures().fit_text(width), expected);
+    }
+
+    #[test]
+    fn a_context_wider_than_the_terminal_is_cut_not_wrapped() {
+        let figures = full_figures();
+        for width in 0..8 {
+            let text = figures.fit_text(width);
+            assert!(
+                gitstatus::display_width(&text) <= width,
+                "{width}: {text:?}"
+            );
+            assert!(!text.contains('\n'));
+        }
+        assert_eq!(figures.fit_text(5), "ctx …");
+    }
+
+    /// Every combination of the optional figures, at every reference width:
+    /// never wider than the terminal, always in display order, and a figure is
+    /// only missing if every figure dropped before it is missing too.
+    #[test]
+    fn every_shown_and_hidden_combination_fits_in_priority_order() {
+        const DISPLAY: [Figure; 6] = [
+            Figure::Context,
+            Figure::Cost,
+            Figure::Last,
+            Figure::Ttfb,
+            Figure::Tool,
+            Figure::Agents,
+        ];
+        let full = full_figures();
+        for mask in 0u8..16 {
+            let figures = LiveFigures {
+                last: full.last.clone().filter(|_| mask & 1 != 0),
+                ttfb: full.ttfb.clone().filter(|_| mask & 2 != 0),
+                tool: full.tool.clone().filter(|_| mask & 4 != 0),
+                agents: full.agents.clone().filter(|_| mask & 8 != 0),
+                ..full.clone()
+            };
+            let present: Vec<Figure> = figures.shown().iter().map(|(f, _)| *f).collect();
+            for width in [0, 20, 40, 80, 120] {
+                let fitted = figures.fit(width);
+                let text = figures.fit_text(width);
+                assert!(
+                    gitstatus::display_width(&text) <= width,
+                    "{mask:04b}@{width}: {text:?}"
+                );
+                let kept: Vec<Figure> = fitted.iter().map(|(f, _)| *f).collect();
+                let order: Vec<usize> = kept
+                    .iter()
+                    .map(|f| DISPLAY.iter().position(|d| d == f).unwrap())
+                    .collect();
+                assert!(order.windows(2).all(|w| w[0] < w[1]), "{mask:04b}@{width}");
+                if width > 0 {
+                    assert!(kept.contains(&Figure::Context), "{mask:04b}@{width}");
+                }
+                for (index, dropped) in DROP_ORDER.iter().enumerate() {
+                    if present.contains(dropped) && !kept.contains(dropped) {
+                        assert!(
+                            DROP_ORDER[..index]
+                                .iter()
+                                .all(|earlier| !kept.contains(earlier)),
+                            "{mask:04b}@{width}: {dropped:?} dropped before {kept:?}"
+                        );
+                    }
+                }
+                if width >= 120 {
+                    assert_eq!(kept, present, "{mask:04b}@{width}: all fit");
+                }
+            }
+        }
+    }
+
+    fn usage_event(cost: Option<f64>) -> AgentEvent {
+        let mut usage = ProviderUsage::new(
+            "mock-model".to_string(),
+            Usage::new(Some(12_400), Some(640), Some(13_040)).with_cache_tokens(Some(10_292), None),
+        );
+        usage.stats = Some(ProviderStats {
+            time_to_first_token_ms: Some(800),
+            ..ProviderStats::default()
+        });
+        usage.cost = cost;
+        AgentEvent::Usage(usage)
+    }
+
+    fn tool_response(id: &str) -> AgentEvent {
+        AgentEvent::Message(
+            Message::user().with_tool_response(id, Ok(CallToolResult::success(vec![]))),
+        )
+    }
+
+    /// The legacy loop yields a call's usage before its tool request and
+    /// carries the cost; the state machine emits it after the messages,
+    /// without cost. Both must light the same figures.
+    #[test_case(true; "legacy")]
+    #[test_case(false; "state_machine")]
+    fn tool_and_usage_events_update_the_bar(legacy: bool) {
+        let _theme = theme::test_guard();
+        let mut app = app_at("/tmp/project");
+        app.model = "mock-model".to_string();
+        app.turn_active = true;
+        let before = text(&render_telemetry(&app, 160));
+        assert!(!before.contains("last "), "{before}");
+        assert!(!before.contains("ttfb"), "{before}");
+
+        let usage = usage_event(legacy.then_some(0.01));
+        if legacy {
+            app.apply_agent_event(&usage);
+        }
+        running_tool(&mut app, "shell");
+        if !legacy {
+            app.apply_agent_event(&usage);
+        }
+        let running = text(&render_telemetry(&app, 160));
+        assert!(running.contains("shell 0s"), "{running}");
+        assert!(
+            running.contains("last in 12k (cache 83%) out 640"),
+            "{running}"
+        );
+        assert!(running.contains("ttfb 0.8s"), "{running}");
+
+        app.apply_agent_event(&tool_response("t1"));
+        let done = text(&render_telemetry(&app, 160));
+        assert!(!done.contains("shell"), "{done}");
+        assert!(done.contains("last in 12k"), "{done}");
+    }
+
+    #[test]
+    fn the_oldest_running_tool_is_named_with_the_count_of_the_others() {
+        let _theme = theme::test_guard();
+        let mut app = app_at("/tmp/project");
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::assistant()
+                .with_tool_request("a", Ok(CallToolRequestParams::new("shell")))
+                .with_tool_request("b", Ok(CallToolRequestParams::new("read"))),
+        ));
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::assistant().with_tool_request("c", Ok(CallToolRequestParams::new("write"))),
+        ));
+
+        let figures = LiveFigures::from_app(&app);
+        assert_eq!(figures.tool.as_deref(), Some("shell 0s +2"));
+
+        app.apply_agent_event(&tool_response("a"));
+        let figures = LiveFigures::from_app(&app);
+        assert_eq!(figures.tool.as_deref(), Some("read 0s +1"));
+    }
+
+    #[test]
+    fn running_agents_are_counted_and_hidden_at_zero() {
+        let _theme = theme::test_guard();
+        let mut app = app_at("/tmp/project");
+        assert_eq!(LiveFigures::from_app(&app).agents, None);
+        running_blade(&mut app, "t1");
+        assert_eq!(
+            LiveFigures::from_app(&app).agents.as_deref(),
+            Some("1 agent")
+        );
+        running_blade(&mut app, "t2");
+        assert_eq!(
+            LiveFigures::from_app(&app).agents.as_deref(),
+            Some("2 agents")
+        );
     }
 
     #[test]
@@ -377,18 +625,24 @@ mod tests {
         app.tokens_total_in = 12000;
         app.tokens_total_out = 2400;
         app.cost_total = Some(0.0012);
+        app.apply_agent_event(&usage_event(None));
         for width in [40, 80, 120, 200] {
             let line = render_telemetry(&app, width);
             let rendered = text(&line);
             assert!(line.width() <= usize::from(width), "{width}: {rendered}");
             assert!(rendered.contains("deep"), "{width}: {rendered}");
-            assert!(rendered.contains("ctx"), "{width}: {rendered}");
-            assert!(
-                rendered.contains('↑') && rendered.contains('↓'),
+            assert!(rendered.contains("ctx 3%"), "{width}: {rendered}");
+            assert!(rendered.contains("$0.0012"), "{width}: {rendered}");
+            assert_eq!(
+                rendered.contains("last in"),
+                width >= 80,
                 "{width}: {rendered}"
             );
-            assert!(rendered.contains("0012"), "{width}: {rendered}");
         }
+        assert_eq!(
+            text(&render_telemetry(&app, 120)),
+            "deepseek-v4.1-flash · ctx 3% · $0.0012 · last in 12k (cache 83%) out 640 · ttfb 0.8s"
+        );
     }
 
     #[test]
@@ -658,17 +912,18 @@ mod tests {
     }
 
     #[test]
-    fn session_scope_does_not_switch_to_turn_tokens_while_active() {
+    fn the_last_call_shows_one_call_not_the_turn_or_the_session() {
         let _theme = theme::test_guard();
         let mut app = app_at("/tmp/project");
         app.turn_active = true;
         app.usage_ready = true;
-        app.usage_refreshing = false;
-        app.tokens_turn_in = 120;
         app.tokens_total_in = 99000;
+        app.apply_agent_event(&usage_event(None));
+        app.apply_agent_event(&usage_event(None));
         let line = text(&render_telemetry(&app, 120));
-        assert!(line.contains("session tokens 99k↑"), "{line}");
-        assert!(!line.contains("120↑"), "{line}");
+        assert!(line.contains("last in 12k (cache 83%) out 640"), "{line}");
+        assert!(!line.contains("99k"), "{line}");
+        assert!(!line.contains("24k"), "{line}");
     }
 
     #[test]
