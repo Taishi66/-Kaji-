@@ -76,10 +76,11 @@ impl LinuxSandbox {
             }
             Err(error) => format!("cannot run /usr/bin/bwrap: {error}"),
         };
-        bail!(
-            "{}",
-            startup_failure(&cause, user_namespaces_restricted_by_apparmor())
-        )
+        Err(super::SandboxUnavailable {
+            cause,
+            apparmor_restricts_user_namespaces: user_namespaces_restricted_by_apparmor(),
+        }
+        .into())
     }
 
     pub(super) fn command(
@@ -183,18 +184,6 @@ fn acquire_released_lock(lock: &File) -> Result<()> {
 
 const LOCK_REFUSED: &str =
     "workspace shell sandbox is busy or its lock is unavailable; no host fallback is allowed";
-
-fn startup_failure(cause: &str, apparmor_restricts_user_namespaces: bool) -> String {
-    let mut message = format!(
-        "The workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace) could not start on this host, so the command was NOT run. kaji never runs it outside the sandbox instead. Cause: {cause}"
-    );
-    if apparmor_restricts_user_namespaces {
-        message.push_str(
-            "\nThis host restricts unprivileged user namespaces through AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1), which keeps bubblewrap from building the sandbox.",
-        );
-    }
-    message
-}
 
 fn user_namespaces_restricted_by_apparmor() -> bool {
     std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
@@ -455,13 +444,19 @@ mod tests {
     #[test]
     fn a_sandbox_that_cannot_start_says_the_command_did_not_run() {
         let cause = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
-        let message = startup_failure(cause, false);
+        let failure = |apparmor| {
+            super::super::SandboxUnavailable {
+                cause: cause.to_string(),
+                apparmor_restricts_user_namespaces: apparmor,
+            }
+            .to_string()
+        };
+        let message = failure(false);
         assert!(message.contains("could not start"), "{message}");
         assert!(message.contains("the command was NOT run"), "{message}");
         assert!(message.ends_with(&format!("Cause: {cause}")), "{message}");
         assert!(!message.contains("AppArmor"), "{message}");
-        assert!(startup_failure(cause, true)
-            .contains("kernel.apparmor_restrict_unprivileged_userns = 1"));
+        assert!(failure(true).contains("kernel.apparmor_restrict_unprivileged_userns = 1"));
     }
 
     #[test]

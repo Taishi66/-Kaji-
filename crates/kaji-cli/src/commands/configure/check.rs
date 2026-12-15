@@ -142,7 +142,7 @@ pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
     items.extend(provider_items(config, options).await);
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
-    items.push(sandbox_item().await);
+    items.push(sandbox_item(config).await);
     items.push(telemetry_item(config));
     CheckReport { items }
 }
@@ -461,6 +461,43 @@ async fn connector_items(_config: &Config, _options: CheckOptions) -> Vec<CheckI
     Vec::new()
 }
 
+/// The workspace sandbox is configured but cannot start here: every shell
+/// command is refused. Says why, and what an administrator can do; the
+/// AppArmor facts come from the sysctl the sandbox reads, the remedies are
+/// not tried by kaji.
+pub fn sandbox_unavailable_item(
+    os: &str,
+    cause: &str,
+    apparmor_restricts_user_namespaces: bool,
+    locked_by_team: bool,
+) -> CheckItem {
+    let mut detail = format!(
+        "workspace, cannot start on {os}, so every shell command is refused (kaji never runs one outside the sandbox). Cause: {cause}"
+    );
+    if apparmor_restricts_user_namespaces {
+        detail.push_str(
+            ". This host restricts unprivileged user namespaces through AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1): bubblewrap (/usr/bin/bwrap) cannot build the sandbox unless an AppArmor profile lets it create user namespaces",
+        );
+    }
+    let turn_off = if locked_by_team {
+        "set KAJI_SHELL_SANDBOX: off in the team file"
+    } else {
+        "kaji configure set KAJI_SHELL_SANDBOX off"
+    };
+    let fix = if apparmor_restricts_user_namespaces {
+        format!(
+            "an administrator can install an AppArmor profile for /usr/bin/bwrap that grants `userns` (for example `profile bwrap /usr/bin/bwrap flags=(unconfined) {{ userns, }}` in /etc/apparmor.d/bwrap, loaded with `apparmor_parser -r /etc/apparmor.d/bwrap`), or set kernel.apparmor_restrict_unprivileged_userns=0 for the whole host; not verified on this host; until then {turn_off}"
+        )
+    } else if os == "linux" {
+        format!(
+            "install bubblewrap (/usr/bin/bwrap) and allow unprivileged user namespaces, or {turn_off}"
+        )
+    } else {
+        turn_off.to_string()
+    };
+    CheckItem::new("sandbox", "Shell sandbox", Status::Fail, detail).fix(fix)
+}
+
 pub fn ca_item(config: &Config) -> CheckItem {
     let Ok(path) = config.get_param::<String>(settings::CA_CERT_KEY) else {
         return CheckItem::new("ca", "Company CA", Status::Ok, "system certificates only");
@@ -487,9 +524,9 @@ pub fn ca_item(config: &Config) -> CheckItem {
     }
 }
 
-async fn sandbox_item() -> CheckItem {
+async fn sandbox_item(config: &Config) -> CheckItem {
     use kaji::agents::platform_extensions::developer::sandbox::{
-        check_workspace_sandbox, configured_mode, ShellSandbox,
+        check_workspace_sandbox, configured_mode, SandboxUnavailable, ShellSandbox,
     };
     let mode = match configured_mode() {
         Ok(mode) => mode,
@@ -509,17 +546,18 @@ async fn sandbox_item() -> CheckItem {
             Status::Ok,
             format!("workspace, available on {os}"),
         ),
-        Ok(Err(error)) => CheckItem::new(
-            "sandbox",
-            "Shell sandbox",
-            Status::Fail,
-            format!("workspace, unavailable on {os}: {error:#}"),
-        )
-        .fix(if os == "linux" {
-            "install bubblewrap (/usr/bin/bwrap) with user namespaces enabled"
-        } else {
-            "kaji configure set KAJI_SHELL_SANDBOX off"
-        }),
+        Ok(Err(error)) => {
+            let locked = config.is_locked(&["KAJI_SHELL_SANDBOX"]);
+            match error.downcast_ref::<SandboxUnavailable>() {
+                Some(unavailable) => sandbox_unavailable_item(
+                    os,
+                    &unavailable.cause,
+                    unavailable.apparmor_restricts_user_namespaces,
+                    locked,
+                ),
+                None => sandbox_unavailable_item(os, &format!("{error:#}"), false, locked),
+            }
+        }
         Err(error) => CheckItem::new(
             "sandbox",
             "Shell sandbox",

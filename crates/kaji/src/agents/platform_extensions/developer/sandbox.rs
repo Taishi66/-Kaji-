@@ -63,6 +63,34 @@ impl ShellSandbox {
     }
 }
 
+/// The workspace sandbox cannot be built on this host. Shell commands are
+/// refused, never run outside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxUnavailable {
+    /// What bubblewrap reported.
+    pub cause: String,
+    /// `kernel.apparmor_restrict_unprivileged_userns` reads 1.
+    pub apparmor_restricts_user_namespaces: bool,
+}
+
+impl std::fmt::Display for SandboxUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace) could not start on this host, so the command was NOT run. kaji never runs it outside the sandbox instead. Cause: {}",
+            self.cause
+        )?;
+        if self.apparmor_restricts_user_namespaces {
+            f.write_str(
+                "\nThis host restricts unprivileged user namespaces through AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1), which keeps bubblewrap from building the sandbox. `kaji configure --check` says what an administrator can do.",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SandboxUnavailable {}
+
 /// The shell sandbox mode configured for this process.
 pub fn configured_mode() -> Result<ShellSandbox> {
     ShellSandbox::from_env()

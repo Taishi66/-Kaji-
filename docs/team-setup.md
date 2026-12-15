@@ -85,7 +85,11 @@ locked:
   KAJI_PROVIDER: litellm
   LITELLM_HOST: <GATEWAY_URL>            # e.g. https://llm-gateway.<your-domain>
   KAJI_CA_CERT_PATH: /etc/ssl/certs/<company-ca>.pem
-  KAJI_SHELL_SANDBOX: workspace          # 'off' or 'workspace'
+  # Lock the shell sandbox only after `kaji configure --check` reports
+  # `ok  Shell sandbox  workspace, available` on your machines: see
+  # "Shell sandbox prerequisites" below. Locked but unable to start, it
+  # refuses every shell command.
+  # KAJI_SHELL_SANDBOX: workspace
   never_allow:
     - shell(rm -rf *)
     - shell(git push --force *)
@@ -129,7 +133,7 @@ Check the file on the machine where it is installed:
 kaji configure --check --offline
 ```
 
-The first line reports the team file: `ok    Team file      /etc/kaji/team.yaml: 8 locked, 5 defaults` (one per top-level key),
+The first line reports the team file: `ok    Team file      /etc/kaji/team.yaml: 7 locked, 5 defaults` (one per top-level key; 8 locked once `KAJI_SHELL_SANDBOX` is uncommented),
 or `fail` with the key at fault.
 
 ## 5. Keys a team file accepts
@@ -165,9 +169,54 @@ way to skip, `kaji configure --check` reports it missing as `fail`, and no
 session starts until it is set; kaji names the token and the command that
 stores it (`kaji configure secret set <NAME>`, value on stdin).
 
-The workspace sandbox needs `/usr/bin/bwrap` (bubblewrap) on Linux and
-`/usr/bin/sandbox-exec` on macOS; `kaji configure --check` says whether it
-works on the machine.
+### Shell sandbox prerequisites
+
+`KAJI_SHELL_SANDBOX: workspace` runs every shell command of the agent inside a
+sandbox limited to the project directory. When the sandbox cannot start, the
+command is refused with the cause; kaji never runs it outside the sandbox
+instead, and background processes are always refused under `workspace`. A
+team file that locks `workspace` on machines where the sandbox cannot start
+therefore leaves developers with no shell command at all. Run
+`kaji configure --check --offline` on one machine of each kind first: the
+`Shell sandbox` line must read `ok`.
+
+- **macOS** needs `/usr/bin/sandbox-exec` (part of macOS).
+- **Linux** needs bubblewrap at `/usr/bin/bwrap` and unprivileged user
+  namespaces.
+- **Ubuntu 24.04**: on the Ubuntu 24.04.5 host kaji was tested on
+  (bubblewrap 0.9.0, AppArmor 4.0.1), installing bubblewrap was not enough.
+  The sysctl `kernel.apparmor_restrict_unprivileged_userns` is `1` and no
+  AppArmor profile in `/etc/apparmor.d` names `bwrap`, so bubblewrap gets no
+  capability inside its user namespace and the check fails with
+  `Cause: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`, then
+  names the sysctl. Check the value with
+  `sysctl kernel.apparmor_restrict_unprivileged_userns` (reading it needs no
+  privilege).
+
+What an administrator can do on such a host. **Neither step was verified on
+the test host**; re-run `kaji configure --check --offline` afterwards:
+
+1. Give `/usr/bin/bwrap` an AppArmor profile that allows user namespaces,
+   modelled on Ubuntu's own `/etc/apparmor.d/lxc-usernsexec`. As root, write
+   `/etc/apparmor.d/bwrap`:
+
+   ```
+   abi <abi/4.0>,
+   include <tunables/global>
+
+   profile bwrap /usr/bin/bwrap flags=(unconfined) {
+     userns,
+     include if exists <local/bwrap>
+   }
+   ```
+
+   then load it with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. This
+   lets every user run bubblewrap with user namespaces, not only kaji.
+2. Or set `kernel.apparmor_restrict_unprivileged_userns=0`, which lifts the
+   restriction for every program on the host.
+
+Until one of them works, keep `KAJI_SHELL_SANDBOX: off` (or leave the key out)
+on those machines.
 
 ## 6. Silent rollout (no question asked)
 

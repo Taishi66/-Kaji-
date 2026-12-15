@@ -764,3 +764,41 @@ async fn the_check_warns_for_an_optional_team_token_and_fails_for_a_required_one
         "{item:?}"
     );
 }
+
+#[test]
+fn a_sandbox_that_cannot_start_says_why_and_what_an_administrator_can_do() {
+    use kaji_cli::commands::configure::check::sandbox_unavailable_item;
+    let cause = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
+
+    let item = sandbox_unavailable_item("linux", cause, true, true);
+    assert_eq!(item.status, Status::Fail);
+    assert!(item.detail.contains(cause), "{item:?}");
+    assert!(
+        item.detail.contains("every shell command is refused"),
+        "{item:?}"
+    );
+    assert!(
+        item.detail
+            .contains("kernel.apparmor_restrict_unprivileged_userns = 1"),
+        "{item:?}"
+    );
+    assert!(!item.detail.contains("the command was NOT run"), "{item:?}");
+    let fix = item.fix.unwrap();
+    for expected in [
+        "AppArmor profile",
+        "/usr/bin/bwrap",
+        "userns",
+        "not verified on this host",
+        "KAJI_SHELL_SANDBOX: off in the team file",
+    ] {
+        assert!(fix.contains(expected), "{expected}: {fix}");
+    }
+
+    let item = sandbox_unavailable_item("linux", "bwrap: No permissions", false, false);
+    let fix = item.fix.unwrap();
+    assert!(!fix.contains("AppArmor"), "{fix}");
+    assert!(
+        fix.contains("kaji configure set KAJI_SHELL_SANDBOX off"),
+        "{fix}"
+    );
+}
