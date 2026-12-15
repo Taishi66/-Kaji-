@@ -5,7 +5,7 @@ use crate::tui::app::{App, CommandGroup, COMMANDS};
 use crate::tui::chrome;
 use crate::tui::{gitstatus, theme};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::cell::Cell;
 
@@ -245,6 +245,85 @@ pub fn lines(mouse_enabled: bool) -> Vec<Line<'static>> {
     lines
 }
 
+/// Narrower than this, a description starts on the line under its key.
+const MIN_FIRST_ROOM: usize = 8;
+
+/// Greedy word wrap in cells: `first` cells on the first line, `rest` on the
+/// others; a word wider than its line is cut.
+fn wrap_words(text: &str, first: usize, rest: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let room = if out.is_empty() { first } else { rest };
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if gitstatus::display_width(&candidate) <= room {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
+        let room = if out.is_empty() { first } else { rest };
+        line = gitstatus::truncate_cells(word, room);
+    }
+    out.push(line);
+    out
+}
+
+/// [`lines`] laid out for `width` cells: a description too long for its row
+/// continues under itself, never back under the key column.
+pub fn wrapped_lines(mouse_enabled: bool, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (index, section) in sections(mouse_enabled).into_iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(
+            gitstatus::truncate_cells(section.title, width),
+            theme::title(),
+        )));
+        let column = key_column(&section);
+        let indent = match 2 + column + 3 {
+            full if width.saturating_sub(full) >= MIN_FIRST_ROOM => full,
+            _ => 4.min(width / 2),
+        };
+        let rest = width.saturating_sub(indent).max(1);
+        for (key, desc) in section.rows {
+            let pad = column.saturating_sub(gitstatus::display_width(&key));
+            let lead = format!("  {key}{}   ", " ".repeat(pad));
+            let first_room = width.saturating_sub(gitstatus::display_width(&lead));
+            let mut chunks = if first_room >= MIN_FIRST_ROOM {
+                wrap_words(&desc, first_room, rest)
+            } else {
+                lines.push(Line::from(Span::styled(
+                    gitstatus::truncate_cells(lead.trim_end(), width),
+                    theme::accent(),
+                )));
+                wrap_words(&desc, rest, rest)
+            }
+            .into_iter();
+            if first_room >= MIN_FIRST_ROOM {
+                let first = chunks.next().unwrap_or_default();
+                lines.push(Line::from(vec![
+                    Span::styled(lead, theme::accent()),
+                    Span::styled(first, theme::text()),
+                ]));
+            }
+            for chunk in chunks {
+                lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(indent)),
+                    Span::styled(chunk, theme::text()),
+                ]));
+            }
+        }
+    }
+    lines
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     let Some(view) = &app.help else {
         return;
@@ -258,9 +337,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     let inner_width = width - 2;
     let view_rows = usize::from(height - 2);
-    let text = Text::from(lines(app.mouse_enabled));
-    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
-    let rows = paragraph.line_count(inner_width);
+    let text = Text::from(wrapped_lines(app.mouse_enabled, usize::from(inner_width)));
+    let rows = text.lines.len();
+    let paragraph = Paragraph::new(text);
     let max_scroll = rows.saturating_sub(view_rows);
     view.max_scroll.set(max_scroll);
     let first = view.scroll.min(max_scroll);
@@ -287,6 +366,40 @@ mod tests {
     use kaji::agents::execute_commands::list_commands;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use std::collections::HashSet;
+
+    /// A long description wraps under itself: every continuation row starts
+    /// at the description column, and no row is wider than the overlay.
+    #[test]
+    fn a_long_description_continues_under_itself() {
+        for width in [28usize, 56, 76, 106] {
+            let rows: Vec<String> = wrapped_lines(true, width)
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
+            for row in &rows {
+                assert!(
+                    gitstatus::display_width(row) <= width,
+                    "{width}: {row:?} overflows"
+                );
+            }
+            let goal = rows
+                .iter()
+                .position(|row| row.trim_start().starts_with("/goal"))
+                .expect("/goal row");
+            let column = rows[goal].find("show goal").expect("description");
+            if width < 80 {
+                let next = &rows[goal + 1];
+                assert!(
+                    next.len() > column && next[..column].trim().is_empty(),
+                    "{width}: {next:?} starts left of column {column}"
+                );
+            }
+        }
+        assert_eq!(
+            wrap_words("one two three four", 7, 5),
+            vec!["one two", "three", "four"]
+        );
+    }
 
     fn plain_text(mouse_enabled: bool) -> String {
         lines(mouse_enabled)
