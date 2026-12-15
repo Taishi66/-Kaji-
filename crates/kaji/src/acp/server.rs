@@ -359,6 +359,15 @@ fn extract_use_login_shell_path(args: &InitializeRequest) -> bool {
         .unwrap_or(false)
 }
 
+/// A client terminal runs commands on the client's host, outside the
+/// workspace sandbox, so the shell stays in kaji unless the sandbox is off.
+fn client_terminal_allowed() -> bool {
+    matches!(
+        crate::agents::platform_extensions::developer::sandbox::configured_mode(),
+        Ok(crate::agents::platform_extensions::developer::sandbox::ShellSandbox::Off)
+    )
+}
+
 fn mcp_server_to_extension_config(mcp_server: McpServer) -> Result<ExtensionConfig, String> {
     match mcp_server {
         McpServer::Stdio(stdio) => {
@@ -799,7 +808,8 @@ impl KajiAcpAgent {
             .get()
             .cloned()
             .unwrap_or_default();
-        let client_terminal = self.client_terminal.get().copied().unwrap_or(false);
+        let client_terminal =
+            self.client_terminal.get().copied().unwrap_or(false) && client_terminal_allowed();
         if !client_fs_capabilities.read_text_file
             && !client_fs_capabilities.write_text_file
             && !client_terminal

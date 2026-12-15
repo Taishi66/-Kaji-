@@ -1,0 +1,279 @@
+//! Tool calls other than the shell that could run code or write files on the
+//! host. Under `KAJI_SHELL_SANDBOX=workspace` each one either stays inside the
+//! workspace write rules of the shell sandbox or is refused before it runs.
+
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use rmcp::model::JsonObject;
+
+use super::{resolve_workspace, ShellSandbox, PROTECTED, SANDBOX_ENV};
+use crate::agents::platform_extensions::developer::edit::resolve_path;
+
+const HOW_TO_CHANGE: &str =
+    "To run it, relaunch kaji with KAJI_SHELL_SANDBOX=off, unless a team file locks the setting.";
+
+enum Guard<'a> {
+    Refuse(&'static str),
+    /// A path the call writes; relative paths resolve against the session
+    /// working directory when `session_relative`, else the process directory.
+    Write {
+        path: &'a str,
+        session_relative: bool,
+    },
+}
+
+fn argument<'a>(arguments: Option<&'a JsonObject>, key: &str) -> Option<&'a str> {
+    arguments?.get(key)?.as_str()
+}
+
+fn guard<'a>(extension: &str, tool: &str, arguments: Option<&'a JsonObject>) -> Option<Guard<'a>> {
+    let write = |key: &str, session_relative: bool| {
+        argument(arguments, key).map(|path| Guard::Write {
+            path,
+            session_relative,
+        })
+    };
+    let operation = |key: &str, writing: &[&str]| {
+        argument(arguments, key).is_some_and(|value| writing.contains(&value))
+    };
+    match (extension, tool) {
+        ("developer", "write" | "edit") => write("path", true),
+        ("summon", "delegate") => write("working_dir", true),
+        ("computercontroller", "automation_script") => Some(Guard::Refuse(
+            "computercontroller automation_script runs scripts on the host, outside the workspace sandbox; use the shell tool, which runs inside it",
+        )),
+        ("computercontroller", "computer_control") => Some(Guard::Refuse(
+            "computercontroller computer_control drives the desktop and runs host scripts outside the workspace sandbox",
+        )),
+        ("computercontroller", "docx_tool") if operation("operation", &["update_doc"]) => {
+            write("path", false)
+        }
+        ("computercontroller", "xlsx_tool") if operation("operation", &["update_cell", "save"]) => {
+            write("path", false)
+        }
+        ("computercontroller", "cache") if operation("command", &["delete"]) => write("path", false),
+        ("scheduler", "manage_schedule") if operation("action", &["create", "run_now"]) => {
+            Some(Guard::Refuse(
+                "scheduling or starting a recipe run is refused: a scheduled run starts the recipe's own extensions and commands outside the workspace sandbox",
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Why this tool call may not run under the configured sandbox mode, or `None`
+/// when it may. An unreadable sandbox setting refuses every guarded call.
+pub(crate) fn tool_call_refusal(
+    extension: &str,
+    tool: &str,
+    arguments: Option<&JsonObject>,
+    working_dir: Option<&Path>,
+) -> Option<String> {
+    let guard = guard(extension, tool, arguments)?;
+    match ShellSandbox::from_env() {
+        Ok(ShellSandbox::Off) => None,
+        Ok(ShellSandbox::Workspace) => refusal(guard, working_dir),
+        Err(error) => Some(format!(
+            "{extension} {tool} was not run: {error}, so the workspace sandbox rules cannot be checked."
+        )),
+    }
+}
+
+fn refusal(guard: Guard<'_>, working_dir: Option<&Path>) -> Option<String> {
+    let reason = match guard {
+        Guard::Refuse(reason) => reason.to_string(),
+        Guard::Write {
+            path,
+            session_relative,
+        } => {
+            let target = resolve_path(path, session_relative.then_some(working_dir).flatten());
+            check_workspace_write(&target, working_dir)
+                .err()?
+                .to_string()
+        }
+    };
+    Some(format!(
+        "Refused under {SANDBOX_ENV}=workspace: {reason}. {HOW_TO_CHANGE}"
+    ))
+}
+
+/// Allows `target` only where the sandboxed shell could write it: inside the
+/// session workspace, outside its protected metadata directories, with
+/// symbolic links resolved.
+pub(crate) fn check_workspace_write(target: &Path, working_dir: Option<&Path>) -> Result<()> {
+    let workspace = resolve_workspace(working_dir)?;
+    let resolved = resolve_existing_prefix(target)?;
+    let Ok(relative) = resolved.strip_prefix(&workspace) else {
+        bail!(
+            "{} is outside the workspace {}",
+            target.display(),
+            workspace.display()
+        );
+    };
+    if let Some(Component::Normal(first)) = relative.components().next() {
+        if let Some(name) = PROTECTED
+            .iter()
+            .find(|name| first.to_string_lossy().eq_ignore_ascii_case(name))
+        {
+            bail!(
+                "{} is inside the protected {name} directory of the workspace",
+                target.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalizes the longest prefix of `target` that exists and appends the
+/// rest, which must be plain names: a write would create them as directories.
+fn resolve_existing_prefix(target: &Path) -> Result<PathBuf> {
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut existing = target;
+    while existing.symlink_metadata().is_err() {
+        let name = existing
+            .file_name()
+            .with_context(|| format!("{} cannot be resolved", target.display()))?;
+        missing.push(name.to_os_string());
+        existing = existing
+            .parent()
+            .with_context(|| format!("{} cannot be resolved", target.display()))?;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .with_context(|| format!("{} cannot be resolved", target.display()))?;
+    resolved.extend(missing.iter().rev());
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Project {
+        _root: tempfile::TempDir,
+        workspace: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn project() -> Project {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        Project {
+            workspace: workspace.canonicalize().unwrap(),
+            outside: outside.canonicalize().unwrap(),
+            _root: root,
+        }
+    }
+
+    fn check(project: &Project, target: impl AsRef<Path>) -> Result<()> {
+        check_workspace_write(target.as_ref(), Some(&project.workspace))
+    }
+
+    #[test]
+    fn writes_inside_the_workspace_are_allowed() {
+        let project = project();
+        check(&project, project.workspace.join("src/main.rs")).unwrap();
+        check(&project, project.workspace.join("new/dir/file.txt")).unwrap();
+        check(&project, &project.workspace).unwrap();
+    }
+
+    #[test]
+    fn writes_outside_the_workspace_are_refused() {
+        let project = project();
+        let error = check(&project, project.outside.join("file.txt")).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the workspace"),
+            "{error}"
+        );
+        check(&project, project.workspace.join("../outside/file.txt")).unwrap_err();
+        check(&project, project.workspace.join("missing/../../outside/x")).unwrap_err();
+    }
+
+    #[test]
+    fn protected_metadata_is_refused_in_any_case() {
+        let project = project();
+        for target in [
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            ".kaji/hooks.yaml",
+            ".agents/x",
+        ] {
+            let error = check(&project, project.workspace.join(target)).unwrap_err();
+            assert!(error.to_string().contains("protected"), "{target}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_are_followed_before_the_check() {
+        let project = project();
+        std::os::unix::fs::symlink(&project.outside, project.workspace.join("escape")).unwrap();
+        check(&project, project.workspace.join("escape/file.txt")).unwrap_err();
+        std::os::unix::fs::symlink(
+            project.outside.join("dangling"),
+            project.workspace.join("dangling"),
+        )
+        .unwrap();
+        check(&project, project.workspace.join("dangling")).unwrap_err();
+    }
+
+    #[test]
+    fn without_a_workspace_every_write_is_refused() {
+        let project = project();
+        check_workspace_write(&project.workspace.join("file.txt"), None).unwrap_err();
+    }
+
+    fn arguments(value: serde_json::Value) -> JsonObject {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn only_calls_that_run_code_or_write_are_guarded() {
+        let write = arguments(serde_json::json!({"path": "x", "operation": "update_doc"}));
+        let read = arguments(serde_json::json!({"path": "x", "operation": "extract_text"}));
+        let create = arguments(serde_json::json!({"action": "create"}));
+        let list = arguments(serde_json::json!({"action": "list"}));
+        assert!(guard("developer", "write", Some(&write)).is_some());
+        assert!(guard("developer", "shell", Some(&write)).is_none());
+        assert!(guard("computercontroller", "automation_script", None).is_some());
+        assert!(guard("computercontroller", "computer_control", None).is_some());
+        assert!(guard("computercontroller", "docx_tool", Some(&write)).is_some());
+        assert!(guard("computercontroller", "docx_tool", Some(&read)).is_none());
+        assert!(guard("computercontroller", "web_scrape", None).is_none());
+        assert!(guard("scheduler", "manage_schedule", Some(&create)).is_some());
+        assert!(guard("scheduler", "manage_schedule", Some(&list)).is_none());
+    }
+
+    #[test]
+    fn a_refusal_names_the_mode_and_how_to_change_it() {
+        let project = project();
+        let text = refusal(
+            Guard::Write {
+                path: project.outside.join("x").to_str().unwrap(),
+                session_relative: true,
+            },
+            Some(&project.workspace),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("Refused under KAJI_SHELL_SANDBOX=workspace"),
+            "{text}"
+        );
+        assert!(text.contains("KAJI_SHELL_SANDBOX=off"), "{text}");
+        let inside = project.workspace.join("x");
+        assert!(refusal(
+            Guard::Write {
+                path: inside.to_str().unwrap(),
+                session_relative: true,
+            },
+            Some(&project.workspace),
+        )
+        .is_none());
+    }
+}

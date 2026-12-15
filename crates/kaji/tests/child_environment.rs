@@ -50,10 +50,13 @@ async fn no_child_inherits_a_connector_token() {
     by_hand.arg("-c").arg(PROBE).without_connector_secrets();
     assert_eq!(run(by_hand).await, "unset:unset");
 
-    let output =
-        kaji::agents::retry::execute_shell_command(PROBE, std::time::Duration::from_secs(10))
-            .await
-            .unwrap();
+    let output = kaji::agents::retry::execute_shell_command(
+        PROBE,
+        std::time::Duration::from_secs(10),
+        std::path::Path::new("."),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "unset:unset"

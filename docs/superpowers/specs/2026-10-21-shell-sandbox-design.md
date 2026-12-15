@@ -76,6 +76,13 @@ resource containment, Linux/Windows support, complete syscall auditing or
 competitive superiority. Explicit host exceptions require a separately launched
 host-mode process chosen by the operator; there is no in-session escape button.
 
+Amended 2026-12-15: other model-triggered execution and write paths now follow
+the same mode at tool dispatch. Recipe retry commands run inside the sandbox;
+in-process write/edit and computercontroller document writes are held to the
+shell's workspace write rules; computercontroller scripts, scheduled recipe runs
+and ACP client terminals are refused. MCP servers, hooks, document readers and
+delegated provider runtimes remain outside, as above. See the README.
+
 Apple does not support custom SBPL profiles for third-party development:
 https://developer.apple.com/forums/thread/661939 . The local backend must therefore
 be exercised on supported releases and fail closed when unavailable. Current

@@ -24,7 +24,7 @@ use kaji::scheduler_trait::SchedulerTrait;
 use kaji::session::Session as KajiSession;
 use kaji::session_context::SESSION_ID_HEADER;
 use kaji_test_support::{ExpectedSessionId, TEST_MODEL};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -215,12 +215,124 @@ pub struct OpenAiFixture {
     queue: Arc<Mutex<VecDeque<(String, &'static str)>>>,
 }
 
+/// A file path baked into recorded exchanges, served to the agent as a path
+/// of the test's own, so concurrent test binaries never share a file.
+#[derive(Clone)]
+struct RecordedPath {
+    recorded: &'static str,
+    actual: String,
+}
+
+impl RecordedPath {
+    fn request(&self, body: &str) -> String {
+        body.replace(&self.actual, self.recorded)
+    }
+
+    /// The recording splits tool-call arguments across stream chunks, so each
+    /// call's whole argument string is rewritten into its first chunk.
+    fn response(&self, stream: &str) -> String {
+        let mut events: Vec<(&str, Option<serde_json::Value>)> = stream
+            .split_inclusive('\n')
+            .map(|line| {
+                let event = line
+                    .strip_prefix("data: ")
+                    .and_then(|data| serde_json::from_str(data.trim_end()).ok());
+                (line, event)
+            })
+            .collect();
+        let mut arguments: HashMap<u64, String> = HashMap::new();
+        for event in events.iter_mut().filter_map(|(_, event)| event.as_mut()) {
+            for_each_tool_arguments(event, |index, chunk| {
+                arguments
+                    .entry(index)
+                    .or_default()
+                    .push_str(chunk.as_str().unwrap_or_default());
+            });
+        }
+        let mut arguments: HashMap<u64, String> = arguments
+            .into_iter()
+            .map(|(index, text)| (index, text.replace(self.recorded, &self.actual)))
+            .collect();
+        let mut rewritten = String::with_capacity(stream.len());
+        for (line, event) in events {
+            match event {
+                Some(mut event) => {
+                    for_each_tool_arguments(&mut event, |index, chunk| {
+                        *chunk = arguments.remove(&index).unwrap_or_default().into();
+                    });
+                    rewritten.push_str("data: ");
+                    rewritten.push_str(&event.to_string());
+                    rewritten.push_str(line.strip_prefix(line.trim_end()).unwrap_or_default());
+                }
+                None => rewritten.push_str(line),
+            }
+        }
+        rewritten
+    }
+}
+
+fn for_each_tool_arguments(
+    event: &mut serde_json::Value,
+    mut visit: impl FnMut(u64, &mut serde_json::Value),
+) {
+    let Some(choices) = event
+        .get_mut("choices")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for choice in choices {
+        let Some(calls) = choice
+            .pointer_mut("/delta/tool_calls")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for call in calls {
+            let index = call
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            if let Some(chunk) = call
+                .pointer_mut("/function/arguments")
+                .filter(|chunk| chunk.is_string())
+            {
+                visit(index, chunk);
+            }
+        }
+    }
+}
+
 impl OpenAiFixture {
     /// Mock OpenAI streaming endpoint. Exchanges are (pattern, response) pairs.
     /// On mismatch, returns 417 of the diff in OpenAI error format.
     pub async fn new(
         exchanges: Vec<(String, &'static str)>,
         expected_session_id: Arc<dyn ExpectedSessionId>,
+    ) -> Self {
+        Self::start(exchanges, expected_session_id, None).await
+    }
+
+    /// Like `new`, for exchanges recorded against the fixed path `recorded`:
+    /// the agent works with `actual` instead, and the exchanges still match.
+    #[allow(dead_code)]
+    pub async fn with_recorded_path(
+        exchanges: Vec<(String, &'static str)>,
+        expected_session_id: Arc<dyn ExpectedSessionId>,
+        recorded: &'static str,
+        actual: &Path,
+    ) -> Self {
+        let recorded_path = RecordedPath {
+            recorded,
+            actual: actual.to_str().expect("UTF-8 test path").to_string(),
+        };
+        Self::start(exchanges, expected_session_id, Some(recorded_path)).await
+    }
+
+    async fn start(
+        exchanges: Vec<(String, &'static str)>,
+        expected_session_id: Arc<dyn ExpectedSessionId>,
+        recorded_path: Option<RecordedPath>,
     ) -> Self {
         let mock_server = MockServer::start().await;
         let queue = Arc::new(Mutex::new(VecDeque::from(exchanges.clone())));
@@ -243,6 +355,10 @@ impl OpenAiFixture {
                 let expected_session_id = expected_session_id.clone();
                 move |req: &wiremock::Request| {
                     let body = std::str::from_utf8(&req.body).unwrap_or("");
+                    let body = match &recorded_path {
+                        Some(recorded_path) => recorded_path.request(body),
+                        None => body.to_string(),
+                    };
 
                     // Validate session ID header
                     let actual = req
@@ -260,6 +376,10 @@ impl OpenAiFixture {
                     let (expected_body, response) = q.front().cloned().unwrap_or_default();
                     if !expected_body.is_empty() && body.contains(&expected_body) {
                         q.pop_front();
+                        let response = match &recorded_path {
+                            Some(recorded_path) => recorded_path.response(response),
+                            None => response.to_string(),
+                        };
                         return ResponseTemplate::new(200)
                             .insert_header("content-type", "text/event-stream")
                             .set_body_string(response);
@@ -670,6 +790,17 @@ impl TerminalFixture {
         assert!(
             queue.is_empty(),
             "terminal fixture has unconsumed calls: {queue:?}"
+        );
+    }
+
+    #[allow(dead_code)]
+    pub fn assert_not_called(&self) {
+        let errors = self.errors.lock().unwrap();
+        assert!(errors.is_empty(), "terminal fixture errors: {errors:?}");
+        let queue = self.queue.lock().unwrap();
+        assert!(
+            matches!(queue.front(), Some(TerminalCall::Create(..))),
+            "the client terminal was used: {queue:?}"
         );
     }
 }

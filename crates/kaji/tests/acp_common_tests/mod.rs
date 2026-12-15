@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SHELL_TEST_CONTENT: &str = "test-shell-content-98765";
+const RECORDED_READ_PATH: &str = "/tmp/test_acp_read.txt";
+const RECORDED_WRITE_PATH: &str = "/tmp/test_acp_write.txt";
 const TURN_CONTEXT_OPEN: &str = r#"\n<turn-context>"#;
 const OPENAI_SESSION_NAME_RESPONSE: &str = r#"data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1766229303,"model":"gpt-5-nano","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
 
@@ -285,11 +287,13 @@ pub async fn run_fs_read_text_file_true<C: Connection>() {
     fs::write(temp_dir.path().join(CONFIG_YAML_NAME), config_yaml).unwrap();
 
     let expected_session_id = C::expected_session_id();
-    let prompt = "Use the read tool to read /tmp/test_acp_read.txt and output only its contents.";
-    let openai = OpenAiFixture::new(
+    let file = temp_dir.path().join("test_acp_read.txt");
+    let openai = OpenAiFixture::with_recorded_path(
         vec![
             (
-                prompt.to_string(),
+                format!(
+                    "Use the read tool to read {RECORDED_READ_PATH} and output only its contents."
+                ),
                 include_str!("../acp_test_data/openai_fs_read_tool_call.txt"),
             ),
             (
@@ -298,12 +302,14 @@ pub async fn run_fs_read_text_file_true<C: Connection>() {
             ),
         ],
         expected_session_id.clone(),
+        RECORDED_READ_PATH,
+        &file,
     )
     .await;
 
     let fs = FsFixture::new();
     let config = TestConnectionConfig {
-        read_text_file: Some(fs.read_handler("/tmp/test_acp_read.txt", "test-read-content-12345")),
+        read_text_file: Some(fs.read_handler(file.to_str().unwrap(), "test-read-content-12345")),
         data_root: temp_dir.path().to_path_buf(),
         ..Default::default()
     };
@@ -311,8 +317,12 @@ pub async fn run_fs_read_text_file_true<C: Connection>() {
     let SessionData { mut session, .. } = conn.new_session().await.unwrap();
     expected_session_id.set(&session.session_id().0);
 
+    let prompt = format!(
+        "Use the read tool to read {} and output only its contents.",
+        file.display()
+    );
     let output = session
-        .prompt(prompt, PermissionDecision::Cancel)
+        .prompt(&prompt, PermissionDecision::Cancel)
         .await
         .unwrap();
     assert_eq!(output.text, "test-read-content-12345");
@@ -329,26 +339,40 @@ pub async fn run_fs_read_text_file_true<C: Connection>() {
     expected_session_id.assert_matches(&session.session_id().0);
 }
 
-pub async fn run_fs_write_text_file_false<C: Connection>() {
-    let _ = fs::remove_file("/tmp/test_acp_write.txt");
+fn write_prompt(file: impl std::fmt::Display) -> String {
+    format!("Use the write tool to write 'test-write-content-67890' to {file}")
+}
 
-    let expected_session_id = C::expected_session_id();
-    let prompt =
-        "Use the write tool to write 'test-write-content-67890' to /tmp/test_acp_write.txt";
-    let openai = OpenAiFixture::new(
+/// The write exchanges were recorded against RECORDED_WRITE_PATH; the agent
+/// writes `file` instead, so concurrent test binaries never share it.
+async fn write_fixture(
+    expected_session_id: Arc<dyn kaji_test_support::ExpectedSessionId>,
+    file: &std::path::Path,
+) -> OpenAiFixture {
+    OpenAiFixture::with_recorded_path(
         vec![
             (
-                prompt.to_string(),
+                write_prompt(RECORDED_WRITE_PATH),
                 include_str!("../acp_test_data/openai_fs_write_tool_call.txt"),
             ),
             (
-                r#"Created /tmp/test_acp_write.txt"#.into(),
+                format!("Created {RECORDED_WRITE_PATH}"),
                 include_str!("../acp_test_data/openai_fs_write_tool_result.txt"),
             ),
         ],
-        expected_session_id.clone(),
+        expected_session_id,
+        RECORDED_WRITE_PATH,
+        file,
     )
-    .await;
+    .await
+}
+
+pub async fn run_fs_write_text_file_false<C: Connection>() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file = temp_dir.path().join("test_acp_write.txt");
+
+    let expected_session_id = C::expected_session_id();
+    let openai = write_fixture(expected_session_id.clone(), &file).await;
 
     let config = TestConnectionConfig {
         builtins: vec!["developer".to_string()],
@@ -359,12 +383,12 @@ pub async fn run_fs_write_text_file_false<C: Connection>() {
     expected_session_id.set(&session.session_id().0);
 
     let output = session
-        .prompt(prompt, PermissionDecision::AllowOnce)
+        .prompt(&write_prompt(file.display()), PermissionDecision::AllowOnce)
         .await
         .unwrap();
     assert!(!output.text.is_empty());
     assert_eq!(
-        fs::read_to_string("/tmp/test_acp_write.txt").unwrap(),
+        fs::read_to_string(&file).unwrap(),
         "test-write-content-67890"
     );
     assert_notifications(
@@ -380,30 +404,16 @@ pub async fn run_fs_write_text_file_false<C: Connection>() {
 }
 
 pub async fn run_fs_write_text_file_true<C: Connection>() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file = temp_dir.path().join("test_acp_write.txt");
+
     let expected_session_id = C::expected_session_id();
-    let prompt =
-        "Use the write tool to write 'test-write-content-67890' to /tmp/test_acp_write.txt";
-    let openai = OpenAiFixture::new(
-        vec![
-            (
-                prompt.to_string(),
-                include_str!("../acp_test_data/openai_fs_write_tool_call.txt"),
-            ),
-            (
-                r#"Created /tmp/test_acp_write.txt"#.into(),
-                include_str!("../acp_test_data/openai_fs_write_tool_result.txt"),
-            ),
-        ],
-        expected_session_id.clone(),
-    )
-    .await;
+    let openai = write_fixture(expected_session_id.clone(), &file).await;
 
     let fs = FsFixture::new();
     let config = TestConnectionConfig {
         builtins: vec!["developer".to_string()],
-        write_text_file: Some(
-            fs.write_handler("/tmp/test_acp_write.txt", "test-write-content-67890"),
-        ),
+        write_text_file: Some(fs.write_handler(file.to_str().unwrap(), "test-write-content-67890")),
         ..Default::default()
     };
     let mut conn = C::new(config, openai).await;
@@ -411,7 +421,7 @@ pub async fn run_fs_write_text_file_true<C: Connection>() {
     expected_session_id.set(&session.session_id().0);
 
     let output = session
-        .prompt(prompt, PermissionDecision::AllowOnce)
+        .prompt(&write_prompt(file.display()), PermissionDecision::AllowOnce)
         .await
         .unwrap();
     assert!(!output.text.is_empty());
@@ -1519,4 +1529,53 @@ pub async fn run_shell_terminal_true<C: Connection>() {
     );
     terminal.assert_called();
     expected_session_id.assert_matches(&session.session_id().0);
+}
+
+/// Under `KAJI_SHELL_SANDBOX=workspace` the shell never runs in the client's
+/// terminal, which is outside the sandbox, even when the client offers one.
+pub async fn run_shell_terminal_workspace_sandbox<C: Connection>() {
+    let expected_session_id = C::expected_session_id();
+    let prompt = format!("Run the command echo {SHELL_TEST_CONTENT} and output only its result.");
+    let openai = OpenAiFixture::new(
+        vec![
+            (
+                prompt.clone(),
+                include_str!("../acp_test_data/openai_shell_tool_call.txt"),
+            ),
+            (
+                SHELL_TEST_CONTENT.into(),
+                include_str!("../acp_test_data/openai_shell_tool_result.txt"),
+            ),
+        ],
+        expected_session_id.clone(),
+    )
+    .await;
+
+    let tid = String::from("term-1");
+    let terminal = TerminalFixture::new(vec![
+        TerminalCall::Create(format!("echo {SHELL_TEST_CONTENT}"), tid.clone()),
+        TerminalCall::WaitForExit(tid.clone(), 0),
+        TerminalCall::Output(tid.clone(), format!("{SHELL_TEST_CONTENT}\n"), 0),
+        TerminalCall::Release(tid),
+    ]);
+    let config = TestConnectionConfig {
+        builtins: vec!["developer".to_string()],
+        terminal: Some(terminal.clone()),
+        cwd: Some(tempfile::tempdir().unwrap()),
+        ..Default::default()
+    };
+    let mut conn = C::new(config, openai).await;
+    let SessionData { mut session, .. } = conn.new_session().await.unwrap();
+    expected_session_id.set(&session.session_id().0);
+
+    session
+        .prompt(&prompt, PermissionDecision::AllowOnce)
+        .await
+        .unwrap();
+    let notifications = session.notifications();
+    assert!(
+        !notifications.contains(&Notification::ToolCallContent("terminal".into())),
+        "the shell ran in the client terminal: {notifications:?}"
+    );
+    terminal.assert_not_called();
 }
