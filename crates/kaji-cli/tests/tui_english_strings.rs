@@ -1,12 +1,13 @@
 //! Guards the TUI against French text reaching the user again.
 //!
-//! Limits, by design: it reads the string literals of `src/tui/*.rs` outside
-//! the `#[cfg(test)] mod tests` block, so text assembled at run time from
+//! Limits, by design: it reads the string literals of every `.rs` file under
+//! `src/tui/` (sub-modules such as `missioncontrol/` included, their
+//! `tests.rs` left out) outside the `#[cfg(test)] mod tests` block, so text assembled at run time from
 //! other crates, or French words missing from the list below, still pass. The
 //! list only holds words that never occur in this codebase's English strings,
 //! so a hit is always worth reading.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 kaji_test_support::isolated_home!();
 
@@ -147,28 +148,49 @@ fn french_in(text: &str) -> Option<String> {
         .map(|word| format!("word `{word}`"))
 }
 
+/// The production sources under `dir`, sub-directories included; a
+/// sub-module's `tests.rs` is test code from its first line.
+fn tui_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("readable source dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            found.extend(tui_sources(&path));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && path.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
 #[test]
 fn tui_string_literals_carry_no_french() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
+    let files = tui_sources(&dir);
     let mut hits = Vec::new();
-    let mut files = 0;
-    for entry in std::fs::read_dir(&dir).expect("src/tui") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        files += 1;
-        let source = std::fs::read_to_string(&path).expect("readable source");
+    for path in &files {
+        let source = std::fs::read_to_string(path).expect("readable source");
         for (line, text) in string_literals(production_part(&source)) {
             if let Some(why) = french_in(&text) {
                 hits.push(format!(
                     "{}:{line}: {why} in {text:?}",
-                    path.file_name().unwrap().to_string_lossy()
+                    path.strip_prefix(&dir).unwrap_or(path).display()
                 ));
             }
         }
     }
-    assert!(files > 10, "the scan must actually read the TUI sources");
+    assert!(
+        files.len() > 10,
+        "the scan must actually read the TUI sources"
+    );
+    for module in ["missioncontrol.rs", "missioncontrol/view.rs"] {
+        assert!(
+            files.iter().any(|path| path.ends_with(module)),
+            "{module} must be scanned"
+        );
+    }
     assert!(
         hits.is_empty(),
         "French text in the TUI:\n{}",
