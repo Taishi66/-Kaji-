@@ -1,0 +1,14 @@
+# Scraped by OpenShift user-workload monitoring (it must be enabled by a
+# cluster administrator: enableUserWorkload in cluster-monitoring-config).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kaji-otel-collector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kaji-otel-collector
+  endpoints:
+    - port: metrics
+      interval: 30s
+      honorLabels: true

@@ -1,0 +1,16 @@
+# Exposes OTLP/HTTP to developer machines outside the cluster. Placeholder
+# host: replace with a name under your cluster's apps domain.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: kaji-otel-collector
+spec:
+  host: kaji-otel.apps.example.internal
+  to:
+    kind: Service
+    name: kaji-otel-collector
+  port:
+    targetPort: otlp-http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

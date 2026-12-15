@@ -1,0 +1,85 @@
+# OpenTelemetry Collector for kaji team metrics: OTLP/HTTP in, Prometheus out.
+# Needs the contrib distribution (cumulativetodelta, deltatocumulative and
+# transform processors).
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  # Each kaji process exports its own series, told apart by the resource
+  # attribute service.instance.id. Turning them into deltas first lets the
+  # deltatocumulative processor below add up every process into one
+  # long-lived series per label set, so that a short `kaji run` is counted.
+  cumulativetodelta: {}
+
+  # Privacy guard, second line after kaji's own allowlist: keep only the
+  # labels kaji documents, and drop every resource attribute except the
+  # service identity (host name, process id and instance id never reach
+  # Prometheus). Keep this list in step with LABEL_ALLOWLIST in
+  # crates/kaji/src/telemetry_metrics.rs; a kaji test checks it.
+  transform/allowlist:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - keep_keys(attributes, ["service.name", "service.namespace"])
+      - context: datapoint
+        statements:
+          - keep_keys(attributes, ["kaji.version", "user.hash", "kaji.project.hash", "kaji.team", "kaji.agent.loop", "gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model", "gen_ai.token.modality", "gen_ai.tool.name", "error.type", "kaji.outcome", "kaji.permission.mode", "kaji.permission.decision", "kaji.cost.source"])
+
+  deltatocumulative:
+    max_stale: 24h
+
+  batch: {}
+
+exporters:
+  # Clients that set OTEL_EXPORTER_OTLP_ENDPOINT (or the endpoint in
+  # `kaji configure`, Telemetry) also send traces and logs. This kit keeps
+  # metrics only: the other signals are accepted and discarded.
+  nop: {}
+
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    metric_expiration: 24h
+    resource_to_telemetry_conversion:
+      enabled: false
+
+  # Optional traces backend. Spans carry no conversation content unless
+  # OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true on the clients.
+  # otlphttp/traces:
+  #   endpoint: https://traces.example.internal:4318
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors:
+        [memory_limiter, cumulativetodelta, transform/allowlist, deltatocumulative, batch]
+      exporters: [prometheus]
+    # To keep traces, replace the traces pipeline below with:
+    # traces:
+    #   receivers: [otlp]
+    #   processors: [memory_limiter, batch]
+    #   exporters: [otlphttp/traces]
+    traces:
+      receivers: [otlp]
+      exporters: [nop]
+    logs:
+      receivers: [otlp]
+      exporters: [nop]
+  telemetry:
+    logs:
+      level: info

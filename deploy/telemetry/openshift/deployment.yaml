@@ -1,0 +1,62 @@
+# Runs under the default restricted-v2 SCC: no fixed UID (OpenShift assigns
+# one), non-root, no privilege escalation, no capabilities, read-only root
+# filesystem, no hostPath or host network.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kaji-otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kaji-otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kaji-otel-collector
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector
+          image: docker.io/otel/opentelemetry-collector-contrib:0.167.0
+          args:
+            - --config=/conf/otel-collector.yaml
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+            - name: metrics
+              containerPort: 8889
+            - name: health
+              containerPort: 13133
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: kaji-otel-collector
