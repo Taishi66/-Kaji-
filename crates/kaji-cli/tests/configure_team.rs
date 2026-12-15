@@ -839,3 +839,51 @@ locked:
         .unwrap();
     assert!(gitlab.ends_with("· locked"), "{list}");
 }
+
+#[tokio::test]
+async fn the_team_first_run_asks_only_the_missing_provider_key() {
+    use kaji_cli::commands::configure::team_keys_to_ask;
+    let _env = env_lock::lock_env([
+        ("LITELLM_API_KEY", None::<&str>),
+        ("LITELLM_CUSTOM_HEADERS", None),
+        ("LITELLM_BASE_PATH", None),
+    ]);
+    let (_dir, config) = file_config_with_team();
+    let registry = kaji::providers::providers().await;
+    let (metadata, _) = registry
+        .iter()
+        .find(|(metadata, _)| metadata.name == "litellm")
+        .unwrap();
+    assert_eq!(
+        team_keys_to_ask(&config, metadata, false),
+        vec!["LITELLM_API_KEY"]
+    );
+}
+
+#[test]
+fn a_provider_fixed_by_the_team_is_not_offered_to_change_after_a_failure() {
+    use kaji_cli::commands::configure::recovery::{
+        fixed_provider, recovery_screen, FailureStage, Recovery, SetupErrorKind,
+    };
+    let screen = fixed_provider(recovery_screen(
+        FailureStage::ModelList,
+        SetupErrorKind::Authentication,
+        false,
+        false,
+    ));
+    assert!(
+        !screen.values().contains(&Recovery::ChooseAnotherProvider),
+        "{:?}",
+        screen.labels()
+    );
+    assert_ne!(screen.default, Recovery::ChooseAnotherProvider);
+}
+
+#[test]
+fn kaji_configure_does_not_announce_a_session_it_does_not_start() {
+    use kaji_cli::commands::configure::saved_outro;
+    let path = "/home/dev/.config/kaji/config.yaml";
+    assert!(!saved_outro(path, false).contains("Starting kaji"));
+    assert!(saved_outro(path, false).contains("run 'kaji'"));
+    assert!(saved_outro(path, true).contains("Starting kaji"));
+}

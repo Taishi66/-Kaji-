@@ -855,3 +855,47 @@ fn ollama_without_a_known_model_recommends_nothing_and_hides_embedding_models() 
     );
     assert!(row("qwen3.5:4b").contains("local"), "{text}");
 }
+
+#[test]
+fn a_value_taken_from_the_environment_is_not_announced_as_saved() {
+    let note = kaji_cli::commands::configure::env_value_note("OLLAMA_HOST");
+    assert!(!note.starts_with("Saved"), "{note}");
+    assert!(note.contains("OLLAMA_HOST"), "{note}");
+    assert!(note.contains("when you confirm"), "{note}");
+}
+
+#[tokio::test]
+async fn a_configured_server_over_a_slow_link_is_still_detected() {
+    use kaji_cli::commands::configure::detect::{probe_timeout, OLLAMA_DEFAULT_URL};
+    let url = serve_status_once("200 OK", OLLAMA_TAGS, Duration::from_millis(900));
+    assert!(
+        probe_ollama(&url, probe_timeout(&url, OLLAMA_DEFAULT_URL))
+            .await
+            .is_some(),
+        "a server answering in 0.9 s at a configured address"
+    );
+    assert_eq!(
+        probe_timeout(OLLAMA_DEFAULT_URL, OLLAMA_DEFAULT_URL),
+        Duration::from_millis(400)
+    );
+}
+
+#[tokio::test]
+async fn the_detection_line_in_team_mode_names_the_team_provider() {
+    use kaji_cli::commands::configure::detection_summary;
+    let inventory = load_inventory().await;
+    let line = detection_summary(&inventory, &Detection::default(), Some("ollama"));
+    assert!(!line.contains("pick a provider"), "{line}");
+    assert!(line.contains("Ollama"), "{line}");
+    let line = detection_summary(&inventory, &Detection::default(), None);
+    assert!(line.contains("pick a provider"), "{line}");
+}
+
+#[test]
+fn a_custom_endpoint_created_in_this_setup_is_known_to_the_transaction() {
+    let (dir, config) = file_config();
+    let mut txn = SecretTransaction::new(&config);
+    txn.created_provider(dir.path().join("custom_x.json"), "CUSTOM_X_API_KEY");
+    assert!(txn.created_secret("CUSTOM_X_API_KEY"));
+    assert!(!txn.created_secret("OPENAI_API_KEY"));
+}

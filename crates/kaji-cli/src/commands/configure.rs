@@ -1059,14 +1059,23 @@ pub async fn detect_providers(config: &Config, inventory: &ProviderInventory) ->
     detect::detect(config, &inventory.providers, &inventory.infos).await
 }
 
-fn detection_summary(inventory: &ProviderInventory, detection: &rows::Detection) -> String {
+pub fn detection_summary(
+    inventory: &ProviderInventory,
+    detection: &rows::Detection,
+    team_provider: Option<&str>,
+) -> String {
     let ready: Vec<String> = detection
         .providers
         .iter()
         .filter(|(_, readiness)| readiness.is_ready())
         .filter_map(|(id, _)| inventory.info(id).map(|info| info.display_name.clone()))
         .collect();
-    if ready.is_empty() {
+    if let Some(provider) = team_provider.filter(|_| ready.is_empty()) {
+        let name = inventory
+            .info(provider)
+            .map_or(provider, |info| info.display_name.as_str());
+        format!("Your team file sets the provider: {name}")
+    } else if ready.is_empty() {
         "Nothing set up yet on this machine: pick a provider below".to_string()
     } else {
         format!("Ready on this machine: {}", ready.join(", "))
@@ -1242,7 +1251,7 @@ async fn configure_single_key(
             } else {
                 config.set_param(&key.name, &env_value)?;
             }
-            let _ = cliclack::log::info(format!("Saved {}", key.name));
+            let _ = cliclack::log::info(env_value_note(&key.name));
         }
         return Ok(());
     }
@@ -1275,6 +1284,9 @@ async fn configure_single_key(
 
     if key.secret {
         let saved = config.get_secret::<Value>(&key.name).is_ok();
+        if saved && !reenter && txn.created_secret(&key.name) {
+            return Ok(());
+        }
         if saved && !reenter {
             let keep = pick(&Screen {
                 prompt: format!("{} is already saved", key.name),
@@ -1381,6 +1393,42 @@ fn show_setup_steps(metadata: &ProviderMetadata) {
     let _ = cliclack::note(format!("Setting up {}", metadata.display_name), steps);
 }
 
+pub fn env_value_note(name: &str) -> String {
+    format!("{name} will be saved with the setup when you confirm it")
+}
+
+/// The provider settings the team first run asks for: exactly those its
+/// "still needed from you" list names, plus the key being typed again.
+pub fn team_keys_to_ask(
+    config: &Config,
+    metadata: &ProviderMetadata,
+    reenter: bool,
+) -> Vec<String> {
+    let mut keys = check::missing_provider_keys(config, metadata);
+    if reenter {
+        for key in metadata
+            .config_keys
+            .iter()
+            .filter(|key| key.secret && (key.required || key.primary))
+        {
+            if !keys.contains(&key.name) {
+                keys.push(key.name.clone());
+            }
+        }
+    }
+    keys
+}
+
+pub fn saved_outro(path: &str, starts_session: bool) -> String {
+    if starts_session {
+        format!("Saved to {path}. Starting kaji; run 'kaji configure' to change anything.")
+    } else {
+        format!(
+            "Saved to {path}. To start a session, run 'kaji'; to change anything, run 'kaji configure'."
+        )
+    }
+}
+
 fn key_needs_input(config: &Config, key: &ConfigKey, reenter: bool) -> bool {
     if std::env::var(&key.name).is_ok() {
         return false;
@@ -1444,12 +1492,12 @@ async fn configure_provider_keys(
     }
 
     if only_missing {
-        let missing = metadata.config_keys.iter().filter(|key| {
-            let personal = key.secret || key.oauth_flow;
-            (personal || key.primary || key.required)
-                && key_needs_input(config, key, reenter && personal)
-        });
-        for key in missing {
+        let asked = team_keys_to_ask(config, metadata, reenter);
+        for key in metadata
+            .config_keys
+            .iter()
+            .filter(|key| asked.contains(&key.name))
+        {
             configure_single_key(config, txn, &context, key, reenter).await?;
         }
         return Ok(());
@@ -1776,16 +1824,20 @@ fn report_failure(
     error: &str,
     display_name: &str,
     metadata: &ProviderMetadata,
+    team_provider: bool,
 ) -> anyhow::Result<(SetupErrorKind, Recovery)> {
     let kind = classify_setup_error(error);
     let _ = cliclack::log::error(describe_setup_error(kind, display_name));
     let _ = cliclack::log::remark(style(error).dim().to_string());
-    let screen = recovery_screen(
+    let mut screen = recovery_screen(
         stage,
         kind,
         !reenterable_secret_keys(metadata).is_empty(),
         has_editable_settings(metadata),
     );
+    if team_provider || Config::global().is_locked(&["KAJI_PROVIDER"]) {
+        screen = recovery::fixed_provider(screen);
+    }
     Ok((kind, pick(&screen)?))
 }
 
@@ -1816,7 +1868,7 @@ pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
     spin.start("Looking for providers on this machine...");
     let mut inventory = load_inventory().await;
     let detection = detect_providers(config, &inventory).await;
-    spin.stop(detection_summary(&inventory, &detection));
+    spin.stop(detection_summary(&inventory, &detection, None));
 
     loop {
         let provider_name =
@@ -1917,6 +1969,7 @@ async fn choose_and_test_model(
                     &error.to_string(),
                     display_name,
                     metadata,
+                    false,
                 )?;
                 match choice {
                     Recovery::ReEnterKey => return Ok(ModelOutcome::ReEnterKey),
@@ -1971,6 +2024,7 @@ async fn choose_and_test_model(
                     &error.to_string(),
                     display_name,
                     metadata,
+                    false,
                 )?;
                 if kind == SetupErrorKind::Authentication {
                     for key in reenterable_secret_keys(metadata) {
@@ -2005,7 +2059,7 @@ enum WizardEnd {
 
 /// The first-run wizard: provider, model, permission mode, integrations,
 /// then a summary. Nothing stays written unless the summary is confirmed.
-async fn run_first_run_wizard(config: &Config, _starts_session: bool) -> anyhow::Result<WizardEnd> {
+async fn run_first_run_wizard(config: &Config, starts_session: bool) -> anyhow::Result<WizardEnd> {
     let (terminal_rows, columns) = terminal_size();
     let visible = rows::visible_rows(terminal_rows);
     let mut txn = SecretTransaction::new(config);
@@ -2022,7 +2076,14 @@ async fn run_first_run_wizard(config: &Config, _starts_session: bool) -> anyhow:
     spin.start("Looking for providers on this machine...");
     let mut inventory = load_inventory().await;
     let detection = detect_providers(config, &inventory).await;
-    spin.stop(detection_summary(&inventory, &detection));
+    let team_provider = config
+        .team()
+        .and_then(|team| TeamPreset::from_team(team).provider);
+    spin.stop(detection_summary(
+        &inventory,
+        &detection,
+        team_provider.as_deref(),
+    ));
 
     let mut state = match config.team() {
         Some(team) => Wizard::with_team(TeamPreset::from_team(team)),
@@ -2055,11 +2116,7 @@ async fn run_first_run_wizard(config: &Config, _starts_session: bool) -> anyhow:
                         config: ExtensionConfig::default(),
                     });
                     txn.commit();
-                    cliclack::outro(format!(
-                        "Saved to {}. Starting kaji; run '{}' to change anything.",
-                        config.path(),
-                        style("kaji configure").cyan()
-                    ))?;
+                    cliclack::outro(saved_outro(&config.path(), starts_session))?;
                     return Ok(WizardEnd::Started);
                 }
                 Applied::Abandoned => return Ok(WizardEnd::Abandoned),
@@ -2274,6 +2331,7 @@ async fn verify_team_model(
             &error.to_string(),
             display_name,
             metadata,
+            true,
         )?;
         if kind == SetupErrorKind::Authentication {
             for key in reenterable_secret_keys(metadata) {

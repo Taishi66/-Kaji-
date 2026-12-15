@@ -15,7 +15,19 @@ use kaji::providers::base::{ConfigKey, ProviderMetadata, ProviderType};
 use super::rows::{Detection, ProviderInfo, ProviderKind, Readiness};
 
 pub const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
-pub const DETECTION_BUDGET: Duration = Duration::from_millis(1500);
+pub const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DETECTION_BUDGET: Duration = Duration::from_millis(2500);
+
+/// The probe timeout for a server at `base_url`: short at the default local
+/// address, longer at an address the user or the team configured, which may
+/// be a tunnel or another host.
+pub fn probe_timeout(base_url: &str, default_url: &str) -> Duration {
+    if base_url == default_url {
+        LOCAL_PROBE_TIMEOUT
+    } else {
+        REMOTE_PROBE_TIMEOUT
+    }
+}
 pub const OLLAMA_DEFAULT_URL: &str = "http://localhost:11434";
 pub const LMSTUDIO_DEFAULT_URL: &str = "http://localhost:1234";
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -300,8 +312,11 @@ pub async fn detect(
         .to_string();
     let probes = async {
         tokio::join!(
-            probe_ollama(&ollama_url, LOCAL_PROBE_TIMEOUT),
-            probe_openai_compatible(&lmstudio_url, LOCAL_PROBE_TIMEOUT)
+            probe_ollama(&ollama_url, probe_timeout(&ollama_url, OLLAMA_DEFAULT_URL)),
+            probe_openai_compatible(
+                &lmstudio_url,
+                probe_timeout(&lmstudio_url, LMSTUDIO_DEFAULT_URL)
+            )
         )
     };
     let (ollama, lmstudio) = tokio::time::timeout(DETECTION_BUDGET, probes)
