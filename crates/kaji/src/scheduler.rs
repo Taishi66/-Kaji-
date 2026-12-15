@@ -1201,15 +1201,6 @@ async fn execute_job(
             interface = "scheduler",
             "Session duration"
         );
-
-        if total_tokens > 0 {
-            tracing::info!(
-                monotonic_counter.kaji.session_tokens = total_tokens,
-                session_type = "schedule",
-                interface = "scheduler",
-                "Session tokens"
-            );
-        }
     }
 
     #[cfg(feature = "telemetry")]

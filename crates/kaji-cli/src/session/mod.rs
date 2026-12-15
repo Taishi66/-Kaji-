@@ -1587,7 +1587,6 @@ impl CliSession {
                                     }
                                 }
                             } else {
-                                log_tool_metrics(&message, &self.messages);
                                 self.messages.push(message.clone());
 
                                 if interactive { output::hide_thinking() };
@@ -2585,52 +2584,6 @@ fn display_log_notification(
         output::set_thinking_message(&formatted_message.to_string());
     } else {
         progress_bars.log(formatted_message);
-    }
-}
-
-/// Log tool request/response metrics
-fn log_tool_metrics(message: &Message, messages: &Conversation) {
-    for content in &message.content {
-        if let MessageContent::ToolRequest(tool_request) = content {
-            if let Ok(tool_call) = &tool_request.tool_call {
-                tracing::info!(
-                    monotonic_counter.kaji.tool_calls = 1,
-                    tool_name = %tool_call.name,
-                    "Tool call started"
-                );
-            }
-        }
-        if let MessageContent::ToolResponse(tool_response) = content {
-            let tool_name = messages
-                .iter()
-                .rev()
-                .find_map(|msg| {
-                    msg.content.iter().find_map(|c| {
-                        if let MessageContent::ToolRequest(req) = c {
-                            if req.id == tool_response.id {
-                                req.tool_call.as_ref().ok().map(|tc| tc.name.clone())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_else(|| "unknown".to_string().into());
-
-            let result_status = if tool_response.tool_result.is_ok() {
-                "success"
-            } else {
-                "error"
-            };
-            tracing::info!(
-                monotonic_counter.kaji.tool_completions = 1,
-                tool_name = %tool_name,
-                result = %result_status,
-                "Tool call completed"
-            );
-        }
     }
 }
 

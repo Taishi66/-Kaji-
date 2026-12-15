@@ -1983,14 +1983,6 @@ async fn log_session_completion(
         session_type,
         "Session duration"
     );
-
-    if total_tokens > 0 {
-        tracing::info!(
-            monotonic_counter.kaji.session_tokens = total_tokens,
-            session_type,
-            "Session tokens"
-        );
-    }
 }
 
 fn parse_run_input(
