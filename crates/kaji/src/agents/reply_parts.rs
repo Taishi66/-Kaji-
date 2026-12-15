@@ -274,6 +274,7 @@ impl Agent {
         let subdirectory_hints = self.prompt_manager.lock().await.subdirectory_hints();
 
         let session_model_config = self.model_config_for_session(session_id).await?;
+        let live_kaji_mode = self.mode_for_tool_calls(session_id).await;
 
         let manifest = crate::replay::manifest::turn_tool_manifest(
             recorder.as_ref(),
@@ -288,6 +289,7 @@ impl Agent {
                 frontend_instructions: self.frontend_instructions.lock().await.clone(),
                 hints: crate::agents::prompt_manager::hints_block(working_dir),
                 model_config: Some(TurnModelConfig::of(&session_model_config)),
+                kaji_mode: Some(live_kaji_mode),
             },
         )
         .await;
@@ -302,9 +304,13 @@ impl Agent {
             frontend_instructions,
             hints,
             model_config: _,
+            kaji_mode,
         } = manifest;
 
-        let kaji_mode = *self.current_kaji_mode.lock().await;
+        let kaji_mode = kaji_mode.unwrap_or(live_kaji_mode);
+        if self.is_replay() {
+            *self.current_kaji_mode.lock().await = kaji_mode;
+        }
 
         let prompt_manager = self.prompt_manager.lock().await;
         let system_prompt = prompt_manager

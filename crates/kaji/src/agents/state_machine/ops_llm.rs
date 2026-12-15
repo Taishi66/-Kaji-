@@ -502,10 +502,15 @@ impl Inference for InferenceRunner<'_> {
                     prompt_parts: input.prompt_parts,
                     hints: crate::agents::prompt_manager::hints_block(&session.working_dir),
                     model_config: Some(TurnModelConfig::of(&self.model_config)),
+                    kaji_mode: Some(kaji_mode),
                     ..ToolManifest::default()
                 },
             )
             .await;
+            let kaji_mode = manifest.kaji_mode.unwrap_or(kaji_mode);
+            if self.replay {
+                *self.kaji_mode.lock().await = kaji_mode;
+            }
             let model_config = manifest.model_config_over(&self.model_config);
             let (tools, prompt_parts, hints) =
                 (manifest.tools, manifest.prompt_parts, manifest.hints);

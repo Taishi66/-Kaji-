@@ -68,6 +68,9 @@ const CLOCK_PLACEHOLDER: &str = "{{current_date_time}}";
 static TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Armé pour la durée du rejeu : toute exécution réelle devient une panique.
 static REPLAYING: AtomicBool = AtomicBool::new(false);
+/// System prompts the recording provider received, in order.
+static RECORDED_SYSTEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const CHAT_MODE_PROMPT: &str = "chat only mode";
 
 #[derive(Clone, Default)]
 struct ProbeServer;
@@ -134,10 +137,11 @@ impl Provider for FixtureProvider {
     async fn stream(
         &self,
         _model_config: &ModelConfig,
-        _system: &str,
+        system: &str,
         messages: &[Message],
         _tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
+        RECORDED_SYSTEMS.lock().unwrap().push(system.to_string());
         let already_called = messages.iter().any(|message| {
             message
                 .content
@@ -271,6 +275,17 @@ async fn record_fixture_with(
     mode: KajiMode,
     denial_note: Option<String>,
 ) -> Result<Fixture> {
+    record_fixture_under(probe, mode, None, denial_note).await
+}
+
+/// `record_fixture_with`; with `parent_mode`, the session is a delegated
+/// agent's whose parent runs under that mode.
+async fn record_fixture_under(
+    probe: &ProbeFixture,
+    mode: KajiMode,
+    parent_mode: Option<KajiMode>,
+    denial_note: Option<String>,
+) -> Result<Fixture> {
     let mut seed = SessionMemory::load("seeding-session");
     seed.remember(MEMORY_FACT, &["dashboard"], None);
     drop(seed);
@@ -281,14 +296,33 @@ async fn record_fixture_with(
 
     let session_manager = Arc::new(SessionManager::new(data_dir.path().join("data")));
     let agent = new_agent(&session_manager, &data_dir, mode);
+    let session_type = match parent_mode {
+        Some(_) => SessionType::SubAgent,
+        None => SessionType::Hidden,
+    };
     let session = session_manager
         .create_session(
             working_dir.clone(),
             "replay-intercept-test".to_string(),
-            SessionType::Hidden,
+            session_type,
             mode,
         )
         .await?;
+    if let Some(parent_mode) = parent_mode {
+        let parent = session_manager
+            .create_session(
+                working_dir.clone(),
+                "parent".to_string(),
+                SessionType::User,
+                parent_mode,
+            )
+            .await?;
+        session_manager
+            .update(&session.id)
+            .parent_session_id(Some(parent.id))
+            .apply()
+            .await?;
+    }
 
     agent
         .update_provider(
@@ -643,6 +677,158 @@ async fn assert_denial_reason_is_replayed_from_the_log(state_machine: Option<&st
         "{label}: the denied tool did not run: {replayed}"
     );
     Ok(())
+}
+
+/// A delegated agent started in auto whose parent runs in approve asks for
+/// its calls (`subagent_approval::follow_parent_mode`). Replayed under the
+/// mode its session stores, as `kaji replay` does, the turn serves the
+/// recorded denial: the tool never runs and the model reads the same reason.
+async fn assert_tightened_delegate_replays_its_denial(state_machine: Option<&str>) -> Result<()> {
+    let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
+    let memory_dir = tempfile::tempdir()?;
+    let _guard = env(state_machine, &memory_dir);
+
+    let probe = ProbeFixture::new().await;
+    let fixture = record_fixture_under(
+        &probe,
+        KajiMode::Auto,
+        Some(KajiMode::Approve),
+        Some(kaji::agents::user_reason_note(
+            "the parent switched to approve",
+        )),
+    )
+    .await?;
+    let turn = fixture.first_turn();
+    assert!(
+        fixture.events.iter().any(|event| event.kind == "approval"),
+        "{label}: the tightened delegate asked, and its denial is logged: {:?}",
+        fixture.events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    let stored = fixture
+        .session_manager
+        .get_session(&fixture.session_id, false)
+        .await?;
+
+    let cursor = Arc::new(EventCursor::load(&fixture.session_manager, &fixture.session_id).await?);
+    let (agent, session_id, position, _) =
+        replay_agent(&fixture, &probe, cursor, LENIENT, stored.kaji_mode).await?;
+    position.begin_turn(turn);
+    let replayed = replay_turn(&agent, &session_id, &fixture).await?;
+
+    assert!(
+        replayed.contains("the parent switched to approve"),
+        "{label}: the replay serves the recorded denial: {replayed}"
+    );
+    assert!(
+        !replayed.contains(PROBE_PAYLOAD),
+        "{label}: the denied tool did not run: {replayed}"
+    );
+    Ok(())
+}
+
+/// A delegated agent started in auto whose parent runs in chat refuses its
+/// calls, and its next turn's system prompt says chat. Replayed under the
+/// mode its session stores, both turns must read the same.
+async fn assert_delegate_tightened_to_chat_replays_as_recorded(
+    state_machine: Option<&str>,
+) -> Result<()> {
+    let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
+    let memory_dir = tempfile::tempdir()?;
+    let _guard = env(state_machine, &memory_dir);
+
+    let probe = ProbeFixture::new().await;
+    RECORDED_SYSTEMS.lock().unwrap().clear();
+    let mut fixture =
+        record_fixture_under(&probe, KajiMode::Auto, Some(KajiMode::Chat), None).await?;
+    drain(
+        fixture
+            .agent
+            .reply(
+                Message::user().with_text("and now?"),
+                session_config(&fixture.session_id),
+                None,
+            )
+            .await?,
+    )
+    .await?;
+    let recorded: Vec<bool> = RECORDED_SYSTEMS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|system| system.contains(CHAT_MODE_PROMPT))
+        .collect();
+    fixture.events = fixture
+        .session_manager
+        .session_events(&fixture.session_id)
+        .await?;
+    let mut turns: Vec<i64> = fixture
+        .events
+        .iter()
+        .filter(|event| event.kind == "llm_request")
+        .map(|event| event.turn_seq)
+        .collect();
+    turns.dedup();
+    assert_eq!(turns.len(), 2, "{label}: two turns recorded");
+    let stored = fixture
+        .session_manager
+        .get_session(&fixture.session_id, false)
+        .await?;
+
+    let cursor = Arc::new(EventCursor::load(&fixture.session_manager, &fixture.session_id).await?);
+    let (agent, session_id, position, prompts) =
+        replay_agent(&fixture, &probe, cursor, LENIENT, stored.kaji_mode).await?;
+    position.begin_turn(turns[0]);
+    let first = replay_turn(&agent, &session_id, &fixture).await?;
+    position.begin_turn(turns[1]);
+    REPLAYING.store(true, Ordering::SeqCst);
+    let second = drain(
+        agent
+            .reply(
+                Message::user().with_text("and now?"),
+                session_config(&session_id),
+                None,
+            )
+            .await?,
+    )
+    .await;
+    REPLAYING.store(false, Ordering::SeqCst);
+    second?;
+    let replayed: Vec<bool> = prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|system| system.contains(CHAT_MODE_PROMPT))
+        .collect();
+
+    assert!(
+        !first.contains(PROBE_PAYLOAD),
+        "{label}: the call refused in chat did not run: {first}"
+    );
+    assert_eq!(
+        replayed, recorded,
+        "{label}: each replayed call reads the system prompt the recorded one read"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegate_tightened_to_chat_replays_as_recorded_on_the_legacy_loop() -> Result<()> {
+    assert_delegate_tightened_to_chat_replays_as_recorded(None).await
+}
+
+#[tokio::test]
+async fn delegate_tightened_to_chat_replays_as_recorded_on_the_state_machine_loop() -> Result<()> {
+    assert_delegate_tightened_to_chat_replays_as_recorded(Some("1")).await
+}
+
+#[tokio::test]
+async fn tightened_delegate_replays_its_denial_on_the_legacy_loop() -> Result<()> {
+    assert_tightened_delegate_replays_its_denial(None).await
+}
+
+#[tokio::test]
+async fn tightened_delegate_replays_its_denial_on_the_state_machine_loop() -> Result<()> {
+    assert_tightened_delegate_replays_its_denial(Some("1")).await
 }
 
 #[tokio::test]

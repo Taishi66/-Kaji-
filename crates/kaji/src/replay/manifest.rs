@@ -59,6 +59,14 @@ pub struct ToolManifest {
     /// alors sur le `ModelConfig` de la session enregistrée.
     #[serde(default)]
     pub model_config: Option<TurnModelConfig>,
+    /// The mode the call was assembled under. A delegated agent's mode
+    /// follows its parent's as the parent switches
+    /// (`subagent_approval::follow_parent_mode`), and the session row keeps
+    /// only the mode the agent started under: the replay takes this one for
+    /// the prompt and for the calls that follow. `None` for a log older than
+    /// this field: the replay keeps the session's mode.
+    #[serde(default)]
+    pub kaji_mode: Option<crate::config::KajiMode>,
 }
 
 /// Les champs du `ModelConfig` qui entrent dans la requête hachée ou dans les
