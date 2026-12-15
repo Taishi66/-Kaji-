@@ -3793,19 +3793,44 @@ const TYPE_OTHER_MODELS: &str = "__type_other_models__";
 
 /// The models a new endpoint serves, listed from the endpoint when it answers;
 /// typing ids stays possible as the last row.
+/// A refused key is said at once, with the choice to type it again.
 async fn choose_endpoint_models(
     engine: &str,
     api_url: &str,
-    api_key: Option<&str>,
+    mut api_key: Option<&mut String>,
 ) -> anyhow::Result<Vec<String>> {
-    let spin = spinner();
-    spin.start("Asking the endpoint for its models...");
-    let listed = detect::fetch_endpoint_models(engine, api_url, api_key).await;
-    let Some(listed) = listed.filter(|models| !models.is_empty()) else {
-        spin.stop("The endpoint did not list its models");
-        return prompt_model_list();
+    let listed = loop {
+        let spin = spinner();
+        spin.start("Asking the endpoint for its models...");
+        match detect::fetch_endpoint_models(engine, api_url, api_key.as_deref().map(String::as_str))
+            .await
+        {
+            detect::EndpointModels::Listed(listed) => {
+                spin.stop(format!("The endpoint serves {} models", listed.len()));
+                break listed;
+            }
+            detect::EndpointModels::Unlisted => {
+                spin.stop("The endpoint did not list its models");
+                return prompt_model_list();
+            }
+            detect::EndpointModels::Rejected(status) => {
+                spin.error(format!(
+                    "The endpoint refused the key (HTTP {status}): calls with it will fail too"
+                ));
+                let Some(key) = api_key.as_deref_mut() else {
+                    return prompt_model_list();
+                };
+                let reenter = cliclack::select("What now?")
+                    .item(true, "Re-enter the key", "")
+                    .item(false, "Continue without the list", "type the model ids")
+                    .interact()?;
+                if !reenter {
+                    return prompt_model_list();
+                }
+                *key = cliclack::password("API key:").mask('▪').interact()?;
+            }
+        }
     };
-    spin.stop(format!("The endpoint serves {} models", listed.len()));
 
     let mut items: Vec<(String, String, &str)> = listed
         .iter()
@@ -3885,7 +3910,7 @@ async fn add_custom_provider() -> anyhow::Result<String> {
         .initial_value(true)
         .interact()?;
 
-    let api_key: String = if requires_auth {
+    let mut api_key: String = if requires_auth {
         cliclack::password("API key:").mask('▪').interact()?
     } else {
         String::new()
@@ -3894,7 +3919,7 @@ async fn add_custom_provider() -> anyhow::Result<String> {
     let models = choose_endpoint_models(
         provider_type,
         &api_url,
-        requires_auth.then_some(api_key.as_str()),
+        requires_auth.then_some(&mut api_key),
     )
     .await?;
 

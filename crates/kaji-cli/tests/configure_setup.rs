@@ -780,6 +780,49 @@ fn custom_endpoints_list_models_from_the_usual_paths() {
     assert_eq!(models_url("anthropic_compatible", "https://x"), None);
 }
 
+/// Serves one HTTP response with `status` and `body`, after `delay`.
+fn serve_status_once(status: &'static str, body: &'static str, delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            std::thread::sleep(delay);
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn an_endpoint_that_rejects_the_key_is_told_apart_from_one_without_a_list() {
+    use kaji_cli::commands::configure::detect::{fetch_endpoint_models, EndpointModels};
+    let url = serve_status_once(
+        "401 Unauthorized",
+        r#"{"error":"Incorrect API key provided"}"#,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        fetch_endpoint_models("openai_compatible", &format!("{url}/v1"), Some("wrong")).await,
+        EndpointModels::Rejected(401)
+    );
+    let url = serve_status_once("404 Not Found", "{}", Duration::ZERO);
+    assert_eq!(
+        fetch_endpoint_models("openai_compatible", &format!("{url}/v1"), None).await,
+        EndpointModels::Unlisted
+    );
+    let url = serve_once(r#"{"data":[{"id":"m1"}]}"#);
+    assert_eq!(
+        fetch_endpoint_models("openai_compatible", &format!("{url}/v1"), None).await,
+        EndpointModels::Listed(vec!["m1".to_string()])
+    );
+}
+
 #[test]
 fn ollama_without_a_known_model_recommends_nothing_and_hides_embedding_models() {
     let catalog = ModelCatalog {
