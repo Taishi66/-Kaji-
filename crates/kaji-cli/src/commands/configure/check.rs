@@ -513,6 +513,22 @@ pub fn sandbox_extensions_item(config: &Config) -> Option<CheckItem> {
                 Status::Ok,
                 "computercontroller is enabled: the workspace shell sandbox refuses its automation_script and computer_control tools, and its document and cache writes outside the project",
             )
+/// The line a session starts with when the configured shell sandbox cannot
+/// start on this machine, worded as `kaji doctor` words it.
+pub fn sandbox_startup_notice_of(item: &CheckItem) -> String {
+    match &item.fix {
+        Some(fix) => format!("Shell sandbox: {}. Way out: {fix}.", item.detail),
+        None => format!("Shell sandbox: {}.", item.detail),
+    }
+}
+
+/// [`sandbox_startup_notice_of`] for this machine, when the configured shell
+/// sandbox cannot start; `None` when it can or is off.
+pub async fn sandbox_startup_notice(config: &Config) -> Option<String> {
+    let item = sandbox_item(config).await;
+    (item.status == Status::Fail).then(|| sandbox_startup_notice_of(&item))
+}
+
         })
 }
 

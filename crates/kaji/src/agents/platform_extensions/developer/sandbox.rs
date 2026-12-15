@@ -11,7 +11,7 @@ mod linux;
 mod policy;
 
 pub(crate) use policy::tool_call_refusal;
-pub use policy::REFUSAL_PREFIX;
+pub use policy::{CANNOT_START, REFUSAL_PREFIX};
 
 pub(crate) const SANDBOX_ENV: &str = "KAJI_SHELL_SANDBOX";
 
@@ -104,7 +104,7 @@ impl std::fmt::Display for SandboxUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace) could not start on this host, so the command was NOT run. kaji never runs it outside the sandbox instead. Cause: {}",
+            "{REFUSAL_PREFIX}: {CANNOT_START} (KAJI_SHELL_SANDBOX=workspace), so the command was NOT run. kaji never runs it outside the sandbox instead. Cause: {}",
             self.cause
         )?;
         if self.apparmor_restricts_user_namespaces {
@@ -121,6 +121,26 @@ impl std::error::Error for SandboxUnavailable {}
 /// The shell sandbox mode configured for this process.
 pub fn configured_mode() -> Result<ShellSandbox> {
     ShellSandbox::from_env()
+}
+
+/// Why the workspace sandbox cannot start on this machine, checked once per
+/// process: a shell call is then refused before anyone is asked to approve it.
+pub(crate) fn workspace_sandbox_unavailable() -> Option<&'static str> {
+    static UNAVAILABLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    UNAVAILABLE
+        .get_or_init(|| {
+            check_workspace_sandbox().err().map(|error| {
+                match error.downcast_ref::<SandboxUnavailable>() {
+                    Some(unavailable) if unavailable.apparmor_restricts_user_namespaces => format!(
+                        "{}; this host restricts unprivileged user namespaces through AppArmor",
+                        unavailable.cause
+                    ),
+                    Some(unavailable) => unavailable.cause.clone(),
+                    None => format!("{error:#}"),
+                }
+            })
+        })
+        .as_deref()
 }
 
 /// Builds a workspace sandbox around a throwaway project directory, so a

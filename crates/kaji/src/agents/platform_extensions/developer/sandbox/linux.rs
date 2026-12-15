@@ -452,7 +452,11 @@ mod tests {
             .to_string()
         };
         let message = failure(false);
-        assert!(message.contains("could not start"), "{message}");
+        assert!(
+            message.starts_with(super::super::REFUSAL_PREFIX),
+            "{message}"
+        );
+        assert!(message.contains(super::super::CANNOT_START), "{message}");
         assert!(message.contains("the command was NOT run"), "{message}");
         assert!(message.ends_with(&format!("Cause: {cause}")), "{message}");
         assert!(!message.contains("AppArmor"), "{message}");

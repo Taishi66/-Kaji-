@@ -779,8 +779,14 @@ mod native {
 
     #[cfg(target_os = "linux")]
     fn assert_reports_a_sandbox_that_cannot_start(text: &str) {
-        assert!(text.contains("could not start"), "{text}");
-        assert!(text.contains("the command was NOT run"), "{text}");
+        assert!(
+            text.contains(kaji::agents::platform_extensions::developer::sandbox::CANNOT_START),
+            "{text}"
+        );
+        assert!(
+            text.contains("the command was NOT run") || text.contains("no shell command runs here"),
+            "{text}"
+        );
         assert!(text.contains("Cause: bwrap: "), "{text}");
         assert!(!text.contains("Command exited with code"), "{text}");
         assert!(!text.contains("This command ran in"), "{text}");
@@ -862,19 +868,24 @@ mod native {
         .await
         .unwrap();
         let events = sessions.session_events(&session.id).await.unwrap();
+        if !sandbox_starts {
+            assert!(!cwd.join("engine-worked").exists());
+            assert!(!root.join("escaped").exists());
+            #[cfg(target_os = "linux")]
+            assert_reports_a_sandbox_that_cannot_start(
+                &events
+                    .iter()
+                    .map(|event| event.payload_json.as_str())
+                    .collect::<String>(),
+            );
+            return;
+        }
         let results: Vec<_> = events
             .iter()
             .filter(|event| event.kind == "tool_result")
             .collect();
         assert_eq!(results.len(), 1);
         let payload: serde_json::Value = serde_json::from_str(&results[0].payload_json).unwrap();
-        if !sandbox_starts {
-            assert!(!cwd.join("engine-worked").exists());
-            assert!(!root.join("escaped").exists());
-            #[cfg(target_os = "linux")]
-            assert_reports_a_sandbox_that_cannot_start(&payload.to_string());
-            return;
-        }
         assert_eq!(
             std::fs::read_to_string(cwd.join("engine-worked")).unwrap(),
             "allowed"

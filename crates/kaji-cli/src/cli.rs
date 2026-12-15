@@ -2151,6 +2151,12 @@ async fn handle_run_command(
     })
     .await;
 
+    if let Some(notice) =
+        crate::commands::configure::check::sandbox_startup_notice(Config::global()).await
+    {
+        eprintln!("{}", console::style(format!("kaji: {notice}")).yellow());
+    }
+
     if run_behavior.interactive {
         session.interactive(input_config.contents).await
     } else if let Some(contents) = input_config.contents {

@@ -15,6 +15,10 @@ use crate::agents::platform_extensions::developer::edit::resolve_path;
 /// refused call from a tool that failed.
 pub const REFUSAL_PREFIX: &str = "Refused by the shell sandbox";
 
+/// What a shell call refused because the sandbox cannot be built reads as,
+/// in the refusal and in a front end's transcript line.
+pub const CANNOT_START: &str = "the shell sandbox cannot start on this machine";
+
 enum Guard<'a> {
     Refuse(&'static str),
     /// A path the call writes; relative paths resolve against the session
@@ -72,6 +76,15 @@ pub(crate) fn tool_call_refusal(
     arguments: Option<&JsonObject>,
     working_dir: Option<&Path>,
 ) -> Option<String> {
+    if (extension, tool) == ("developer", "shell") {
+        return match ShellSandbox::from_env() {
+            Ok(ShellSandbox::Workspace) => shell_refusal(
+                super::workspace_sandbox_unavailable(),
+                how_to_turn_off_for(crate::config::Config::global()),
+            ),
+            _ => None,
+        };
+    }
     let guard = guard(extension, tool, arguments)?;
     match ShellSandbox::from_env() {
         Ok(ShellSandbox::Off) => None,
@@ -84,6 +97,16 @@ pub(crate) fn tool_call_refusal(
             "{REFUSAL_PREFIX}: {extension} {tool} was not run because {error}, so its rules cannot be checked. Set it with: kaji configure set {SANDBOX_ENV} workspace (or off)."
         )),
     }
+}
+
+/// A shell call under the workspace sandbox runs inside it; when the sandbox
+/// cannot start here, the call is refused up front rather than approved and
+/// then failed.
+fn shell_refusal(unavailable: Option<&str>, how_to_turn_off: &str) -> Option<String> {
+    let cause = unavailable?;
+    Some(format!(
+        "{REFUSAL_PREFIX} (workspace): {CANNOT_START}, so no shell command runs here, and none runs outside it. Cause: {cause}. `kaji doctor` says what an administrator can do; to turn the shell sandbox off, {how_to_turn_off}."
+    ))
 }
 
 fn refusal(guard: Guard<'_>, working_dir: Option<&Path>, how_to_turn_off: &str) -> Option<String> {
@@ -155,6 +178,17 @@ fn resolve_existing_prefix(target: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_call_is_refused_up_front_when_the_sandbox_cannot_start() {
+        let cause = "bwrap: setting up uid map: Permission denied";
+        let refusal = shell_refusal(Some(cause), "start kaji with KAJI_SHELL_SANDBOX=off").unwrap();
+        assert!(refusal.starts_with(REFUSAL_PREFIX), "{refusal}");
+        assert!(refusal.contains(CANNOT_START), "{refusal}");
+        assert!(refusal.contains(cause), "{refusal}");
+        assert!(refusal.contains("KAJI_SHELL_SANDBOX=off"), "{refusal}");
+        assert_eq!(shell_refusal(None, "unused"), None);
+    }
 
     struct Project {
         _root: tempfile::TempDir,
