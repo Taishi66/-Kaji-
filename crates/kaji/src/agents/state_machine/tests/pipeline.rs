@@ -14,12 +14,14 @@ use crate::agents::extension::ExtensionConfig;
 use crate::agents::extension_manager::{ExtensionManager, ExtensionManagerCapabilities};
 use crate::agents::mcp_client::McpClientTrait;
 use crate::agents::prompt_manager::PromptManager;
+use futures::StreamExt;
+
 use crate::agents::state_machine::{
-    BangShellOperation, CompactionOperation, DoctorOperation, Emitter, ExitOnErrorOperation,
-    InferenceRunner, MaxTurnsOperation, Operation, ProjectOperation, RecipeOperation,
-    RetryOperation, SkillOperation, SlashCommandOperation, StateMachine, SteerOperation,
-    SteerQueue, Step, StopHookOperation, ToolApprovalOperation, ToolExecutionOperation,
-    ToolPairCompactionOperation, UnknownToolOperation,
+    event_stream, BangShellOperation, CompactionOperation, DoctorOperation, Emitter,
+    ExitOnErrorOperation, InferenceRunner, MaxTurnsOperation, Operation, ProjectOperation,
+    RecipeOperation, RetryOperation, SkillOperation, SlashCommandOperation, StateMachine,
+    SteerOperation, SteerQueue, Step, StopHookOperation, ToolApprovalOperation,
+    ToolExecutionOperation, ToolPairCompactionOperation, UnknownToolOperation,
 };
 use crate::agents::AgentEvent;
 use crate::config::permission::{PermissionLevel, PermissionManager};
@@ -503,18 +505,27 @@ impl TestPipeline {
     pub(super) async fn resume_cancelled(&self) -> Result<TestRun> {
         let cancel = CancellationToken::new();
         cancel.cancel();
+        self.run_to_completion(cancel).await
+    }
+
+    /// Drives one `run` through the stream `Agent::reply` uses.
+    async fn run_to_completion(&self, cancel: CancellationToken) -> Result<TestRun> {
         let machine = self.machine(cancel.clone());
-        let (tx, mut rx) = mpsc::channel(1024);
-        let emit = Emitter::new(tx, cancel, crate::replay::idgen::default_idgen());
-        let session = machine
-            .run(self.session_manager.as_ref(), &self.session_id, &emit)
-            .await?;
-        drop(emit);
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        Ok(TestRun::new(session, events))
+        let events = event_stream(
+            cancel,
+            crate::replay::idgen::default_idgen(),
+            |emit| async move {
+                machine
+                    .run(self.session_manager.as_ref(), &self.session_id, &emit)
+                    .await
+                    .map(drop)
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        Ok(TestRun::new(self.session().await?, events))
     }
 
     pub(super) async fn run_with_cancel(
@@ -525,18 +536,7 @@ impl TestPipeline {
         self.session_manager
             .add_message(&self.session_id, &Message::user().with_text(message))
             .await?;
-        let machine = self.machine(cancel.clone());
-        let (tx, mut rx) = mpsc::channel(1024);
-        let emit = Emitter::new(tx, cancel, crate::replay::idgen::default_idgen());
-        let session = machine
-            .run(self.session_manager.as_ref(), &self.session_id, &emit)
-            .await?;
-        drop(emit);
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        Ok(TestRun::new(session, events))
+        self.run_to_completion(cancel).await
     }
 
     pub(super) async fn run_with_elicitation(
@@ -1062,32 +1062,32 @@ impl TestRun {
 pub(super) async fn run_machine(pipeline: &TestPipeline) -> Result<Vec<AgentEvent>> {
     let cancel = CancellationToken::new();
     let machine = pipeline.machine(cancel.clone());
-    let (tx, mut rx) = mpsc::channel(1024);
-    let emit = Emitter::new(tx, cancel, crate::replay::idgen::default_idgen());
-    let mut events = Vec::new();
-    loop {
-        let session = pipeline.session().await?;
-        let Some(mut result) = machine.step(&session, &emit).await? else {
-            break;
-        };
-        machine
-            .apply(
-                pipeline.session_manager.as_ref(),
-                &session,
-                &mut result,
-                &emit,
-            )
-            .await?;
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
-        if result.yield_to_client {
-            break;
-        }
-    }
-    drop(emit);
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    Ok(events)
+    event_stream(
+        cancel,
+        crate::replay::idgen::default_idgen(),
+        |emit| async move {
+            loop {
+                let session = pipeline.session().await?;
+                let Some(mut result) = machine.step(&session, &emit).await? else {
+                    break;
+                };
+                machine
+                    .apply(
+                        pipeline.session_manager.as_ref(),
+                        &session,
+                        &mut result,
+                        &emit,
+                    )
+                    .await?;
+                if result.yield_to_client {
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .collect()
 }
