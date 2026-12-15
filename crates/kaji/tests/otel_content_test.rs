@@ -4,6 +4,8 @@
 //! no sentinel in any exported span attribute, span event or log record, in
 //! both agent loops. With the switch on, the sentinels reach the `gen_ai.*`
 //! content fields, and the tool span carries the same attributes in both loops.
+//! The same holds for a background `shell` start and the `process` calls that
+//! read and stop it: the command line and the output stay out by default.
 
 #![cfg(feature = "otel")]
 
@@ -27,9 +29,10 @@ use kaji_test_support::{McpFixture, FAKE_CODE};
 use opentelemetry::trace::Status;
 use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
-use rmcp::model::{CallToolRequestParams, Tool};
+use rmcp::model::{CallToolRequestParams, JsonObject, Tool};
 use rmcp::object;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::layer::SubscriberExt;
 
 const PROMPT_SENTINEL: &str = "prompt-sentinel-5d1e";
@@ -46,7 +49,61 @@ const TOOL: &str = "mcp-fixture__get_code";
 const CAPTURE_ENV: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
 const LOOPS: [Option<&str>; 2] = [None, Some("1")];
 
-struct ScriptedProvider;
+const BACKGROUND_COMMAND_SENTINEL: &str = "background-command-sentinel-3f9a";
+/// Printed by the background process; the command line only holds the
+/// arithmetic that produces them, so each can only reach the export as output.
+const BACKGROUND_START_SENTINEL: &str = "bgstart-41234";
+const BACKGROUND_READ_SENTINEL: &str = "bgread-54321";
+const BACKGROUND_SENTINELS: [&str; 5] = [
+    PROMPT_SENTINEL,
+    BACKGROUND_COMMAND_SENTINEL,
+    BACKGROUND_START_SENTINEL,
+    BACKGROUND_READ_SENTINEL,
+    REPLY_SENTINEL,
+];
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    McpTool,
+    BackgroundProcess,
+}
+
+impl Scenario {
+    fn steps(self) -> Vec<(&'static str, JsonObject, Duration)> {
+        match self {
+            Scenario::McpTool => {
+                vec![(TOOL, object!({ "note": ARGUMENT_SENTINEL }), Duration::ZERO)]
+            }
+            Scenario::BackgroundProcess => vec![
+                (
+                    "shell",
+                    object!({
+                        "command": format!(
+                            ": {BACKGROUND_COMMAND_SENTINEL}; echo bgstart-$((40000+1234)); \
+                             echo ready; sleep 0.2; echo bgread-$((50000+4321)); sleep 30"
+                        ),
+                        "background": true,
+                        "wait_for": "^ready$",
+                    }),
+                    Duration::ZERO,
+                ),
+                (
+                    "process",
+                    object!({ "action": "read", "id": "p1" }),
+                    Duration::from_millis(600),
+                ),
+                (
+                    "process",
+                    object!({ "action": "stop", "id": "p1" }),
+                    Duration::ZERO,
+                ),
+            ],
+        }
+    }
+}
+
+/// Plays the scenario's tool calls one per inference, then replies.
+struct ScriptedProvider(Scenario);
 
 #[async_trait]
 impl Provider for ScriptedProvider {
@@ -61,20 +118,20 @@ impl Provider for ScriptedProvider {
         messages: &[Message],
         _tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        let tool_answered = messages.iter().any(|message| {
-            message
-                .content
-                .iter()
-                .any(|content| matches!(content, MessageContent::ToolResponse(_)))
-        });
-        let message = if tool_answered {
-            Message::assistant().with_text(format!("Done: {REPLY_SENTINEL}"))
-        } else {
-            Message::assistant().with_tool_request(
-                "call-1",
-                Ok(CallToolRequestParams::new(TOOL)
-                    .with_arguments(object!({ "note": ARGUMENT_SENTINEL }))),
-            )
+        let answered = messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|content| matches!(content, MessageContent::ToolResponse(_)))
+            .count();
+        let message = match self.0.steps().into_iter().nth(answered) {
+            Some((tool, arguments, delay)) => {
+                tokio::time::sleep(delay).await;
+                Message::assistant().with_tool_request(
+                    format!("call-{answered}"),
+                    Ok(CallToolRequestParams::new(tool).with_arguments(arguments)),
+                )
+            }
+            None => Message::assistant().with_text(format!("Done: {REPLY_SENTINEL}")),
         };
         let usage = ProviderUsage::new(
             "mock-model".to_string(),
@@ -120,6 +177,13 @@ impl Exported {
         texts
     }
 
+    fn tool_spans(&self) -> Vec<&SpanData> {
+        self.spans
+            .iter()
+            .filter(|span| span.name == "execute_tool")
+            .collect()
+    }
+
     fn tool_span(&self) -> &SpanData {
         let tool_spans: Vec<_> = self
             .spans
@@ -139,6 +203,14 @@ fn attribute(span: &SpanData, key: &str) -> Option<String> {
 }
 
 async fn export_one_turn(state_machine: Option<&str>, capture: Option<&str>) -> Exported {
+    export_turn(state_machine, capture, Scenario::McpTool).await
+}
+
+async fn export_turn(
+    state_machine: Option<&str>,
+    capture: Option<&str>,
+    scenario: Scenario,
+) -> Exported {
     let tmp = tempfile::tempdir().unwrap();
     let memory_dir = tmp.path().join("memory");
     std::fs::create_dir_all(&memory_dir).unwrap();
@@ -149,6 +221,8 @@ async fn export_one_turn(state_machine: Option<&str>, capture: Option<&str>) -> 
         (CAPTURE_ENV, capture),
         ("RUST_LOG", None),
         ("OTEL_LOG_LEVEL", None),
+        ("KAJI_SHELL_SANDBOX", None),
+        ("KAJI_MAX_BACKGROUND_PROCESSES", None),
     ]);
 
     let span_exporter = InMemorySpanExporter::default();
@@ -170,14 +244,16 @@ async fn export_one_turn(state_machine: Option<&str>, capture: Option<&str>) -> 
     std::fs::create_dir_all(&working_dir).unwrap();
     let data_dir = tmp.path().join("agent");
     let session_manager = Arc::new(SessionManager::new(data_dir.clone()));
-    let agent = Agent::with_config(AgentConfig::new(
+    let mut config = AgentConfig::new(
         session_manager.clone(),
         Arc::new(PermissionManager::new(data_dir)),
         None,
         KajiMode::Auto,
         true,
         KajiPlatform::KajiCli,
-    ));
+    );
+    config.use_login_shell_path = Some(false);
+    let agent = Agent::with_config(config);
     let session = session_manager
         .create_session(
             working_dir,
@@ -189,19 +265,25 @@ async fn export_one_turn(state_machine: Option<&str>, capture: Option<&str>) -> 
         .unwrap();
     agent
         .update_provider(
-            Arc::new(ScriptedProvider),
+            Arc::new(ScriptedProvider(scenario)),
             ModelConfig::new("mock-model"),
             &session.id,
         )
         .await
         .unwrap();
-    agent
-        .add_extension(
-            ExtensionConfig::streamable_http("mcp-fixture", &mcp.url, "MCP fixture", 30_u64),
-            &session.id,
-        )
-        .await
-        .unwrap();
+    let extension = match scenario {
+        Scenario::McpTool => {
+            ExtensionConfig::streamable_http("mcp-fixture", &mcp.url, "MCP fixture", 30_u64)
+        }
+        Scenario::BackgroundProcess => ExtensionConfig::Platform {
+            name: "developer".into(),
+            description: String::new(),
+            display_name: None,
+            bundled: None,
+            available_tools: Vec::new(),
+        },
+    };
+    agent.add_extension(extension, &session.id).await.unwrap();
 
     let stream = agent
         .reply(
@@ -209,7 +291,7 @@ async fn export_one_turn(state_machine: Option<&str>, capture: Option<&str>) -> 
             SessionConfig {
                 id: session.id.clone(),
                 schedule_id: None,
-                max_turns: Some(3),
+                max_turns: Some(6),
                 retry_config: None,
             },
             None,
@@ -342,5 +424,79 @@ async fn content_switch_exports_content_in_gen_ai_fields() {
                 .is_some_and(|result| result.contains(RESULT_SENTINEL)),
             "{state_machine:?}"
         );
+    }
+}
+
+fn leaks(exported: &Exported, sentinel: &str) -> Vec<String> {
+    exported
+        .span_texts()
+        .into_iter()
+        .filter(|(_, text)| text.contains(sentinel))
+        .map(|(location, _)| location)
+        .chain(
+            exported
+                .log_texts
+                .iter()
+                .filter(|text| text.contains(sentinel))
+                .map(|text| format!("log {text}")),
+        )
+        .collect()
+}
+
+fn tool_names(exported: &Exported) -> Vec<Option<String>> {
+    exported
+        .tool_spans()
+        .into_iter()
+        .map(|span| attribute(span, "gen_ai.tool.name"))
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_process_command_and_output_stay_out_of_otlp_export_by_default() {
+    for state_machine in LOOPS {
+        let exported = export_turn(state_machine, None, Scenario::BackgroundProcess).await;
+        assert_eq!(
+            tool_names(&exported),
+            [Some("shell"), Some("process"), Some("process")].map(|name| name.map(String::from)),
+            "{state_machine:?}"
+        );
+        for sentinel in BACKGROUND_SENTINELS {
+            let leaks = leaks(&exported, sentinel);
+            assert!(
+                leaks.is_empty(),
+                "{state_machine:?}: {sentinel} exported in {leaks:?}"
+            );
+        }
+    }
+}
+
+/// Proves the scenario above is not vacuous: with the switch on, the command
+/// line and both outputs do reach the tool spans.
+#[cfg(unix)]
+#[tokio::test]
+async fn content_switch_exports_background_command_and_output() {
+    for state_machine in LOOPS {
+        let exported = export_turn(state_machine, Some("true"), Scenario::BackgroundProcess).await;
+        let tool_spans = exported.tool_spans();
+        let field = |key: &str| -> Vec<String> {
+            tool_spans
+                .iter()
+                .filter_map(|span| attribute(span, key))
+                .collect()
+        };
+        assert!(
+            field("gen_ai.tool.call.arguments")
+                .iter()
+                .any(|arguments| arguments.contains(BACKGROUND_COMMAND_SENTINEL)),
+            "{state_machine:?}"
+        );
+        let results = field("gen_ai.tool.call.result");
+        for sentinel in [BACKGROUND_START_SENTINEL, BACKGROUND_READ_SENTINEL] {
+            assert!(
+                results.iter().any(|result| result.contains(sentinel)),
+                "{state_machine:?}: {sentinel} missing from {results:?}"
+            );
+        }
     }
 }
