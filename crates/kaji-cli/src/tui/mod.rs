@@ -1448,6 +1448,11 @@ async fn event_loop(
                     arguments: request.arguments,
                     prompt: request.prompt,
                     origin: Some(request.agent),
+                    delegated: Some(app::DelegatedCall {
+                        working_dir: request.working_dir,
+                        kaji_mode: request.kaji_mode,
+                        reason_reaches_model: request.reason_reaches_model,
+                    }),
                 });
             }
             _ = tick.tick(), if app.turn_active || app.turn_pending || app.seal_unfolded() => {}

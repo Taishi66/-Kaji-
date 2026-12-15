@@ -32,6 +32,14 @@ pub struct SubagentApprovalRequest {
     pub tool_name: String,
     pub arguments: JsonObject,
     pub prompt: Option<String>,
+    /// Where the delegated agent runs: its calls resolve paths from here,
+    /// not from the parent's directory.
+    pub working_dir: std::path::PathBuf,
+    /// The mode the call was inspected under.
+    pub kaji_mode: crate::config::KajiMode,
+    /// Whether a reason given with a denial reaches the delegated agent's
+    /// model (`Agent::denial_notes_reach_model`).
+    pub reason_reaches_model: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +208,20 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments: JsonObject::new(),
             prompt: None,
+            working_dir: std::path::PathBuf::from("/work"),
+            kaji_mode: crate::config::KajiMode::Approve,
+            reason_reaches_model: true,
+        }
+    }
+
+    #[test]
+    fn the_stricter_mode_is_chat_then_approve_then_smart_approve_then_auto() {
+        use crate::config::KajiMode::*;
+        let order = [Auto, SmartApprove, Approve, Chat];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                assert_eq!(stricter(*a, *b), order[i.max(j)], "{a:?} vs {b:?}");
+            }
         }
     }
 

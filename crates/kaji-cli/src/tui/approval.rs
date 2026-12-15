@@ -265,8 +265,12 @@ pub fn context_lines(app: &App, request: &ToolApprovalRequest, detail: &str) -> 
     if let Some(prompt) = &request.prompt {
         lines.push(format!("⚠ Warning: {}", sanitize_for_display(prompt)));
     }
-    let mode = format!("mode {}", app::kaji_mode_badge(app.kaji_mode));
-    let place = sanitize_for_display(&app.working_dir().display().to_string());
+    let (working_dir, kaji_mode) = match &request.delegated {
+        Some(call) => (call.working_dir.as_path(), call.kaji_mode),
+        None => (app.working_dir(), app.kaji_mode),
+    };
+    let mode = format!("mode {}", app::kaji_mode_badge(kaji_mode));
+    let place = sanitize_for_display(&working_dir.display().to_string());
     let base = base_name(request);
     if is_process_input(request) {
         let id = argument(request, "id").unwrap_or("?");
@@ -520,6 +524,7 @@ mod tests {
     fn request(tool_name: &str, arguments: JsonObject) -> ToolApprovalRequest {
         ToolApprovalRequest {
             origin: None,
+            delegated: None,
             id: "r".to_string(),
             tool_name: tool_name.to_string(),
             arguments,

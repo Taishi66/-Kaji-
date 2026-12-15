@@ -28,6 +28,7 @@ const TASK: &str = "delegated: write the marker";
 const MARKER: &str = "ran.txt";
 
 struct Outcome {
+    workspace: std::path::PathBuf,
     asked: Vec<SubagentApprovalRequest>,
     ran: bool,
     output: String,
@@ -178,6 +179,7 @@ async fn delegated_shell_after_switch(
     }
     let asked = asked.lock().unwrap().clone();
     Ok(Outcome {
+        workspace: workspace.clone(),
         asked,
         ran: workspace.join(MARKER).exists(),
         output,
@@ -199,6 +201,8 @@ async fn approve_mode_asks_the_parent_front_end_for_a_delegated_shell() -> Resul
         assert_eq!(denied.asked.len(), 1, "engine={state_machine:?}");
         assert_eq!(denied.asked[0].agent, "review-api");
         assert_eq!(denied.asked[0].tool_name, "shell");
+        assert_eq!(denied.asked[0].working_dir, denied.workspace);
+        assert!(denied.asked[0].reason_reaches_model);
         assert!(
             denied.output.contains("the command was denied"),
             "engine={state_machine:?}: {}",

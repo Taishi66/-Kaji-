@@ -279,8 +279,12 @@ fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
                     if let Some(ref callback) = on_message {
                         callback(&msg);
                     }
+                    let asking = Asking {
+                        kaji_mode: agent.kaji_mode().await,
+                        reason_reaches_model: agent.denial_notes_reach_model().await,
+                    };
                     for (call_id, request) in
-                        approval_requests(&msg, &session_id, &task_config, &agent_label)
+                        approval_requests(&msg, &session_id, &task_config, &agent_label, &asking)
                     {
                         let answer = match &approval_cancel {
                             Some(token) => tokio::select! {
@@ -364,6 +368,13 @@ fn subagent_label(recipe: &Recipe, session_id: &str) -> String {
     }
 }
 
+/// What the person answering needs to know about the delegated agent that
+/// asks, beyond the call itself.
+struct Asking {
+    kaji_mode: crate::config::KajiMode,
+    reason_reaches_model: bool,
+}
+
 /// The approvals a delegated agent's message asks for, by call id, addressed
 /// to the session that started it.
 fn approval_requests(
@@ -371,6 +382,7 @@ fn approval_requests(
     session_id: &str,
     task_config: &TaskConfig,
     agent_label: &str,
+    asking: &Asking,
 ) -> Vec<(String, SubagentApprovalRequest)> {
     message
         .content
@@ -391,6 +403,9 @@ fn approval_requests(
                         tool_name: tool_name.clone(),
                         arguments: arguments.clone(),
                         prompt: prompt.clone(),
+                        working_dir: task_config.parent_working_dir.clone(),
+                        kaji_mode: asking.kaji_mode,
+                        reason_reaches_model: asking.reason_reaches_model,
                     },
                 )),
                 _ => None,

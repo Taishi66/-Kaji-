@@ -74,6 +74,7 @@ fn usage(input: i64, output: i64, cache_read: i64, cost: f64) -> AgentUsage {
 fn shell_approval(command: &str) -> ToolApprovalRequest {
     ToolApprovalRequest {
         origin: None,
+        delegated: None,
         id: "req-1".to_string(),
         tool_name: "shell".to_string(),
         arguments: serde_json::json!({ "command": command })

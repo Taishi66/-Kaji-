@@ -278,6 +278,17 @@ pub struct ToolApprovalRequest {
     pub prompt: Option<String>,
     /// The delegated agent asking, when the call is not the main agent's.
     pub origin: Option<String>,
+    /// Where and how a delegated agent's call runs, when it is one.
+    pub delegated: Option<DelegatedCall>,
+}
+
+/// A delegated agent's call runs in its own directory, under its own mode;
+/// the dialog describes the call there, never from the TUI's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelegatedCall {
+    pub working_dir: std::path::PathBuf,
+    pub kaji_mode: KajiMode,
+    pub reason_reaches_model: bool,
 }
 
 impl ToolApprovalRequest {
@@ -5061,6 +5072,7 @@ impl App {
                             arguments: arguments.clone(),
                             prompt: prompt.clone(),
                             origin: None,
+                            delegated: None,
                         });
                     }
                 }
@@ -9339,6 +9351,7 @@ mod tests {
             arguments: object!({ "command": "cargo test -p x" }),
             prompt: None,
             origin: None,
+            delegated: None,
         };
         let expected = [
             Action::ToolAnswer(Permission::AllowOnce),
