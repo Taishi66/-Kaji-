@@ -5,7 +5,7 @@
 //! a terminal.
 
 use crate::tui::app::{self, App};
-use crate::tui::{gitstatus, icons, theme};
+use crate::tui::{gitstatus, icons, procs, theme};
 use kaji::config::KajiMode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -118,16 +118,19 @@ pub enum Figure {
     Ttfb,
     Tool,
     Agents,
+    Procs,
 }
 
 const FIGURE_SEPARATOR: &str = " · ";
 
 /// A narrow terminal drops figures in this order; the context share is never
-/// dropped, only cut.
-const DROP_ORDER: [Figure; 5] = [
+/// dropped, only cut. Running background processes outlast every turn and
+/// have no pane of their own, so their count outlives the per-call metrics.
+const DROP_ORDER: [Figure; 6] = [
     Figure::Agents,
     Figure::Ttfb,
     Figure::Last,
+    Figure::Procs,
     Figure::Tool,
     Figure::Cost,
 ];
@@ -142,6 +145,7 @@ pub struct LiveFigures {
     pub ttfb: Option<String>,
     pub tool: Option<String>,
     pub agents: Option<String>,
+    pub procs: Option<String>,
 }
 
 impl LiveFigures {
@@ -206,6 +210,7 @@ impl LiveFigures {
             ttfb,
             tool,
             agents,
+            procs: procs::count_label(app.procs.running_count()),
         }
     }
 
@@ -217,6 +222,7 @@ impl LiveFigures {
             (Figure::Ttfb, self.ttfb.as_deref()),
             (Figure::Tool, self.tool.as_deref()),
             (Figure::Agents, self.agents.as_deref()),
+            (Figure::Procs, self.procs.as_deref()),
         ]
         .into_iter()
         .filter_map(|(figure, text)| Some((figure, text?)))
@@ -289,7 +295,7 @@ pub fn render_telemetry(app: &App, width: u16) -> Line<'static> {
             Figure::Context if pressure => theme::gold(),
             Figure::Cost if app.cost_total.is_some() => theme::gold(),
             Figure::Tool => theme::accent(),
-            Figure::Agents => theme::dim(),
+            Figure::Agents | Figure::Procs => theme::dim(),
             _ => theme::text(),
         };
         spans.push(Span::styled(text, style));
@@ -438,14 +444,17 @@ mod tests {
             ttfb: Some("ttfb 0.8s".to_string()),
             tool: Some("shell 12s".to_string()),
             agents: Some("2 agents".to_string()),
+            procs: Some("2 procs".to_string()),
         }
     }
 
     #[test_case(0, ""; "width_0")]
     #[test_case(20, "ctx 42% · $0.31"; "width_20")]
-    #[test_case(40, "ctx 42% · $0.31 · shell 12s"; "width_40")]
-    #[test_case(80, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · ttfb 0.8s · shell 12s"; "width_80")]
-    #[test_case(120, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · ttfb 0.8s · shell 12s · 2 agents"; "width_120")]
+    #[test_case(40, "ctx 42% · $0.31 · shell 12s · 2 procs"; "width_40")]
+    #[test_case(80, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · shell 12s · 2 procs"; "width_80")]
+    #[test_case(60, "ctx 42% · $0.31 · shell 12s · 2 procs"; "width_60")]
+    #[test_case(76, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · shell 12s · 2 procs"; "width_76")]
+    #[test_case(120, "ctx 42% · $0.31 · last in 12k (cache 83%) out 640 · ttfb 0.8s · shell 12s · 2 agents · 2 procs"; "width_120")]
     fn figures_drop_from_the_least_needed_when_narrow(width: usize, expected: &str) {
         assert_eq!(full_figures().fit_text(width), expected);
     }
@@ -469,39 +478,41 @@ mod tests {
     /// only missing if every figure dropped before it is missing too.
     #[test]
     fn every_shown_and_hidden_combination_fits_in_priority_order() {
-        const DISPLAY: [Figure; 6] = [
+        const DISPLAY: [Figure; 7] = [
             Figure::Context,
             Figure::Cost,
             Figure::Last,
             Figure::Ttfb,
             Figure::Tool,
             Figure::Agents,
+            Figure::Procs,
         ];
         let full = full_figures();
-        for mask in 0u8..16 {
+        for mask in 0u8..32 {
             let figures = LiveFigures {
                 last: full.last.clone().filter(|_| mask & 1 != 0),
                 ttfb: full.ttfb.clone().filter(|_| mask & 2 != 0),
                 tool: full.tool.clone().filter(|_| mask & 4 != 0),
                 agents: full.agents.clone().filter(|_| mask & 8 != 0),
+                procs: full.procs.clone().filter(|_| mask & 16 != 0),
                 ..full.clone()
             };
             let present: Vec<Figure> = figures.shown().iter().map(|(f, _)| *f).collect();
-            for width in [0, 20, 40, 80, 120] {
+            for width in [0, 20, 40, 60, 80, 120] {
                 let fitted = figures.fit(width);
                 let text = figures.fit_text(width);
                 assert!(
                     gitstatus::display_width(&text) <= width,
-                    "{mask:04b}@{width}: {text:?}"
+                    "{mask:05b}@{width}: {text:?}"
                 );
                 let kept: Vec<Figure> = fitted.iter().map(|(f, _)| *f).collect();
                 let order: Vec<usize> = kept
                     .iter()
                     .map(|f| DISPLAY.iter().position(|d| d == f).unwrap())
                     .collect();
-                assert!(order.windows(2).all(|w| w[0] < w[1]), "{mask:04b}@{width}");
+                assert!(order.windows(2).all(|w| w[0] < w[1]), "{mask:05b}@{width}");
                 if width > 0 {
-                    assert!(kept.contains(&Figure::Context), "{mask:04b}@{width}");
+                    assert!(kept.contains(&Figure::Context), "{mask:05b}@{width}");
                 }
                 for (index, dropped) in DROP_ORDER.iter().enumerate() {
                     if present.contains(dropped) && !kept.contains(dropped) {
@@ -509,12 +520,12 @@ mod tests {
                             DROP_ORDER[..index]
                                 .iter()
                                 .all(|earlier| !kept.contains(earlier)),
-                            "{mask:04b}@{width}: {dropped:?} dropped before {kept:?}"
+                            "{mask:05b}@{width}: {dropped:?} dropped before {kept:?}"
                         );
                     }
                 }
                 if width >= 120 {
-                    assert_eq!(kept, present, "{mask:04b}@{width}: all fit");
+                    assert_eq!(kept, present, "{mask:05b}@{width}: all fit");
                 }
             }
         }
@@ -659,6 +670,67 @@ mod tests {
             LiveFigures::from_app(&app).agents.as_deref(),
             Some("2 agents")
         );
+    }
+
+    #[test]
+    fn running_processes_are_counted_and_hidden_at_zero() {
+        use kaji::agents::platform_extensions::developer::process::{
+            Exit, ProcessSnapshot, ProcessStatus,
+        };
+        let _theme = theme::test_guard();
+        let mut app = app_at("/tmp/project");
+        let process = |id: &str, status| ProcessSnapshot {
+            id: id.to_string(),
+            command: "npm run dev".to_string(),
+            pid: 1,
+            status,
+            age: Duration::from_secs(1),
+            last_line: None,
+            exit_reported: false,
+        };
+        assert_eq!(LiveFigures::from_app(&app).procs, None);
+        app.procs.apply_snapshot(vec![
+            process("p1", ProcessStatus::Running),
+            process("p2", ProcessStatus::Stopping),
+            process(
+                "p3",
+                ProcessStatus::Exited {
+                    exit: Exit::Code(0),
+                    stopped_by: None,
+                },
+            ),
+        ]);
+        assert_eq!(
+            LiveFigures::from_app(&app).procs.as_deref(),
+            Some("2 procs")
+        );
+        running_tool(&mut app, "shell");
+        let figures = LiveFigures::from_app(&app);
+        assert_eq!(figures.tool.as_deref(), Some("shell 0s"));
+        assert_eq!(figures.procs.as_deref(), Some("2 procs"));
+
+        app.model = "deepseek-v4.1-flash".to_string();
+        app.context_used = Some(4096);
+        app.context_limit = Some(128000);
+        app.context_refreshing = false;
+        app.cost_total = Some(0.0012);
+        app.apply_agent_event(&usage_event(None));
+        assert_eq!(
+            text(&render_telemetry(&app, 80)),
+            "deepseek-v4.1-flash · ctx 3% · $0.0012 · shell 0s · 2 procs"
+        );
+        app.apply_agent_event(&tool_response("t1"));
+        assert_eq!(
+            text(&render_telemetry(&app, 80)),
+            "deepseek-v4.1-fl… · ctx 3% · $0.0012 · last in 12k (cache 83%) out 640 · 2 procs"
+        );
+        assert_eq!(
+            text(&render_telemetry(&app, 60)),
+            "deepseek-v4.1-flash · ctx 3% · $0.0012 · 2 procs"
+        );
+
+        app.procs.apply_snapshot(Vec::new());
+        assert_eq!(LiveFigures::from_app(&app).procs, None);
     }
 
     #[test]

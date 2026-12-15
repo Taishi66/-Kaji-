@@ -5,7 +5,7 @@ use crate::tui::icons::IconSet;
 use crate::tui::report;
 use crate::tui::theme::SpanRole;
 use crate::tui::ui::sanitize_for_display;
-use crate::tui::{diff, forge, gitstatus, missioncontrol, theme};
+use crate::tui::{diff, forge, gitstatus, missioncontrol, procs, theme};
 use kaji::agents::{
     AgentEvent, DECLINED_RESPONSE, INTERRUPTED_RESPONSE, SUBAGENT_TOOL_REQUEST_TYPE,
 };
@@ -487,6 +487,13 @@ pub enum Action {
         stage: String,
         agent: String,
     },
+    /// `/ps` — the event loop reads the processes, then opens the list.
+    Processes,
+    /// The process panel needs its data now, not at the next beat.
+    ProcessRefresh,
+    /// `x` then `y` in the process panel; only the event loop reaches the
+    /// agent.
+    ProcessStop(String),
 }
 
 pub struct Command {
@@ -540,6 +547,11 @@ pub const COMMANDS: &[Command] = &[
             app.toggle_forge();
             Action::None
         },
+    },
+    Command {
+        name: "/ps",
+        desc: "list background processes, follow or stop one",
+        run: |_| Action::Processes,
     },
     Command {
         name: "/workflow",
@@ -1038,6 +1050,8 @@ pub struct App {
     /// La vue plein écran du même 炉 : stages en colonnes, cartes agent,
     /// timeline. Ouverte depuis le volet (`f`) ou par `/forge full`.
     pub mission: missioncontrol::MissionState,
+    /// `/ps` and the status-bar count, fed by the event loop's beat.
+    pub procs: procs::ProcsState,
 }
 
 impl App {
@@ -1133,6 +1147,7 @@ impl App {
             turn_had_error: false,
             forge: forge::ForgeState::default(),
             mission: missioncontrol::MissionState::default(),
+            procs: procs::ProcsState::default(),
         }
     }
 
@@ -2028,6 +2043,39 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    fn procs_key(&mut self, key: &KeyEvent) -> Action {
+        use procs::PanelCode;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let code = match key.code {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl => PanelCode::Up,
+            KeyCode::Down | KeyCode::Char('j') if !ctrl => PanelCode::Down,
+            KeyCode::PageUp => PanelCode::PageUp,
+            KeyCode::PageDown => PanelCode::PageDown,
+            KeyCode::Home | KeyCode::Char('g') if !ctrl => PanelCode::Home,
+            KeyCode::End | KeyCode::Char('G') if !ctrl => PanelCode::End,
+            KeyCode::Enter => PanelCode::Open,
+            KeyCode::Char('x') if !ctrl => PanelCode::Stop,
+            KeyCode::Char('y') if !ctrl => PanelCode::Confirm,
+            KeyCode::Esc | KeyCode::Char('q') if !ctrl => PanelCode::Back,
+            _ => PanelCode::Other,
+        };
+        match self.procs.key(code) {
+            procs::PanelKey::Nothing => Action::None,
+            procs::PanelKey::Refresh => Action::ProcessRefresh,
+            procs::PanelKey::Stop(id) => Action::ProcessStop(id),
+        }
+    }
+
+    /// `/ps` once the event loop has read the processes: the list, or a line
+    /// saying there is nothing to list.
+    pub fn open_procs(&mut self) {
+        if self.procs.rows.is_empty() {
+            self.push_system("no background processes in this session");
+        } else if !self.modal_active() {
+            self.procs.open();
+        }
     }
 
     fn select_editor(&mut self, command: &str, label: &str) -> Action {
@@ -3579,7 +3627,10 @@ impl App {
         if let Event::Mouse(mouse) = ev {
             // The finder and the pickers are overlays: the wheel under them
             // would scroll a chat the overlay is covering.
-            if self.finder.is_some() || self.theme_picker.is_some() || self.editor_picker.is_some()
+            if self.finder.is_some()
+                || self.theme_picker.is_some()
+                || self.editor_picker.is_some()
+                || self.procs.panel.is_some()
             {
                 return Action::None;
             }
@@ -3621,6 +3672,7 @@ impl App {
                     self.finder_insert(&pasted);
                 } else if self.theme_picker.is_none()
                     && self.editor_picker.is_none()
+                    && self.procs.panel.is_none()
                     && self.focus == Focus::Composer
                 {
                     self.insert_pasted(text);
@@ -3653,6 +3705,9 @@ impl App {
             }
             if self.editor_picker.is_some() {
                 return self.editor_picker_key(key);
+            }
+            if self.procs.panel.is_some() {
+                return self.procs_key(key);
             }
             // Le mission-control est une vue plein écran, pas un volet : tant
             // qu'il est ouvert il prend la touche avant les accords de volets

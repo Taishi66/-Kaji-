@@ -14,6 +14,7 @@ pub mod icons;
 pub mod markdown;
 pub mod mentions;
 pub mod missioncontrol;
+pub mod procs;
 pub mod report;
 pub mod statusbar;
 mod suggestions;
@@ -1152,6 +1153,37 @@ async fn forge_thread(session_manager: &SessionManager, id: &str) -> Option<app:
     Some(app::forge_thread(id, conversation, tokens))
 }
 
+/// Reads the session's background processes into `/ps` and the status bar,
+/// announces the ones that ended, and feeds an open tail. Developer reads:
+/// the model's read cursor stays where its own calls left it.
+pub async fn refresh_procs(app: &mut App, agent: &Agent, session_id: &str) {
+    let notices = app
+        .procs
+        .apply_snapshot(agent.process_snapshot(session_id).await);
+    for notice in notices {
+        app.push_action_notice(&notice);
+    }
+    if let Some((id, since)) = app.procs.tail_request() {
+        if let Some(output) = agent
+            .process_output(session_id, &id, since, procs::TAIL_KEEP)
+            .await
+        {
+            app.procs.apply_output(&id, output);
+        }
+    }
+}
+
+/// The developer's stop from `/ps`. It is asked outside any tool call, so
+/// nothing is journaled or judged as the model's; the model reads "stopped by
+/// the user" in the process state, and the beat announces the end once the
+/// group is gone.
+pub async fn stop_proc(app: &mut App, agent: &Agent, session_id: &str, id: &str) {
+    if !agent.stop_process(session_id, id).await {
+        app.push_action_notice(&format!("process {id} had already exited"));
+    }
+    refresh_procs(app, agent, session_id).await;
+}
+
 /// Le run que la session TUI pilote : son `WorkflowHandle` — la seule prise
 /// sur les gates, les pauses et les annulations d'agents — et la tâche qui
 /// déroule le DAG.
@@ -1479,8 +1511,9 @@ async fn event_loop(
             }
             _ = tick.tick(), if app.turn_active || app.turn_pending || app.seal_unfolded() => {}
             _ = git_tick.tick() => app.request_git_refresh(),
-            _ = forge_tick.tick(), if app.turn_active || !app.forge.tasks.is_empty() || app.forge.visible() || app.mission.open || workflow.is_some() => {
+            _ = forge_tick.tick(), if app.turn_active || !app.forge.tasks.is_empty() || app.forge.visible() || app.mission.open || workflow.is_some() || app.procs.watching() => {
                 app.forge.apply_snapshot(agent.subagent_snapshot().await);
+                refresh_procs(&mut app, agent, session_id).await;
                 // L'exécuteur n'a pas de canal d'événements : la vue le sonde,
                 // au même rythme que le volet forge (patron `drive_run`).
                 if let Some(live) = &workflow {
@@ -1861,6 +1894,12 @@ async fn event_loop(
                         }
                     }
                     Action::EditFile { path, line } => edit_request = Some((path, line)),
+                    Action::Processes => {
+                        refresh_procs(&mut app, agent, session_id).await;
+                        app.open_procs();
+                    }
+                    Action::ProcessRefresh => refresh_procs(&mut app, agent, session_id).await,
+                    Action::ProcessStop(id) => stop_proc(&mut app, agent, session_id, &id).await,
                     Action::None => {}
                 }
                 // @-mention index (item 4 ante): the walk runs on a blocking
@@ -3894,7 +3933,8 @@ mod tests {
             ("/files", "/open"),
             ("/open", "/explorer"),
             ("/explorer", "/forge"),
-            ("/forge", "/workflow"),
+            ("/forge", "/ps"),
+            ("/ps", "/workflow"),
             ("/workflow", "/edit"),
             ("/edit", "/editor"),
             ("/editor", "/spec"),

@@ -3,7 +3,7 @@ use crate::tui::chatcache::AgentRender;
 use crate::tui::explorer::ExplorerState;
 use crate::tui::forge::{ForgeStatus, ForgeTask};
 use crate::tui::viewer::{self, Viewer};
-use crate::tui::{gitstatus, markdown, missioncontrol, statusbar, theme};
+use crate::tui::{gitstatus, markdown, missioncontrol, procs, statusbar, theme};
 use kaji_core::sdd::StageStatus;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
@@ -149,6 +149,7 @@ fn draw_overlays(frame: &mut Frame, app: &App) {
     draw_finder(frame, app);
     draw_theme_picker(frame, app);
     draw_editor_picker(frame, app);
+    draw_procs(frame, app);
 
     match app.active_modal() {
         Some(Modal::ToolApproval) => {
@@ -1074,6 +1075,81 @@ fn draw_editor_picker(frame: &mut Frame, app: &App) {
         })
         .collect();
     lines.push(Line::from(Span::styled(EDITOR_PICKER_FOOTER, theme::dim())));
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+const PROCS_MAX_WIDTH: u16 = 100;
+
+/// `/ps`: the list of the session's background processes, or the output of
+/// the one opened with Enter. Both leave a column on each side so the chat
+/// underneath still reads as the place they float over.
+fn draw_procs(frame: &mut Frame, app: &App) {
+    let Some(panel) = &app.procs.panel else {
+        return;
+    };
+    let full = frame.area();
+    let width = full.width.saturating_sub(4).min(PROCS_MAX_WIDTH);
+    if width < 20 || full.height < 6 {
+        return;
+    }
+    let inner_width = usize::from(width - 2);
+    let room = usize::from(full.height - 2);
+    let (title, mut lines, height) = match &panel.tail {
+        Some(tail) => {
+            let row = app.procs.rows.iter().find(|row| row.id == tail.id);
+            let body = procs::tail_lines(tail, inner_width, room - 3)
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, theme::text())))
+                .collect::<Vec<_>>();
+            (procs::tail_title(row, &tail.id, inner_width), body, room)
+        }
+        None => {
+            let all = procs::list_lines(&app.procs.rows, panel.selected, inner_width);
+            let shown = (room - 3) / 2 * 2;
+            let first = (panel.selected * 2 + 2).saturating_sub(shown);
+            let body: Vec<Line> = all
+                .into_iter()
+                .skip(first)
+                .take(shown)
+                .map(|(text, tone)| {
+                    let style = match tone {
+                        procs::Tone::Selected => theme::accent(),
+                        procs::Tone::Plain => theme::text(),
+                        procs::Tone::Dim => theme::dim(),
+                    };
+                    Line::from(Span::styled(text, style))
+                })
+                .collect();
+            let height = body.len() + 3;
+            (" background processes ".to_string(), body, height)
+        }
+    };
+    while lines.len() < height - 3 {
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(Span::styled(
+        procs::footer(panel, inner_width),
+        if panel.confirm_stop.is_some() {
+            theme::gold()
+        } else {
+            theme::dim()
+        },
+    )));
+    let height = height as u16;
+    let area = Rect {
+        x: full.x + (full.width - width) / 2,
+        y: full.y + (full.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_active())
+        .title(Span::styled(title, theme::title()));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
@@ -3634,6 +3710,139 @@ mod tests {
         assert!(content.contains("nord (current)"), "got:\n{content}");
         assert!(content.contains("▸ nord"), "sélection sur l'actif");
         assert!(content.contains("Enter confirm"), "got:\n{content}");
+    }
+
+    fn overlay_rows(screen: &str) -> Vec<String> {
+        screen
+            .lines()
+            .filter(|line| matches!(line.chars().nth(2), Some('╭' | '│' | '╰')))
+            .map(|line| line.chars().skip(2).take(76).collect::<String>())
+            .collect()
+    }
+
+    fn sample_processes(
+    ) -> Vec<kaji::agents::platform_extensions::developer::process::ProcessSnapshot> {
+        use kaji::agents::platform_extensions::developer::process::{
+            Exit, ProcessSnapshot, ProcessStatus, StopOrigin,
+        };
+        let process = |id: &str, status, command: &str, last: Option<&str>| ProcessSnapshot {
+            id: id.to_string(),
+            command: command.to_string(),
+            pid: 4242,
+            status,
+            age: std::time::Duration::from_secs(125),
+            last_line: last.map(str::to_string),
+            exit_reported: true,
+        };
+        vec![
+            process(
+                "p1",
+                ProcessStatus::Running,
+                "npm run dev -- --host 127.0.0.1 --port 5173",
+                Some("GET /api/3 200"),
+            ),
+            process(
+                "p2",
+                ProcessStatus::Exited {
+                    exit: Exit::Code(101),
+                    stopped_by: None,
+                },
+                "cargo test --workspace",
+                Some("test result: FAILED. 3 passed; 1 failed"),
+            ),
+            process(
+                "p3",
+                ProcessStatus::Exited {
+                    exit: Exit::Signal(15),
+                    stopped_by: Some(StopOrigin::User),
+                },
+                "python3 -m http.server 8000",
+                None,
+            ),
+        ]
+    }
+
+    const PROCESS_LIST_80: &str = "\
+╭ background processes ────────────────────────────────────────────────────╮
+│▸ p1   running     2m05s  npm run dev -- --host 127.0.0.1 --port 5173     │
+│      GET /api/3 200                                                      │
+│  p2   exited 101  2m05s  cargo test --workspace                          │
+│      test result: FAILED. 3 passed; 1 failed                             │
+│  p3   stopped     2m05s  python3 -m http.server 8000                     │
+│      (no output yet)                                                     │
+│↑↓ select · Enter output · x stop · Esc close                             │
+╰──────────────────────────────────────────────────────────────────────────╯";
+
+    const PROCESS_TAIL_80: &str = "\
+╭ p1 · running · npm run dev -- --host 127.0.0.1 --port 5173 ──────────────╮
+│VITE v5.4.2  ready in 812 ms                                              │
+│GET /api/1 200                                                            │
+│GET /api/3 200                                                            │
+│                                                                          │
+│                                                                          │
+│                                                                          │
+│                                                                          │
+│stop p1? y: TERM then KILL · other key: keep it                           │";
+
+    #[test]
+    fn the_process_list_and_tail_at_80_columns() {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        app.procs.apply_snapshot(sample_processes());
+        app.open_procs();
+        let list = overlay_rows(&rendered(&app, 80, 16)).join("\n");
+        assert_eq!(list, PROCESS_LIST_80, "got:\n{list}");
+
+        app.on_event(&key(KeyCode::Enter));
+        app.procs.apply_output(
+            "p1",
+            kaji::agents::platform_extensions::developer::process::ProcessOutput {
+                first: 0,
+                end: 3,
+                dropped: 0,
+                lines: vec![
+                    "VITE v5.4.2  ready in 812 ms".to_string(),
+                    "GET /api/1 200".to_string(),
+                    "GET /api/3 200".to_string(),
+                ],
+            },
+        );
+        app.on_event(&key(KeyCode::Char('x')));
+        let screen = rendered(&app, 80, 12);
+        let tail = overlay_rows(&screen).join("\n");
+        assert_eq!(tail, PROCESS_TAIL_80, "got:\n{screen}");
+        assert!(
+            screen
+                .lines()
+                .nth(10)
+                .is_some_and(|row| row.trim_end().ends_with("──╯")),
+            "the bottom border, its corner under a wide glyph of the layout: {screen}"
+        );
+    }
+
+    #[test]
+    fn the_process_overlays_fit_60_columns() {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        app.procs.apply_snapshot(sample_processes());
+        app.open_procs();
+        let list = rendered(&app, 60, 16);
+        assert!(
+            list.contains("▸ p1   running     2m05s  npm run dev -- --host 127.0…"),
+            "got:\n{list}"
+        );
+        assert!(
+            list.contains("↑↓ select · Enter output · x stop · Esc close"),
+            "got:\n{list}"
+        );
+        app.on_event(&key(KeyCode::Enter));
+        let tail = rendered(&app, 60, 12);
+        assert!(tail.contains(" p1 · running · npm run dev"), "got:\n{tail}");
+        assert!(tail.contains("(no output yet)"), "got:\n{tail}");
+        assert!(
+            tail.contains("End follow · x stop · Esc back"),
+            "got:\n{tail}"
+        );
     }
 
     #[test]
