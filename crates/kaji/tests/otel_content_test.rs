@@ -6,6 +6,8 @@
 //! content fields, and the tool span carries the same attributes in both loops.
 //! The same holds for a background `shell` start and the `process` calls that
 //! read and stop it: the command line and the output stay out by default.
+//! Likewise the text written by `process input` and the output `process wait`
+//! returns.
 
 #![cfg(feature = "otel")]
 
@@ -62,10 +64,23 @@ const BACKGROUND_SENTINELS: [&str; 5] = [
     REPLY_SENTINEL,
 ];
 
+const INPUT_COMMAND_SENTINEL: &str = "input-command-sentinel-6b02";
+const INPUT_TEXT_SENTINEL: &str = "input-text-sentinel-c75e";
+/// Printed after the input arrives; only `process wait` can return it.
+const WAIT_OUTPUT_SENTINEL: &str = "waitout-61111";
+const INPUT_SENTINELS: [&str; 5] = [
+    PROMPT_SENTINEL,
+    INPUT_COMMAND_SENTINEL,
+    INPUT_TEXT_SENTINEL,
+    WAIT_OUTPUT_SENTINEL,
+    REPLY_SENTINEL,
+];
+
 #[derive(Clone, Copy)]
 enum Scenario {
     McpTool,
     BackgroundProcess,
+    BackgroundInput,
 }
 
 impl Scenario {
@@ -91,6 +106,36 @@ impl Scenario {
                     "process",
                     object!({ "action": "read", "id": "p1" }),
                     Duration::from_millis(600),
+                ),
+                (
+                    "process",
+                    object!({ "action": "stop", "id": "p1" }),
+                    Duration::ZERO,
+                ),
+            ],
+            Scenario::BackgroundInput => vec![
+                (
+                    "shell",
+                    object!({
+                        "command": format!(
+                            ": {INPUT_COMMAND_SENTINEL}; echo ready; read -r line; sleep 1; \
+                             echo waitout-$((60000+1111)); sleep 30"
+                        ),
+                        "background": true,
+                        "stdin": true,
+                        "wait_for": "^ready$",
+                    }),
+                    Duration::ZERO,
+                ),
+                (
+                    "process",
+                    object!({ "action": "input", "id": "p1", "text": format!("{INPUT_TEXT_SENTINEL}\n") }),
+                    Duration::ZERO,
+                ),
+                (
+                    "process",
+                    object!({ "action": "wait", "id": "p1", "until": "^waitout-", "timeout_secs": 10 }),
+                    Duration::ZERO,
                 ),
                 (
                     "process",
@@ -275,7 +320,7 @@ async fn export_turn(
         Scenario::McpTool => {
             ExtensionConfig::streamable_http("mcp-fixture", &mcp.url, "MCP fixture", 30_u64)
         }
-        Scenario::BackgroundProcess => ExtensionConfig::Platform {
+        Scenario::BackgroundProcess | Scenario::BackgroundInput => ExtensionConfig::Platform {
             name: "developer".into(),
             description: String::new(),
             display_name: None,
@@ -498,5 +543,62 @@ async fn content_switch_exports_background_command_and_output() {
                 "{state_machine:?}: {sentinel} missing from {results:?}"
             );
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_input_and_wait_stay_out_of_otlp_export_by_default() {
+    for state_machine in LOOPS {
+        let exported = export_turn(state_machine, None, Scenario::BackgroundInput).await;
+        assert_eq!(
+            tool_names(&exported),
+            [
+                Some("shell"),
+                Some("process"),
+                Some("process"),
+                Some("process")
+            ]
+            .map(|name| name.map(String::from)),
+            "{state_machine:?}"
+        );
+        for sentinel in INPUT_SENTINELS {
+            let leaks = leaks(&exported, sentinel);
+            assert!(
+                leaks.is_empty(),
+                "{state_machine:?}: {sentinel} exported in {leaks:?}"
+            );
+        }
+    }
+}
+
+/// Proves the scenario above is not vacuous: with the switch on, the input
+/// text and the output the wait returned do reach the tool spans.
+#[cfg(unix)]
+#[tokio::test]
+async fn content_switch_exports_process_input_and_wait_output() {
+    for state_machine in LOOPS {
+        let exported = export_turn(state_machine, Some("true"), Scenario::BackgroundInput).await;
+        let tool_spans = exported.tool_spans();
+        let field = |key: &str| -> Vec<String> {
+            tool_spans
+                .iter()
+                .filter_map(|span| attribute(span, key))
+                .collect()
+        };
+        let arguments = field("gen_ai.tool.call.arguments");
+        for sentinel in [INPUT_COMMAND_SENTINEL, INPUT_TEXT_SENTINEL] {
+            assert!(
+                arguments.iter().any(|argument| argument.contains(sentinel)),
+                "{state_machine:?}: {sentinel} missing from {arguments:?}"
+            );
+        }
+        let results = field("gen_ai.tool.call.result");
+        assert!(
+            results
+                .iter()
+                .any(|result| result.contains(WAIT_OUTPUT_SENTINEL) && result.contains("matched")),
+            "{state_machine:?}: {WAIT_OUTPUT_SENTINEL} missing from {results:?}"
+        );
     }
 }
