@@ -9727,6 +9727,14 @@ mod tests {
         }
     }
 
+    /// A y/n question just opened holds keys for a moment
+    /// (`approval::KeyGuard`); tests that answer it let that moment pass.
+    fn settle_modal_guard(app: &mut App) {
+        app.sync_modal_guard();
+        app.modal_guard.opened = Instant::now().checked_sub(Duration::from_secs(2));
+        app.modal_guard.last_key = None;
+    }
+
     /// Once the guard has passed, the question beneath answers as before.
     #[test]
     fn the_question_beneath_answers_once_the_guard_has_passed() {
@@ -11640,6 +11648,7 @@ mod tests {
             Some(&("collecte".to_string(), "scanner".to_string()))
         );
         assert!(app.modal_active(), "the question holds the keyboard");
+        settle_modal_guard(&mut app);
 
         assert_eq!(
             app.on_event(&key(KeyCode::Char('y'))),
@@ -11657,6 +11666,7 @@ mod tests {
         piloted(&mut app, kaji::workflow::StageState::Waiting);
         mission_select(&mut app, &agent_target("collecte", "scanner"));
         app.on_event(&key(KeyCode::Char('x')));
+        settle_modal_guard(&mut app);
 
         assert_eq!(app.on_event(&key(KeyCode::Char('j'))), Action::None);
         assert!(app.pending_workflow_cancel.is_none());
@@ -11700,6 +11710,7 @@ mod tests {
         app.on_event(&key(KeyCode::Char('x')));
         assert_eq!(app.pending_forge_cancel.as_deref(), Some("t1"));
         assert!(app.pending_workflow_cancel.is_none());
+        settle_modal_guard(&mut app);
 
         assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::ForgeCancel);
     }
@@ -12545,6 +12556,7 @@ mod tests {
             line.contains("stop") && line.contains("auditer les tests") && line.contains("y/n"),
             "{line}"
         );
+        settle_modal_guard(&mut app);
 
         assert_eq!(app.on_event(&key(KeyCode::Char('y'))), Action::ForgeCancel);
         assert_eq!(app.take_pending_forge_cancel().as_deref(), Some("t1"));
@@ -12580,6 +12592,7 @@ mod tests {
         )]);
         app.focus = Focus::Forge;
         app.on_event(&key(KeyCode::Char('x')));
+        settle_modal_guard(&mut app);
 
         assert_eq!(app.on_event(&key(KeyCode::Char('n'))), Action::None);
 

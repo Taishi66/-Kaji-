@@ -207,13 +207,14 @@ fn check_offline_reports_each_item_with_a_fix() {
         report(&output),
         "\
 ok    Team file      <TEAM>: 3 locked, 5 defaults
+ok    Mode           smart_approve
 fail  Provider       OpenAI: OPENAI_API_KEY not set · fix: kaji configure secret set OPENAI_API_KEY (value on stdin)
 ok    Model          fixture-model, tool support not known
 warn  GitLab         http://<GITLAB>: no personal access token yet, optional for your team; GitLab stays unusable until one is set · fix: kaji configure secret set KAJI_GITLAB_TOKEN (value on stdin)
 ok    Company CA     system certificates only
 ok    Shell sandbox  off
 ok    Telemetry      OTLP export off
-1 failed, 1 warning, 5 ok
+1 failed, 1 warning, 6 ok
 "
     );
     assert_eq!(output.status.code(), Some(1));
@@ -225,13 +226,14 @@ ok    Telemetry      OTLP export off
         report(&output),
         "\
 ok    Team file      <TEAM>: 3 locked, 5 defaults
+ok    Mode           smart_approve
 ok    Provider       OpenAI: settings complete, not contacted (--offline)
 ok    Model          fixture-model, tool support not known
 ok    GitLab         http://<GITLAB>: token set, not contacted (--offline)
 ok    Company CA     system certificates only
 ok    Shell sandbox  off
 ok    Telemetry      OTLP export off
-0 failed, 0 warnings, 7 ok
+0 failed, 0 warnings, 8 ok
 "
     );
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
