@@ -596,6 +596,54 @@ mod tests {
         assert_eq!(figures.tool.as_deref(), Some("read 0s +1"));
     }
 
+    /// A background start answers once the process is up; the process keeps
+    /// running, but the call is over and the bar stops counting it.
+    #[test]
+    fn a_background_start_leaves_the_bar_when_its_call_returns() {
+        let _theme = theme::test_guard();
+        let mut app = app_at("/tmp/project");
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::assistant().with_tool_request(
+                "start",
+                Ok(
+                    CallToolRequestParams::new("shell").with_arguments(rmcp::object!({
+                        "command": "npm run dev",
+                        "background": true,
+                        "wait_for": "ready",
+                    })),
+                ),
+            ),
+        ));
+        assert_eq!(
+            LiveFigures::from_app(&app).tool.as_deref(),
+            Some("shell 0s")
+        );
+
+        app.apply_agent_event(&AgentEvent::Message(Message::user().with_tool_response(
+            "start",
+            Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(
+                    "[p1 running · pid 4242 · 0.4s · matched \"ready\"] lines 0-0 · next 1\nready",
+                ),
+            ])),
+        )));
+        assert_eq!(LiveFigures::from_app(&app).tool, None);
+
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::assistant().with_tool_request(
+                "read",
+                Ok(CallToolRequestParams::new("process")
+                    .with_arguments(rmcp::object!({ "action": "read", "id": "p1" }))),
+            ),
+        ));
+        assert_eq!(
+            LiveFigures::from_app(&app).tool.as_deref(),
+            Some("process 0s")
+        );
+        app.apply_agent_event(&tool_response("read"));
+        assert_eq!(LiveFigures::from_app(&app).tool, None);
+    }
+
     #[test]
     fn running_agents_are_counted_and_hidden_at_zero() {
         let _theme = theme::test_guard();
