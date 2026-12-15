@@ -82,3 +82,36 @@ fn a_tool_returning_an_error_is_not_shown_as_successful() {
         );
     }
 }
+
+#[test]
+fn time_spent_waiting_for_approval_is_not_counted_as_tool_time() {
+    let mut app = App::new(None);
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("shell"))),
+    ));
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::assistant().with_action_required(
+            "t1".to_string(),
+            "shell".to_string(),
+            Default::default(),
+            None,
+        ),
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(
+        app.running_tool().is_none(),
+        "the tool waits for the user, it is not running"
+    );
+    assert!(app.take_tool_approval().is_some());
+    app.apply_agent_event(&AgentEvent::Message(Message::user().with_tool_response(
+        "t1",
+        Ok(CallToolResult::success(vec![ContentBlock::text("done")])),
+    )));
+    let line = app
+        .chat
+        .iter()
+        .map(|line| line.text.clone())
+        .find(|text| text.contains("shell"))
+        .unwrap();
+    assert_eq!(line, "✓ shell (0.0s)");
+}
