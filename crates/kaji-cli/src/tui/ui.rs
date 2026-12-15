@@ -12,11 +12,23 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    // Le mission-control prend l'écran entier : il remplace la mise en page à
-    // quatre colonnes, il ne s'y ajoute pas. Les modales gardent le dessus —
-    // une approbation d'outil doit rester lisible et répondable de là.
+    // Mission control replaces the column layout; the status bar stays under
+    // it and the modals stay on top, so an approval is answered from there.
     if app.mission.open {
-        missioncontrol::draw(frame, app);
+        let area = frame.area();
+        let bar = match area.height {
+            0..=2 => 0,
+            3..=7 => 1,
+            _ => 2,
+        };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(bar)])
+            .split(area);
+        missioncontrol::draw(frame, app, rows[0]);
+        if bar > 0 {
+            draw_status_bar(frame, app, rows[1]);
+        }
         draw_overlays(frame, app);
         return;
     }
