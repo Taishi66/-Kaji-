@@ -1,6 +1,9 @@
+use std::io::IsTerminal;
+
 use anyhow::Result;
 use kaji::config::Config;
 
+use crate::commands::configure::check::{run_check, CheckOptions};
 use crate::commands::configure::rows::{Detection, ProviderInfo};
 use crate::commands::configure::{
     detect_providers, load_inventory, setup_complete, ProviderInventory,
@@ -25,6 +28,17 @@ pub async fn handle_doctor() -> Result<()> {
         );
         return Ok(());
     }
+
+    let report = run_check(config, CheckOptions::default()).await;
+    println!("kaji doctor: {}\n", config.path());
+    println!("{}", report.render_text());
+    if !std::io::stdin().is_terminal() {
+        if !report.passed() {
+            std::process::exit(report.exit_code());
+        }
+        return Ok(());
+    }
+    println!("\nNext: the same checks inside a session, with the extensions and their tools.");
 
     let mut session = build_session(SessionBuilderConfig {
         no_session: true,

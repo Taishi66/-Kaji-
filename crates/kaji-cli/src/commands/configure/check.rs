@@ -1,0 +1,538 @@
+//! `kaji configure --check` and `kaji doctor`: one line per part of the
+//! effective configuration (team file, user file, environment), each `ok`,
+//! `warn` or `fail` with the command that fixes it. Calls made over the
+//! network only read: the provider lists its models, each connector says who
+//! the token belongs to.
+
+use std::time::Duration;
+
+use kaji::config::Config;
+use kaji::conversation::message::Message;
+use kaji::providers::base::ProviderMetadata;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::recovery::{classify_setup_error, describe_setup_error};
+use super::settings;
+
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl Status {
+    fn word(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Warn => "warn",
+            Status::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckItem {
+    /// Stable identifier, for scripts.
+    pub item: String,
+    pub label: String,
+    pub status: Status,
+    pub detail: String,
+    pub fix: Option<String>,
+}
+
+impl CheckItem {
+    pub fn new(item: &str, label: &str, status: Status, detail: impl Into<String>) -> CheckItem {
+        CheckItem {
+            item: item.to_string(),
+            label: label.to_string(),
+            status,
+            detail: detail.into(),
+            fix: None,
+        }
+    }
+
+    pub fn fix(mut self, fix: impl Into<String>) -> CheckItem {
+        self.fix = Some(fix.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    pub items: Vec<CheckItem>,
+}
+
+impl CheckReport {
+    fn count(&self, status: Status) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.status == status)
+            .count()
+    }
+
+    pub fn passed(&self) -> bool {
+        self.count(Status::Fail) == 0
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        if self.passed() {
+            0
+        } else {
+            1
+        }
+    }
+
+    pub fn render_text(&self) -> String {
+        let mut lines: Vec<String> = self
+            .items
+            .iter()
+            .map(|item| {
+                let mut line = format!(
+                    "{:<5} {:<14} {}",
+                    item.status.word(),
+                    item.label,
+                    item.detail
+                );
+                if let Some(fix) = &item.fix {
+                    line.push_str(&format!(" · fix: {fix}"));
+                }
+                line
+            })
+            .collect();
+        lines.push(format!(
+            "{} failed, {} warning{}, {} ok",
+            self.count(Status::Fail),
+            self.count(Status::Warn),
+            if self.count(Status::Warn) == 1 {
+                ""
+            } else {
+                "s"
+            },
+            self.count(Status::Ok)
+        ));
+        lines.join("\n")
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": self.passed(),
+            "items": self.items,
+            "summary": {
+                "ok": self.count(Status::Ok),
+                "warn": self.count(Status::Warn),
+                "fail": self.count(Status::Fail),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOptions {
+    /// Read the configuration only: no provider or connector is contacted.
+    pub offline: bool,
+}
+
+pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
+    let mut items = vec![team_item(config)];
+    items.extend(provider_items(config, options).await);
+    items.extend(connector_items(config, options).await);
+    items.push(ca_item(config));
+    items.push(sandbox_item().await);
+    items.push(telemetry_item(config));
+    CheckReport { items }
+}
+
+pub fn team_item(config: &Config) -> CheckItem {
+    if let Some(error) = config.team_error() {
+        return CheckItem::new("team", "Team file", Status::Fail, error.to_string())
+            .fix("correct the file, or ask your administrator");
+    }
+    match config.team() {
+        Some(team) => {
+            let keys = team.keys();
+            let locked = keys
+                .iter()
+                .filter(|(_, source)| *source == kaji::config::team::TeamSource::Locked)
+                .count();
+            CheckItem::new(
+                "team",
+                "Team file",
+                Status::Ok,
+                format!(
+                    "{}: {locked} locked, {} defaults",
+                    team.path.display(),
+                    keys.len() - locked
+                ),
+            )
+        }
+        None => CheckItem::new("team", "Team file", Status::Ok, "none"),
+    }
+}
+
+fn secret_fix(name: &str) -> String {
+    format!("kaji configure secret set {name} (value on stdin)")
+}
+
+/// What the provider still needs before it can be called: required keys and
+/// its main secret (the API key), with no value in the environment, the
+/// secret store or the config.
+pub fn missing_provider_keys(config: &Config, metadata: &ProviderMetadata) -> Vec<String> {
+    metadata
+        .config_keys
+        .iter()
+        .filter(|key| (key.required || (key.primary && key.secret)) && key.default.is_none())
+        .filter(|key| {
+            if key.secret || key.oauth_flow {
+                config.get_secret::<Value>(&key.name).is_err()
+            } else {
+                config.get_param::<Value>(&key.name).is_err()
+            }
+        })
+        .map(|key| key.name.clone())
+        .collect()
+}
+
+async fn provider_items(config: &Config, options: CheckOptions) -> Vec<CheckItem> {
+    let Ok(provider) = config.get_kaji_provider() else {
+        return vec![
+            CheckItem::new("provider", "Provider", Status::Fail, "not set")
+                .fix("kaji configure, or kaji configure set KAJI_PROVIDER <id>"),
+        ];
+    };
+    let registry = kaji::providers::providers().await;
+    let Some((metadata, _)) = registry
+        .iter()
+        .find(|(metadata, _)| metadata.name == provider)
+    else {
+        return vec![CheckItem::new(
+            "provider",
+            "Provider",
+            Status::Fail,
+            format!("{provider} is not a known provider"),
+        )
+        .fix("kaji configure set KAJI_PROVIDER <id>")];
+    };
+    let name = metadata.display_name.clone();
+    let model = config.get_kaji_model().ok();
+    let missing = missing_provider_keys(config, metadata);
+    if let Some(first) = missing.first() {
+        let key = metadata
+            .config_keys
+            .iter()
+            .find(|key| &key.name == first)
+            .expect("missing keys come from the metadata");
+        let fix = if key.oauth_flow {
+            "kaji configure (sign in)".to_string()
+        } else if key.secret {
+            secret_fix(first)
+        } else {
+            format!("kaji configure set {first} <value>")
+        };
+        return vec![
+            CheckItem::new(
+                "provider",
+                "Provider",
+                Status::Fail,
+                format!("{name}: {} not set", missing.join(", ")),
+            )
+            .fix(fix),
+            model_item(&provider, model.as_deref(), None),
+        ];
+    }
+    if options.offline {
+        return vec![
+            CheckItem::new(
+                "provider",
+                "Provider",
+                Status::Ok,
+                format!("{name}: settings complete, not contacted (--offline)"),
+            ),
+            model_item(&provider, model.as_deref(), None),
+        ];
+    }
+    let (item, listed) = contact_provider(&provider, &name, model.as_deref()).await;
+    vec![
+        item,
+        model_item(&provider, model.as_deref(), listed.as_deref()),
+    ]
+}
+
+/// One read-only call: the provider lists its models. A provider that
+/// cannot list them answers a one-word completion instead.
+async fn contact_provider(
+    provider: &str,
+    name: &str,
+    model: Option<&str>,
+) -> (CheckItem, Option<Vec<String>>) {
+    let failed = |error: String| {
+        let kind = classify_setup_error(&error);
+        let first_line = error.lines().next().unwrap_or_default().to_string();
+        CheckItem::new(
+            "provider",
+            "Provider",
+            Status::Fail,
+            format!("{} ({first_line})", describe_setup_error(kind, name)),
+        )
+        .fix(
+            "kaji configure --check after fixing the key or address; kaji configure to change them",
+        )
+    };
+    let client = match kaji::providers::create(provider, Vec::new()).await {
+        Ok(client) => client,
+        Err(error) => return (failed(error.to_string()), None),
+    };
+    match tokio::time::timeout(PROVIDER_TIMEOUT, client.fetch_supported_models()).await {
+        Err(_) => (
+            failed(format!("no answer within {} s", PROVIDER_TIMEOUT.as_secs())),
+            None,
+        ),
+        Ok(Err(error)) => (failed(error.to_string()), None),
+        Ok(Ok(models)) if !models.is_empty() => (
+            CheckItem::new(
+                "provider",
+                "Provider",
+                Status::Ok,
+                format!("{name} answered: {} models listed", models.len()),
+            ),
+            Some(models),
+        ),
+        Ok(Ok(_)) => {
+            let Some(model) = model else {
+                return (
+                    CheckItem::new("provider", "Provider", Status::Ok, format!("{name}: set")),
+                    None,
+                );
+            };
+            let answered = async {
+                let model_config =
+                    kaji::model_config::model_config_from_user_config(provider, model)?;
+                kaji::session_context::with_session_id(
+                    Some("check".to_string()),
+                    client.complete(
+                        &model_config,
+                        "",
+                        &[Message::user().with_text("Say ok")],
+                        &[],
+                    ),
+                )
+                .await?;
+                anyhow::Ok(())
+            };
+            match tokio::time::timeout(PROVIDER_TIMEOUT, answered).await {
+                Ok(Ok(())) => (
+                    CheckItem::new(
+                        "provider",
+                        "Provider",
+                        Status::Ok,
+                        format!("{name} answered a one-word request"),
+                    ),
+                    None,
+                ),
+                Ok(Err(error)) => (failed(error.to_string()), None),
+                Err(_) => (
+                    failed(format!("no answer within {} s", PROVIDER_TIMEOUT.as_secs())),
+                    None,
+                ),
+            }
+        }
+    }
+}
+
+pub fn model_item(provider: &str, model: Option<&str>, listed: Option<&[String]>) -> CheckItem {
+    let Some(model) = model else {
+        return CheckItem::new("model", "Model", Status::Fail, "not set")
+            .fix("kaji configure set KAJI_MODEL <id>");
+    };
+    let tools = kaji::providers::canonical::maybe_get_canonical_model(provider, model)
+        .map(|canonical| canonical.tool_call);
+    if tools == Some(false) {
+        return CheckItem::new(
+            "model",
+            "Model",
+            Status::Fail,
+            format!("{model} does not accept tool calls, which kaji needs"),
+        )
+        .fix("kaji configure set KAJI_MODEL <id of a model with tool support>");
+    }
+    if listed.is_some_and(|models| !models.iter().any(|listed| listed == model)) {
+        return CheckItem::new(
+            "model",
+            "Model",
+            Status::Warn,
+            format!("{model} is not in the provider's model list"),
+        )
+        .fix("kaji configure set KAJI_MODEL <id>");
+    }
+    let tools = match tools {
+        Some(true) => "tool calls supported",
+        _ => "tool support not known",
+    };
+    CheckItem::new("model", "Model", Status::Ok, format!("{model}, {tools}"))
+}
+
+#[cfg(feature = "connectors")]
+async fn connector_items(config: &Config, options: CheckOptions) -> Vec<CheckItem> {
+    use super::connectors::{self, CheckOutcome};
+
+    let statuses = connectors::current_statuses(config);
+    let configured: Vec<_> = statuses
+        .iter()
+        .filter(|status| status.instance.is_configured())
+        .collect();
+    if configured.is_empty() {
+        return vec![CheckItem::new(
+            "connectors",
+            "Connectors",
+            Status::Ok,
+            "none configured",
+        )];
+    }
+    let default_ca = config
+        .get_param_from_files::<String>(settings::CA_CERT_KEY)
+        .ok()
+        .map(std::path::PathBuf::from);
+    let mut items = Vec::new();
+    for status in configured {
+        let kind = status.kind;
+        let id = kind.config_name();
+        let url = status.instance.url.clone().unwrap_or_default();
+        let item = |state, detail: String| CheckItem::new(id, kind.label(), state, detail);
+        if let Err(error) = connectors::validate_address(kind, &url) {
+            items.push(item(Status::Fail, format!("{error:#}")).fix(format!(
+                "kaji configure set connectors.{id}.url https://<host>"
+            )));
+            continue;
+        }
+        let Ok(token) = config.get_secret::<String>(kind.secret_key()) else {
+            items.push(
+                item(Status::Fail, format!("{url}: no {}", kind.token_name()))
+                    .fix(secret_fix(kind.secret_key())),
+            );
+            continue;
+        };
+        if options.offline {
+            items.push(item(
+                Status::Ok,
+                format!("{url}: token set, not contacted (--offline)"),
+            ));
+            continue;
+        }
+        match connectors::check(kind, &status.instance, &token, default_ca.clone()).await {
+            CheckOutcome::SignedIn(who) => items.push(item(Status::Ok, format!("{url}: {who}"))),
+            CheckOutcome::Failed(reason) => items.push(
+                item(Status::Fail, format!("{url}: {reason}")).fix(secret_fix(kind.secret_key())),
+            ),
+        }
+    }
+    items
+}
+
+#[cfg(not(feature = "connectors"))]
+async fn connector_items(_config: &Config, _options: CheckOptions) -> Vec<CheckItem> {
+    Vec::new()
+}
+
+pub fn ca_item(config: &Config) -> CheckItem {
+    let Ok(path) = config.get_param::<String>(settings::CA_CERT_KEY) else {
+        return CheckItem::new("ca", "Company CA", Status::Ok, "system certificates only");
+    };
+    let fix = "kaji configure set KAJI_CA_CERT_PATH <absolute path of a PEM file>";
+    match std::fs::read_to_string(&path) {
+        Ok(content) if content.contains("-----BEGIN CERTIFICATE-----") => {
+            CheckItem::new("ca", "Company CA", Status::Ok, format!("{path} readable"))
+        }
+        Ok(_) => CheckItem::new(
+            "ca",
+            "Company CA",
+            Status::Fail,
+            format!("{path} holds no PEM certificate"),
+        )
+        .fix(fix),
+        Err(error) => CheckItem::new(
+            "ca",
+            "Company CA",
+            Status::Fail,
+            format!("{path} cannot be read ({error})"),
+        )
+        .fix(fix),
+    }
+}
+
+async fn sandbox_item() -> CheckItem {
+    use kaji::agents::platform_extensions::developer::sandbox::{
+        check_workspace_sandbox, configured_mode, ShellSandbox,
+    };
+    let mode = match configured_mode() {
+        Ok(mode) => mode,
+        Err(error) => {
+            return CheckItem::new("sandbox", "Shell sandbox", Status::Fail, error.to_string())
+                .fix("kaji configure set KAJI_SHELL_SANDBOX workspace (or off)")
+        }
+    };
+    if mode == ShellSandbox::Off {
+        return CheckItem::new("sandbox", "Shell sandbox", Status::Ok, "off");
+    }
+    let os = std::env::consts::OS;
+    match tokio::task::spawn_blocking(check_workspace_sandbox).await {
+        Ok(Ok(())) => CheckItem::new(
+            "sandbox",
+            "Shell sandbox",
+            Status::Ok,
+            format!("workspace, available on {os}"),
+        ),
+        Ok(Err(error)) => CheckItem::new(
+            "sandbox",
+            "Shell sandbox",
+            Status::Fail,
+            format!("workspace, unavailable on {os}: {error:#}"),
+        )
+        .fix(if os == "linux" {
+            "install bubblewrap (/usr/bin/bwrap) with user namespaces enabled"
+        } else {
+            "kaji configure set KAJI_SHELL_SANDBOX off"
+        }),
+        Err(error) => CheckItem::new(
+            "sandbox",
+            "Shell sandbox",
+            Status::Fail,
+            format!("the check did not finish: {error}"),
+        ),
+    }
+}
+
+pub fn telemetry_item(config: &Config) -> CheckItem {
+    let env = |name: &str| std::env::var(name).ok();
+    let status = settings::telemetry_status(config, &env);
+    let content = if status.capture {
+        "content exported"
+    } else {
+        "no content"
+    };
+    match &status.endpoint {
+        _ if status.disabled_by_env => CheckItem::new(
+            "telemetry",
+            "Telemetry",
+            Status::Ok,
+            "off (OTEL_SDK_DISABLED)",
+        ),
+        None => CheckItem::new("telemetry", "Telemetry", Status::Ok, "OTLP export off"),
+        Some(endpoint) if settings::is_endpoint(endpoint) => CheckItem::new(
+            "telemetry",
+            "Telemetry",
+            Status::Ok,
+            format!("OTLP to {endpoint}, {content}"),
+        ),
+        Some(endpoint) => CheckItem::new(
+            "telemetry",
+            "Telemetry",
+            Status::Fail,
+            format!("{endpoint} is not an http:// or https:// address"),
+        )
+        .fix("kaji configure set otel_exporter_otlp_endpoint http://<collector>:4318"),
+    }
+}

@@ -172,12 +172,83 @@ impl std::fmt::Debug for ConnectorDraft {
     }
 }
 
-/// The `connectors` section as the config files hold it.
+/// The `connectors` section as the config files hold it, team file included.
 pub fn read_section(config: &Config) -> Map<String, Value> {
     match config.get_param_from_files::<Value>(CONNECTORS_CONFIG_KEY) {
         Ok(Value::Object(section)) => section,
         _ => Map::new(),
     }
+}
+
+/// The `connectors` section of the user's own file: what kaji writes back,
+/// so values from the team file are not copied into it.
+pub fn user_section(config: &Config) -> Map<String, Value> {
+    match config.get_user_param::<Value>(CONNECTORS_CONFIG_KEY) {
+        Ok(Value::Object(section)) => section,
+        _ => Map::new(),
+    }
+}
+
+/// The fields `kaji configure set connectors.<name>.<field>` accepts.
+pub const CONNECTOR_FIELDS: [&str; 3] = ["url", "ca_cert_path", "namespaces"];
+
+impl ConnectorKind {
+    pub fn from_config_name(name: &str) -> Option<ConnectorKind> {
+        ConnectorKind::ALL
+            .into_iter()
+            .find(|kind| kind.config_name() == name)
+    }
+}
+
+/// `section` with one field of one connector set (`Some`) or removed
+/// (`None`), checked with the same rules as the settings hub.
+pub fn section_with_field(
+    mut section: Map<String, Value>,
+    kind: ConnectorKind,
+    field: &str,
+    value: Option<&str>,
+) -> anyhow::Result<Map<String, Value>> {
+    let mut entry = match section.remove(kind.config_name()) {
+        Some(Value::Object(entry)) => entry,
+        _ => Map::new(),
+    };
+    let value = match (field, value) {
+        (_, None) => None,
+        ("url", Some(address)) => Some(Value::String(validate_address(kind, address)?)),
+        ("ca_cert_path", Some(path)) => {
+            if !std::path::Path::new(path).is_file() {
+                bail!("{path} is not a readable file");
+            }
+            Some(Value::String(path.to_string()))
+        }
+        ("namespaces", Some(_)) if kind != ConnectorKind::Okd => {
+            bail!("only the OKD connector has namespaces")
+        }
+        ("namespaces", Some(list)) => Some(Value::Array(
+            list.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| Value::String(name.to_string()))
+                .collect(),
+        )),
+        (other, _) => bail!(
+            "unknown connector field `{other}`; use one of {}",
+            CONNECTOR_FIELDS.join(", ")
+        ),
+    };
+    match value {
+        Some(value) => {
+            entry.insert(field.to_string(), value);
+        }
+        None => {
+            entry.remove(field);
+        }
+    }
+    if !entry.is_empty() {
+        section.insert(kind.config_name().to_string(), Value::Object(entry));
+    }
+    validate_section(&section)?;
+    Ok(section)
 }
 
 pub fn instance(section: &Map<String, Value>, kind: ConnectorKind) -> InstanceConfig {
@@ -331,12 +402,15 @@ pub fn validate_address(_kind: ConnectorKind, _address: &str) -> anyhow::Result<
     bail!("this build of kaji has no connectors")
 }
 
-/// Writes the instance to the config file and the new token, if any, to the
-/// secret store.
+/// Writes the instance to the user's config file, unless it is what the
+/// files already say (a team connector gets only its token), and the new
+/// token, if any, to the secret store.
 pub fn save(txn: &mut SecretTransaction<'_>, draft: &ConnectorDraft) -> anyhow::Result<()> {
-    let section = section_with(read_section(txn.config()), draft)?;
-    txn.config()
-        .set_param(CONNECTORS_CONFIG_KEY, Value::Object(section))?;
+    let config = txn.config();
+    if instance(&read_section(config), draft.kind) != draft.instance {
+        let section = section_with(user_section(config), draft)?;
+        config.set_param(CONNECTORS_CONFIG_KEY, Value::Object(section))?;
+    }
     if let Some(token) = draft.token.as_deref() {
         txn.store(draft.kind.secret_key(), token)?;
     }
@@ -344,7 +418,19 @@ pub fn save(txn: &mut SecretTransaction<'_>, draft: &ConnectorDraft) -> anyhow::
 }
 
 pub fn remove(config: &Config, kind: ConnectorKind) -> anyhow::Result<()> {
-    let section = section_without(read_section(config), kind);
+    if let Some(team) = config.team() {
+        if team
+            .source_of(&[CONNECTORS_CONFIG_KEY, kind.config_name()])
+            .is_some()
+        {
+            bail!(
+                "{} is set by the team file {}; it can be changed, not removed",
+                kind.label(),
+                team.path.display()
+            );
+        }
+    }
+    let section = section_without(user_section(config), kind);
     if section.is_empty() {
         config.delete(CONNECTORS_CONFIG_KEY)?;
     } else {

@@ -14,7 +14,11 @@ use kaji_mcp::{AutoVisualiserRouter, ComputerControllerServer, TutorialServer};
 
 #[cfg(feature = "telemetry")]
 use crate::commands::configure::configure_telemetry_consent_dialog;
-use crate::commands::configure::{first_run_gate, handle_configure, FirstRun};
+use crate::commands::configure::scripted::Format as ConfigureFormat;
+use crate::commands::configure::{
+    first_run_gate, handle_configure, handle_configure_command, ConfigureAction, ConfigureRequest,
+    FirstRun,
+};
 use crate::commands::info::handle_info;
 use crate::commands::metrics::{
     handle_metrics_subcommand, MetricsDimensionArg, MetricsFormat, MetricsWindowArg,
@@ -910,8 +914,33 @@ enum RecipeCommand {
 #[derive(Subcommand)]
 enum Command {
     /// Configure kaji settings
-    #[command(about = "Configure kaji settings")]
-    Configure {},
+    #[command(
+        about = "Configure kaji settings",
+        long_about = "Configure kaji settings. Without arguments, opens the interactive settings \
+                      (a terminal is needed). The flags and subcommands below need no terminal: \
+                      exit code 0 on success, 1 when a check fails or a key has no value, \
+                      2 for an unknown key or an invalid value, 3 for a key the team file locks."
+    )]
+    Configure {
+        /// Check the effective configuration (team file, user file, environment)
+        #[arg(long, conflicts_with = "print_effective")]
+        check: bool,
+
+        /// With --check: do not contact the provider or the connectors
+        #[arg(long, requires = "check")]
+        offline: bool,
+
+        /// Print every setting, its value and where it comes from (secrets as set or not set)
+        #[arg(long)]
+        print_effective: bool,
+
+        /// Output format of --check, --print-effective and the subcommands
+        #[arg(long, value_enum, default_value_t = ConfigureFormat::Text, global = true)]
+        format: ConfigureFormat,
+
+        #[command(subcommand)]
+        action: Option<ConfigureAction>,
+    },
 
     /// Display kaji configuration information
     #[command(about = "Display kaji information")]
@@ -1535,7 +1564,7 @@ pub struct InputConfig {
 
 fn get_command_name(command: &Option<Command>) -> &'static str {
     match command {
-        Some(Command::Configure {}) => "configure",
+        Some(Command::Configure { .. }) => "configure",
         Some(Command::Doctor {}) => "doctor",
         Some(Command::Rage { .. }) => "rage",
         Some(Command::Info { .. }) => "info",
@@ -2386,6 +2415,18 @@ async fn handle_local_models_command(command: LocalModelsCommand) -> Result<()> 
     Ok(())
 }
 
+/// A team file that exists but is refused would leave every one of its
+/// settings, locks included, silently unapplied: stop instead.
+fn refuse_broken_team_file() -> Result<()> {
+    match Config::global().team_error() {
+        Some(error) => anyhow::bail!(
+            "{error}\nkaji does not start with a team file it cannot apply. \
+             Run `kaji configure --check` for details, and fix the file or ask your administrator."
+        ),
+        None => Ok(()),
+    }
+}
+
 async fn handle_default_session() -> Result<()> {
     if first_run_gate(Config::global(), handle_configure).await? == FirstRun::Stop {
         return Ok(());
@@ -2441,6 +2482,15 @@ pub async fn cli() -> anyhow::Result<()> {
     }
 
     let command_name = get_command_name(&cli.command);
+    if !matches!(
+        cli.command,
+        Some(Command::Configure { .. })
+            | Some(Command::Doctor {})
+            | Some(Command::Info { .. })
+            | Some(Command::Completion { .. })
+    ) {
+        refuse_broken_team_file()?;
+    }
     tracing::info!(
         monotonic_counter.kaji.cli_commands = 1,
         command = command_name,
@@ -2453,7 +2503,35 @@ pub async fn cli() -> anyhow::Result<()> {
             shell.generate(&mut cmd, &bin_name, &mut std::io::stdout());
             Ok(())
         }
-        Some(Command::Configure {}) => handle_configure().await,
+        Some(Command::Configure {
+            check: false,
+            print_effective: false,
+            action: None,
+            ..
+        }) => {
+            refuse_broken_team_file()?;
+            handle_configure().await
+        }
+        Some(Command::Configure {
+            check,
+            offline,
+            print_effective,
+            format,
+            action,
+        }) => {
+            let code = handle_configure_command(ConfigureRequest {
+                check,
+                offline,
+                print_effective,
+                format,
+                action,
+            })
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Some(Command::Doctor {}) => crate::commands::doctor::handle_doctor().await,
         Some(Command::Rage { identifier, output }) => {
             let session_id = match identifier {
