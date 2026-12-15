@@ -717,17 +717,13 @@ impl Inference for InferenceRunner<'_> {
                 .iter()
                 .any(|effect| matches!(effect, StateEffect::RecordUsage(_)));
             if !has_recorded_usage {
-                let mut usage = ProviderUsage::new(
-                    self.model_config.model_name.clone(),
-                    kaji_providers::conversation::token_usage::Usage::default(),
-                );
                 if let Some(response) = accumulator.last() {
                     // Known imprecision: counts `conversation_for_provider` pre-condense,
                     // while the wire request condense.rs builds inside
                     // `stream_response_from_provider` may have sent fewer bytes —
                     // overstates the estimate for providers reporting no usage.
-                    crate::providers::usage_estimator::ensure_usage_tokens(
-                        &mut usage,
+                    let usage = crate::agents::reply_parts::estimated_usage(
+                        &self.model_config.model_name,
                         &system_prompt,
                         conversation_for_provider.messages(),
                         response,

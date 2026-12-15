@@ -3604,7 +3604,31 @@ impl Agent {
                         Some(Some(next)) => next,
                         Some(None) => break,
                         None => {
-                            if let Some(usage) = crate::agents::reply_parts::usage_after_cancel(&mut stream).await {
+                            let usage = match crate::agents::reply_parts::usage_after_cancel(&mut stream).await {
+                                Some(usage) => Some(usage),
+                                None if pending_turn_usage.is_none() => {
+                                    let response = messages_to_add
+                                        .messages()
+                                        .iter()
+                                        .rev()
+                                        .find(|message| message.role == rmcp::model::Role::Assistant);
+                                    match response {
+                                        Some(response) => Some(
+                                            crate::agents::reply_parts::estimated_usage(
+                                                &model_config.model_name,
+                                                &system_prompt,
+                                                conversation.messages(),
+                                                response,
+                                                &tools,
+                                            )
+                                            .await?,
+                                        ),
+                                        None => None,
+                                    }
+                                }
+                                None => None,
+                            };
+                            if let Some(usage) = usage {
                                 let enriched = self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &usage, None).await?;
                                 yield AgentEvent::Usage(enriched.clone());
                                 turn_total_usage += enriched.usage;

@@ -536,6 +536,28 @@ where
     }
 }
 
+/// The usage of an inference whose provider reported none, estimated from what
+/// was sent and received, so the session never records a paid call as free.
+/// Both agent loops count a cancelled inference this way.
+pub(crate) async fn estimated_usage(
+    model_name: &str,
+    system_prompt: &str,
+    request: &[Message],
+    response: &Message,
+    tools: &[Tool],
+) -> Result<ProviderUsage> {
+    let mut usage = ProviderUsage::new(model_name.to_string(), Usage::default());
+    crate::providers::usage_estimator::ensure_usage_tokens(
+        &mut usage,
+        system_prompt,
+        request,
+        response,
+        tools,
+    )
+    .await?;
+    Ok(usage)
+}
+
 #[tracing::instrument(
     skip(
         provider,

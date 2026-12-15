@@ -176,3 +176,18 @@ async fn both_agent_loops_bound_the_wait_for_a_usage_that_never_comes() {
         );
     }
 }
+
+/// A provider that never reports the usage of a cancelled inference still
+/// charged for it: both loops fall back to the estimate they use for any
+/// inference without reported usage, rather than counting nothing.
+#[tokio::test]
+async fn both_agent_loops_estimate_a_cancelled_inference_whose_usage_never_comes() {
+    for state_machine in [None, Some("1")] {
+        let input_tokens =
+            input_tokens_after_cancelling_the_tool(state_machine, UsageTiming::Never).await;
+        assert!(
+            input_tokens.is_some_and(|tokens| tokens > 0),
+            "{state_machine:?} counted {input_tokens:?}"
+        );
+    }
+}
