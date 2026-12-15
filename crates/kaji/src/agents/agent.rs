@@ -398,6 +398,68 @@ fn agent_event_payload(event: &AgentEvent) -> String {
     }
 }
 
+/// How long `Agent::reply` holds the turn back while one of its events is being
+/// written to the session log. Past it the turn runs ahead of its consumer.
+const JOURNAL_STALL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Writes a turn's events to the session log, in order, from its own task.
+///
+/// The turn that produced an event may be suspended inside a store
+/// transaction (a tool call writing to the session store, for instance) until
+/// it is polled again. Waiting on that write without polling the turn would
+/// wait on the transaction's lock for the whole busy timeout, then lose the
+/// event: past [`JOURNAL_STALL`], the envelope of `Agent::reply` polls the turn
+/// again while the write waits.
+struct EventJournal {
+    writes: mpsc::UnboundedSender<(&'static str, String, tokio::sync::oneshot::Sender<()>)>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl EventJournal {
+    fn spawn(session_manager: Arc<SessionManager>, session_id: String, turn_seq: i64) -> Self {
+        let (writes, mut queue) =
+            mpsc::unbounded_channel::<(&'static str, String, tokio::sync::oneshot::Sender<()>)>();
+        let writer = tokio::spawn(async move {
+            while let Some((kind, payload, written)) = queue.recv().await {
+                if let Err(error) = session_manager
+                    .append_event(&session_id, turn_seq, kind, &payload)
+                    .await
+                {
+                    warn!(?error, kind = %kind, "event log append failed");
+                }
+                let _ = written.send(());
+            }
+        });
+        Self { writes, writer }
+    }
+
+    /// Resolves once the event is in the log, or its write has failed.
+    fn append(&self, event: &AgentEvent) -> tokio::sync::oneshot::Receiver<()> {
+        let (written, receipt) = tokio::sync::oneshot::channel();
+        let _ = self
+            .writes
+            .send((agent_event_kind(event), agent_event_payload(event), written));
+        receipt
+    }
+
+    fn skipped() -> tokio::sync::oneshot::Receiver<()> {
+        let (written, receipt) = tokio::sync::oneshot::channel();
+        let _ = written.send(());
+        receipt
+    }
+
+    async fn close(self) {
+        drop(self.writes);
+        let _ = self.writer.await;
+    }
+}
+
+enum JournalStep {
+    Written,
+    Stalled,
+    Next(Box<Option<Result<AgentEvent>>>),
+}
+
 /// `payload_json` column for the `turn_end` row of a turn that ended on a
 /// stream error. `kind` is the provider taxonomy when the failure came from
 /// a provider, `"internal"` for everything else (agent/session plumbing).
@@ -2822,71 +2884,99 @@ impl Agent {
             }
 
             tokio::pin!(events);
+            let journal = journal_seq.map(|turn_seq| {
+                EventJournal::spawn(session_manager.clone(), session_id.clone(), turn_seq)
+            });
+            // Events wait here until the journal has them. A write that stalls
+            // may wait on a lock the turn holds, so the turn is polled again.
+            let mut pending = std::collections::VecDeque::new();
+            let mut stall = None;
+            let mut end = None;
             loop {
-                match events.next().await {
-                    Some(Ok(event)) => {
-                        if let Some(turn_seq) = journal_seq {
-                            if !is_opening_message(&event, opening_message_id.as_deref()) {
-                                let kind = agent_event_kind(&event);
-                                let payload = agent_event_payload(&event);
-                                if let Err(error) = session_manager
-                                    .append_event(&session_id, turn_seq, kind, &payload)
-                                    .await
+                let step = match pending.front_mut() {
+                    Some((_, written)) => {
+                        let stall = stall
+                            .get_or_insert_with(|| Box::pin(tokio::time::sleep(JOURNAL_STALL)));
+                        let stalled = stall.is_elapsed();
+                        tokio::select! {
+                            biased;
+                            _ = written => JournalStep::Written,
+                            _ = stall.as_mut(), if !stalled => JournalStep::Stalled,
+                            next = events.next(), if stalled && end.is_none() => {
+                                JournalStep::Next(Box::new(next))
+                            }
+                        }
+                    }
+                    None if end.is_none() => JournalStep::Next(Box::new(events.next().await)),
+                    None => break,
+                };
+                match step {
+                    JournalStep::Written => {
+                        stall = None;
+                        if let Some((event, _)) = pending.pop_front() {
+                            yield event;
+                        }
+                    }
+                    JournalStep::Stalled => {}
+                    JournalStep::Next(next) => match *next {
+                        Some(Ok(event)) => {
+                            let written = match &journal {
+                                Some(journal)
+                                    if !is_opening_message(&event, opening_message_id.as_deref()) =>
                                 {
-                                    warn!(?error, kind = %kind, "event log append failed");
+                                    journal.append(&event)
                                 }
-                            }
+                                _ => EventJournal::skipped(),
+                            };
+                            pending.push_back((event, written));
                         }
-                        yield event;
+                        Some(Err(error)) => end = Some(Err(error)),
+                        None => end = Some(Ok(())),
+                    },
+                }
+            }
+            if let Some(journal) = journal {
+                journal.close().await;
+            }
+            match end {
+                Some(Err(error)) => {
+                    // The turn errored rather than completing normally — that is
+                    // still a terminal state (unlike a dropped stream, which never
+                    // reaches this point: the generator is torn down instead of
+                    // polled again). Log turn_end before propagating so
+                    // `last_turn_is_interrupted` doesn't mistake an errored turn for
+                    // a crashed/killed one.
+                    if let Some(turn_seq) = journal_seq {
+                        let payload = turn_end_error_payload(&error);
+                        if let Err(append_error) = session_manager
+                            .append_event(&session_id, turn_seq, "turn_end", &payload)
+                            .await
+                        {
+                            warn!(?append_error, "event log append failed for turn_end");
+                        }
                     }
-                    Some(err @ Err(_)) => {
-                        // The turn errored rather than completing normally — that is
-                        // still a terminal state (unlike a dropped stream, which never
-                        // reaches this match arm: the generator is torn down instead of
-                        // polled again). Log turn_end before propagating so
-                        // `last_turn_is_interrupted` doesn't mistake an errored turn for
-                        // a crashed/killed one.
-                        if let (Some(turn_seq), Err(error)) = (journal_seq, &err) {
-                            let payload = turn_end_error_payload(error);
-                            if let Err(append_error) = session_manager
-                                .append_event(&session_id, turn_seq, "turn_end", &payload)
-                                .await
-                            {
-                                warn!(?append_error, "event log append failed for turn_end");
-                            }
-                        }
-                        // Le hook de fin de tour accompagne la borne, pas le
-                        // succès : un tour en erreur est une fin de tour, et un
-                        // hook qui compte les tours ou libère une ressource
-                        // raterait sinon exactement les cas qui comptent.
-                        Self::emit_turn_end_hook(
-                            &turn_end_hooks,
-                            &session_id,
-                            &turn_end_working_dir,
-                        )
+                    // Le hook de fin de tour accompagne la borne, pas le
+                    // succès : un tour en erreur est une fin de tour, et un
+                    // hook qui compte les tours ou libère une ressource
+                    // raterait sinon exactement les cas qui comptent.
+                    Self::emit_turn_end_hook(&turn_end_hooks, &session_id, &turn_end_working_dir)
                         .await;
-                        err?;
-                    }
-                    None => {
-                        // Only reached on a clean end of the underlying stream. A dropped
-                        // stream (crash/kill/cancel) skips this — that absence is exactly
-                        // the "turn interrupted" signal `last_turn_is_interrupted` detects.
-                        if let Some(turn_seq) = journal_seq {
-                            if let Err(error) = session_manager
-                                .append_event(&session_id, turn_seq, "turn_end", "{}")
-                                .await
-                            {
-                                warn!(?error, "event log append failed for turn_end");
-                            }
+                    Err(error)?;
+                }
+                _ => {
+                    // Only reached on a clean end of the underlying stream. A dropped
+                    // stream (crash/kill/cancel) skips this — that absence is exactly
+                    // the "turn interrupted" signal `last_turn_is_interrupted` detects.
+                    if let Some(turn_seq) = journal_seq {
+                        if let Err(error) = session_manager
+                            .append_event(&session_id, turn_seq, "turn_end", "{}")
+                            .await
+                        {
+                            warn!(?error, "event log append failed for turn_end");
                         }
-                        Self::emit_turn_end_hook(
-                            &turn_end_hooks,
-                            &session_id,
-                            &turn_end_working_dir,
-                        )
-                        .await;
-                        break;
                     }
+                    Self::emit_turn_end_hook(&turn_end_hooks, &session_id, &turn_end_working_dir)
+                        .await;
                 }
             }
         }))

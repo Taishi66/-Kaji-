@@ -22,7 +22,8 @@ use crate::providers::base::Provider;
 use crate::session::{SessionManager, SessionType};
 use kaji_providers::model::ModelConfig;
 
-async fn agent_with_dummy_api() -> Result<(Agent, Arc<DummyApi>, String, tempfile::TempDir)> {
+pub(super) async fn agent_with_dummy_api(
+) -> Result<(Agent, Arc<DummyApi>, String, tempfile::TempDir)> {
     crate::kaji::isolate_test_memory_dir();
     let api = Arc::new(DummyApi::start(ProviderFeatures::default()).await);
     let api_client = kaji_providers::api_client::ApiClient::new_with_tls(

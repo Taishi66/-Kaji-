@@ -22,6 +22,7 @@ mod provider_lifecycle;
 mod recipe_scheduling_lifecycle;
 mod reconstruction_isolation_lifecycle;
 mod steering_lifecycle;
+mod store_lock;
 mod tool_lifecycle;
 
 #[tokio::test]

@@ -20,12 +20,11 @@ use crate::session::{Session, SessionManager};
 ///
 /// The consumer of this stream drives `run`: while it handles an event, `run`
 /// stays wherever it was suspended. Each `emit` therefore waits until the
-/// stream has taken its event, so the consumer only ever sees one while `run`
-/// is parked at that `emit`, never midway through an effect. Otherwise a
-/// consumer that writes to the session store (the event-log envelope of
-/// `Agent::reply` does, for every event) can wait on the SQLite write lock of a
-/// transaction `run` left open, which only `run` can commit: the turn freezes
-/// for the store's busy timeout and the event never reaches the log.
+/// stream has taken its event: the consumer only sees an event while `run` is
+/// parked at that `emit`, never midway through an effect `run` awaits itself.
+/// Futures `run` polls alongside an `emit` (tool calls) are not covered, which
+/// is why the event-log envelope of `Agent::reply` keeps polling the turn while
+/// it writes an event to the session store.
 pub(crate) fn event_stream<'a, Run, Fut>(
     cancel: CancellationToken,
     idgen: Arc<dyn IdGen>,
