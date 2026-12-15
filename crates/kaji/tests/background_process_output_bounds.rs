@@ -24,6 +24,7 @@ async fn run_to_exit(tool: &ShellTool, command: &str) -> String {
                 timeout_secs: Some(120),
                 background: true,
                 wait_for: None,
+                ..Default::default()
             },
             None,
             Some("session"),
@@ -43,6 +44,7 @@ async fn read(tool: &ShellTool, id: &str, since: Option<u64>, lines: Option<usiz
                     since,
                     lines,
                     signal: Default::default(),
+                    ..Default::default()
                 },
                 Some("session"),
             )

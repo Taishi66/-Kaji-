@@ -71,4 +71,41 @@ async fn no_child_inherits_a_connector_token() {
         background.structured_content.unwrap()["stdout"],
         "unset:unset"
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        let running = shell
+            .shell(ShellParams {
+                command: "sleep 300".to_owned(),
+                background: true,
+                timeout_secs: Some(0),
+                ..Default::default()
+            })
+            .await;
+        let structured = running.structured_content.unwrap();
+        let id = structured["process_id"].as_str().unwrap().to_owned();
+        let header = running
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect::<String>();
+        let pgid = header
+            .split("pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .expect("a pid in the header");
+        let guards = std::process::Command::new("pgrep")
+            .args(["-f", &format!("kaji-process-guard {pgid}$")])
+            .output()
+            .expect("pgrep runs");
+        let guard = String::from_utf8_lossy(&guards.stdout).trim().to_owned();
+        assert!(!guard.is_empty(), "{id} has a lifeline guard");
+        let environment = std::fs::read(format!("/proc/{guard}/environ")).unwrap();
+        let environment = String::from_utf8_lossy(&environment);
+        assert!(
+            !environment.contains("fake-gitlab-token") && !environment.contains("fake-okd-token"),
+            "the guard holds no connector token"
+        );
+        shell.shutdown_processes().await;
+    }
 }

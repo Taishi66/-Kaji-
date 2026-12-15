@@ -52,6 +52,7 @@ async fn a_background_start_is_refused_in_the_workspace_sandbox() {
                 since: None,
                 lines: None,
                 signal: Default::default(),
+                ..Default::default()
             },
             Some("session"),
         )

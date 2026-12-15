@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use background_process_support::{conversation_tool_texts, delayed, engine_env, step, Harness};
+use background_process_support::{
+    conversation_tool_texts, delayed, done, engine_env, step, Harness,
+};
 use futures::StreamExt;
 use kaji::agents::platform_extensions::developer::process::shutdown_all;
 use kaji::agents::{Agent, AgentConfig, KajiPlatform, SessionConfig};
@@ -45,18 +47,17 @@ async fn kinds(harness: &Harness, session_id: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Mounted as `kaji replay` mounts it: no extension is reloaded, the tool list
-/// and every tool result come from the journal.
-async fn replay(harness: &Harness) -> Result<(String, Duration)> {
+/// Mounted as `kaji replay` mounts it: no extension is reloaded, the tool list,
+/// every tool result and every turn-context block come from the journal.
+async fn replay(harness: &Harness, queries: &[&str]) -> Result<(String, Duration)> {
     let cursor = Arc::new(EventCursor::load(&harness.sessions, &harness.session_id).await?);
-    let first_turn = harness
-        .sessions
-        .session_events(&harness.session_id)
-        .await?
-        .into_iter()
-        .find(|event| event.kind == "llm_request")
-        .expect("the recording called the model")
-        .turn_seq;
+    let mut turns: Vec<i64> = Vec::new();
+    for event in harness.sessions.session_events(&harness.session_id).await? {
+        if event.kind == "llm_request" && !turns.contains(&event.turn_seq) {
+            turns.push(event.turn_seq);
+        }
+    }
+    assert_eq!(turns.len(), queries.len(), "one recorded turn per query");
     let session = harness
         .sessions
         .create_session(
@@ -91,23 +92,25 @@ async fn replay(harness: &Harness) -> Result<(String, Duration)> {
         .update_provider(Arc::new(provider), ModelConfig::new("fixture"), &session.id)
         .await?;
 
-    position.begin_turn(first_turn);
     let started = Instant::now();
-    let stream = agent
-        .reply(
-            Message::user().with_text(QUERY),
-            SessionConfig {
-                id: session.id.clone(),
-                schedule_id: None,
-                max_turns: Some(10),
-                retry_config: None,
-            },
-            None,
-        )
-        .await?;
-    tokio::pin!(stream);
-    while let Some(event) = stream.next().await {
-        event?;
+    for (turn, query) in turns.into_iter().zip(queries) {
+        position.begin_turn(turn);
+        let stream = agent
+            .reply(
+                Message::user().with_text(*query),
+                SessionConfig {
+                    id: session.id.clone(),
+                    schedule_id: None,
+                    max_turns: Some(10),
+                    retry_config: None,
+                },
+                None,
+            )
+            .await?;
+        tokio::pin!(stream);
+        while let Some(event) = stream.next().await {
+            event?;
+        }
     }
     let elapsed = started.elapsed();
     assert!(
@@ -173,7 +176,7 @@ async fn assert_replay_serves_background_processes_from_the_log(
 
     let marker_path = harness.workspace.join(marker);
     std::fs::remove_file(&marker_path)?;
-    let (replayed_session, elapsed) = replay(&harness).await?;
+    let (replayed_session, elapsed) = replay(&harness, &[QUERY]).await?;
 
     assert!(!marker_path.exists(), "{label}: the replay spawned nothing");
     assert!(
@@ -201,4 +204,117 @@ async fn legacy_engine_replays_background_processes_from_the_log() -> Result<()>
 #[tokio::test]
 async fn state_machine_replays_background_processes_from_the_log() -> Result<()> {
     assert_replay_serves_background_processes_from_the_log(Some("1")).await
+}
+
+async fn turn_contexts(harness: &Harness, session_id: &str) -> Vec<String> {
+    let session = harness
+        .sessions
+        .get_session(session_id, true)
+        .await
+        .unwrap();
+    session
+        .conversation
+        .expect("the session has a conversation")
+        .messages()
+        .iter()
+        .filter(|message| message.is_turn_context())
+        .map(Message::as_concat_text)
+        .collect()
+}
+
+const PROMPT_SCRIPT: &str = "touch spawned; echo 'name?'; read -r name; sleep 1; \
+                             echo \"hi $name\"; read -r more; sleep 1; echo \"got $more\"; sleep 300";
+
+/// An interactive session over two turns, then its replay: the waits, the
+/// input and the turn-context block that listed the process are all served
+/// from the journal, and nothing is spawned or written.
+async fn assert_replay_serves_an_interactive_session(engine: Option<&str>) -> Result<()> {
+    let memory = TempDir::new()?;
+    let _env = engine_env(engine, &memory);
+    let label = format!("engine {engine:?}");
+    let queries = ["start the prompt and answer it", "finish it"];
+    let harness = Harness::new(
+        KajiMode::Auto,
+        vec![
+            step(
+                "shell",
+                object!({
+                    "command": PROMPT_SCRIPT,
+                    "background": true,
+                    "stdin": true,
+                    "wait_for": "name\\?"
+                }),
+            ),
+            step(
+                "process",
+                object!({ "action": "input", "id": "p1", "text": "kaji\n" }),
+            ),
+            step(
+                "process",
+                object!({ "action": "wait", "id": "p1", "until": "^hi kaji$" }),
+            ),
+            done(),
+            step(
+                "process",
+                object!({ "action": "input", "id": "p1", "text": "more\n" }),
+            ),
+            step(
+                "process",
+                object!({ "action": "wait", "id": "p1", "until": "^got more$" }),
+            ),
+            step("process", object!({ "action": "stop", "id": "p1" })),
+            done(),
+        ],
+    )
+    .await;
+    for query in queries {
+        harness.turn(query, None).await;
+    }
+    let recorded = harness.tool_texts().await;
+    assert_eq!(recorded.len(), 6, "{label}: {recorded:#?}");
+    assert!(
+        recorded[2].contains("matched") && recorded[2].ends_with("\nhi kaji"),
+        "{label}: {}",
+        recorded[2]
+    );
+    assert!(
+        recorded[4].contains("matched") && recorded[4].ends_with("\ngot more"),
+        "{label}: {}",
+        recorded[4]
+    );
+    let recorded_contexts = turn_contexts(&harness, &harness.session_id).await;
+    assert!(
+        recorded_contexts
+            .iter()
+            .any(|block| block.contains("Background processes:")),
+        "{label}: the recording listed the process: {recorded_contexts:#?}"
+    );
+
+    let marker_path = harness.workspace.join("spawned");
+    std::fs::remove_file(&marker_path)?;
+    let (replayed_session, elapsed) = replay(&harness, &queries).await?;
+
+    assert!(!marker_path.exists(), "{label}: the replay spawned nothing");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "{label}: nothing was waited for: {elapsed:?}"
+    );
+    let replayed = conversation_tool_texts(&harness.sessions, &replayed_session).await;
+    assert_eq!(replayed, recorded, "{label}: tool results byte for byte");
+    let replayed_contexts = turn_contexts(&harness, &replayed_session).await;
+    assert_eq!(
+        replayed_contexts, recorded_contexts,
+        "{label}: turn_context serves the process list verbatim"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_engine_replays_an_interactive_session() -> Result<()> {
+    assert_replay_serves_an_interactive_session(None).await
+}
+
+#[tokio::test]
+async fn state_machine_replays_an_interactive_session() -> Result<()> {
+    assert_replay_serves_an_interactive_session(Some("1")).await
 }

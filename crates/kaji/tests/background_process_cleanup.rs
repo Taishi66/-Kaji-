@@ -1,6 +1,8 @@
 //! Background processes never outlive their session: an explicit shutdown,
 //! the exit-path sweep and dropping the shell tool each stop the whole
-//! process group, grandchildren included. The running count is capped.
+//! process group, grandchildren included. When kaji dies without running any
+//! of them (SIGKILL, crash), each job's lifeline guard kills the group. The
+//! running count is capped.
 
 #![cfg(unix)]
 
@@ -8,11 +10,13 @@ kaji_test_support::isolated_home!();
 
 mod background_process_support;
 
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use background_process_support::{
-    engine_env, group_alive, group_gone_within, group_members, kill_group, pid_in, result_text,
-    step, Harness,
+    engine_env, group_alive, group_gone_within, group_members, guard_gone_within, guard_pids,
+    kill_group, pid_in, result_text, step, Harness,
 };
 use kaji::agents::platform_extensions::developer::process::{
     shutdown_all, ProcessAction, ProcessParams,
@@ -24,6 +28,28 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 const WITH_GRANDCHILD: &str = "sleep 300 & sleep 300";
+const CRASH_HELPER: &str = "KAJI_BACKGROUND_PROCESS_CRASH_HELPER";
+
+/// Run as a child of the test: starts a background job with a grandchild,
+/// prints its process group and waits to be killed.
+#[ctor::ctor(unsafe)]
+fn maybe_run_crash_helper() {
+    if std::env::var_os(CRASH_HELPER).is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let tool = ShellTool::new(false).expect("shell tool");
+        let (pgid, _) = start(&tool, WITH_GRANDCHILD).await;
+        println!("{pgid}");
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        drop(tool);
+    });
+    std::process::exit(0);
+}
 
 /// The exit sweep reaches every tool of this binary: the suites holding a
 /// process run one at a time.
@@ -37,6 +63,7 @@ fn background(command: &str) -> ShellParams {
         timeout_secs: Some(1),
         background: true,
         wait_for: None,
+        ..Default::default()
     }
 }
 
@@ -151,6 +178,7 @@ async fn the_running_count_is_capped() {
             since: None,
             lines: None,
             signal: Default::default(),
+            ..Default::default()
         },
         Some("session"),
     )
@@ -160,4 +188,58 @@ async fn the_running_count_is_capped() {
     for pgid in [first, second, third] {
         kill_group(pgid);
     }
+}
+
+#[tokio::test]
+async fn killing_kaji_takes_its_background_jobs_down() {
+    let mut helper = Command::new(std::env::current_exe().unwrap())
+        .env(CRASH_HELPER, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn helper");
+    let mut line = String::new();
+    BufReader::new(helper.stdout.take().unwrap())
+        .read_line(&mut line)
+        .expect("the helper prints the job's process group");
+    let pgid: u32 = line.trim().parse().expect("a process group id");
+    assert!(group_members(pgid) >= 2, "the job runs with its grandchild");
+
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+
+    assert!(
+        group_gone_within(pgid, Duration::from_secs(5)).await,
+        "the whole group dies with kaji; still alive: {}",
+        group_members(pgid)
+    );
+    assert!(guard_gone_within(pgid, Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_normal_stop_disarms_the_guard() {
+    let _serial = serial();
+    let tool = ShellTool::new(false).unwrap();
+    let (pgid, text) = start(&tool, WITH_GRANDCHILD).await;
+    assert_eq!(guard_pids(pgid).len(), 1, "{text}");
+
+    assert_eq!(tool.shutdown_processes().await, ["p1"]);
+    assert!(group_gone_within(pgid, Duration::from_secs(1)).await);
+    assert!(
+        guard_gone_within(pgid, Duration::from_secs(2)).await,
+        "the guard exits once the group is gone"
+    );
+}
+
+#[tokio::test]
+async fn the_guard_exits_when_its_job_exits() {
+    let _serial = serial();
+    let tool = ShellTool::new(false).unwrap();
+    let (pgid, text) = start(&tool, "sleep 2").await;
+    assert_eq!(guard_pids(pgid).len(), 1, "{text}");
+    assert!(group_gone_within(pgid, Duration::from_secs(5)).await);
+    assert!(
+        guard_gone_within(pgid, Duration::from_secs(2)).await,
+        "the guard exits after its job"
+    );
 }

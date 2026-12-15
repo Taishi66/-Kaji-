@@ -101,6 +101,7 @@ fn background(command: &str, wait_for: Option<&str>, timeout_secs: Option<u64>) 
         timeout_secs,
         background: true,
         wait_for: wait_for.map(str::to_string),
+        ..Default::default()
     }
 }
 
@@ -111,6 +112,7 @@ fn read_params(since: Option<u64>) -> ProcessParams {
         since,
         lines: None,
         signal: Default::default(),
+        ..Default::default()
     }
 }
 

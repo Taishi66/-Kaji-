@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -40,6 +40,11 @@ pub fn step(tool: &'static str, arguments: JsonObject) -> Step {
     }
 }
 
+/// Ends the current turn with a plain answer; the next turn resumes the list.
+pub fn done() -> Step {
+    step("", JsonObject::new())
+}
+
 pub fn delayed(tool: &'static str, arguments: JsonObject, delay: Duration) -> Step {
     Step {
         tool,
@@ -48,10 +53,12 @@ pub fn delayed(tool: &'static str, arguments: JsonObject, delay: Duration) -> St
     }
 }
 
-/// Answers its n-th call with the n-th step, then with plain text.
+/// Answers its n-th call with the n-th step, then with plain text. Keeps
+/// the turn-context block each call received.
 pub struct ScriptedProvider {
     steps: Vec<Step>,
     calls: AtomicUsize,
+    pub seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl ScriptedProvider {
@@ -59,8 +66,28 @@ impl ScriptedProvider {
         Self {
             steps,
             calls: AtomicUsize::new(0),
+            seen: Arc::default(),
         }
     }
+}
+
+/// The newest turn-context block among `messages`, empty when there is none.
+/// Matched on its tag: the block may be merged into a neighbouring message
+/// on its way to the provider.
+pub fn latest_turn_context(messages: &[Message]) -> String {
+    let text = messages
+        .iter()
+        .map(Message::as_concat_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(start) = text.rfind("<turn-context>") else {
+        return String::new();
+    };
+    let block = text.get(start..).unwrap_or_default();
+    let end = block
+        .find("</turn-context>")
+        .map_or(block.len(), |end| end + "</turn-context>".len());
+    block.get(..end).unwrap_or_default().to_string()
 }
 
 #[async_trait::async_trait]
@@ -73,11 +100,25 @@ impl Provider for ScriptedProvider {
         &self,
         _model: &ModelConfig,
         _system: &str,
-        _messages: &[Message],
-        _tools: &[Tool],
+        messages: &[Message],
+        tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
+        let usage = ProviderUsage::new("fixture".into(), Usage::new(Some(10), Some(5), Some(15)));
+        // Session naming calls without tools, concurrently with the loop:
+        // it must not take one of the loop's steps.
+        if tools.is_empty() {
+            return Ok(stream_from_single_message(
+                Message::assistant().with_text("background processes"),
+                usage,
+            ));
+        }
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .unwrap()
+            .push(latest_turn_context(messages));
         let message = match self.steps.get(index) {
+            Some(step) if step.tool.is_empty() => Message::assistant().with_text("done"),
             Some(step) => {
                 tokio::time::sleep(step.delay).await;
                 Message::assistant().with_tool_request(
@@ -88,10 +129,7 @@ impl Provider for ScriptedProvider {
             }
             None => Message::assistant().with_text("done"),
         };
-        Ok(stream_from_single_message(
-            message,
-            ProviderUsage::new("fixture".into(), Usage::new(Some(10), Some(5), Some(15))),
-        ))
+        Ok(stream_from_single_message(message, usage))
     }
 }
 
@@ -112,6 +150,8 @@ pub struct Harness {
     pub workspace: PathBuf,
     pub session_id: String,
     pub agent: Agent,
+    /// Turn-context block each model call received, in call order.
+    pub seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl Harness {
@@ -149,12 +189,10 @@ impl Harness {
         );
         config.use_login_shell_path = Some(false);
         let agent = Agent::with_config(config);
+        let provider = Arc::new(ScriptedProvider::new(steps));
+        let seen = Arc::clone(&provider.seen);
         agent
-            .update_provider(
-                Arc::new(ScriptedProvider::new(steps)),
-                ModelConfig::new("fixture"),
-                &session.id,
-            )
+            .update_provider(provider, ModelConfig::new("fixture"), &session.id)
             .await
             .unwrap();
         agent.add_extension(developer(), &session.id).await.unwrap();
@@ -165,6 +203,7 @@ impl Harness {
             workspace,
             session_id: session.id,
             agent,
+            seen,
         }
     }
 
@@ -282,4 +321,67 @@ pub fn kill_group(pgid: u32) {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
+}
+
+/// Calls the developer `shell` tool with JSON arguments, as a model would.
+pub async fn shell_call(
+    tool: &kaji::agents::platform_extensions::developer::shell::ShellTool,
+    arguments: serde_json::Value,
+    working_dir: Option<&std::path::Path>,
+) -> CallToolResult {
+    tool.shell_with_cwd(
+        serde_json::from_value(arguments).unwrap(),
+        working_dir,
+        Some("session"),
+        CancellationToken::new(),
+    )
+    .await
+}
+
+/// Calls the developer `process` tool with JSON arguments, as a model would.
+pub async fn process_call(
+    tool: &kaji::agents::platform_extensions::developer::shell::ShellTool,
+    arguments: serde_json::Value,
+) -> CallToolResult {
+    let params = serde_json::from_value(arguments).expect("process arguments the tool accepts");
+    tool.process(params, Some("session")).await
+}
+
+/// Pids of the lifeline guard watching process group `pgid`.
+pub fn guard_pids(pgid: u32) -> Vec<u32> {
+    let output = std::process::Command::new("pgrep")
+        .args(["-f", &format!("kaji-process-guard {pgid}$")])
+        .output()
+        .expect("pgrep runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+pub async fn guard_gone_within(pgid: u32, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if guard_pids(pgid).is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    guard_pids(pgid).is_empty()
+}
+
+/// Payloads of the session's events of one kind, with their turn.
+pub async fn events_of(
+    sessions: &SessionManager,
+    session_id: &str,
+    kind: &str,
+) -> Vec<(i64, String)> {
+    sessions
+        .session_events(session_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .map(|event| (event.turn_seq, event.payload_json))
+        .collect()
 }
