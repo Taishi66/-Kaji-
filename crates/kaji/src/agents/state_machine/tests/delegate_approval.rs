@@ -41,6 +41,17 @@ async fn delegated_shell(
     answer: Option<Permission>,
     never_allow_shell: bool,
 ) -> Result<Outcome> {
+    delegated_shell_after_switch(mode, None, answer, never_allow_shell).await
+}
+
+/// As [`delegated_shell`], with the parent session switched to `parent_now`
+/// after the delegated agent was started under `mode`.
+async fn delegated_shell_after_switch(
+    mode: KajiMode,
+    parent_now: Option<KajiMode>,
+    answer: Option<Permission>,
+    never_allow_shell: bool,
+) -> Result<Outcome> {
     crate::kaji::isolate_test_memory_dir();
     let api = Arc::new(DummyApi::start(ProviderFeatures::default()).await);
     let api_client = kaji_providers::api_client::ApiClient::new_with_tls(
@@ -83,6 +94,18 @@ async fn delegated_shell(
             subagent_approval::inherited_mode(&session_manager, &parent.id).await,
         )
         .await?;
+    session_manager
+        .update(&child.id)
+        .parent_session_id(Some(parent.id.clone()))
+        .apply()
+        .await?;
+    if let Some(parent_now) = parent_now {
+        session_manager
+            .update(&parent.id)
+            .kaji_mode(parent_now)
+            .apply()
+            .await?;
+    }
     let permissions = Arc::new(PermissionManager::new(root.path().join("permissions")));
     if never_allow_shell {
         permissions.update_user_permission("shell", PermissionLevel::NeverAllow);
@@ -229,6 +252,77 @@ async fn never_allow_and_chat_mode_hold_inside_a_delegated_agent() -> Result<()>
             "engine={state_machine:?}: chat mode runs no tool"
         );
         assert!(chat.asked.is_empty(), "engine={state_machine:?}");
+    }
+    Ok(())
+}
+
+/// The person driving the parent switched to a stricter mode after the
+/// delegated agent started: the agent's next call follows the parent's mode
+/// as it is now, never the one it was started under.
+#[tokio::test]
+async fn a_delegated_agent_follows_its_parent_to_a_stricter_mode() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            ("KAJI_SHELL_SANDBOX", None),
+        ]);
+        let approve = delegated_shell_after_switch(
+            KajiMode::Auto,
+            Some(KajiMode::Approve),
+            Some(Permission::DenyOnce),
+            false,
+        )
+        .await?;
+        assert!(
+            !approve.ran,
+            "engine={state_machine:?}: the parent now asks, so the call waits for an answer"
+        );
+        assert_eq!(approve.asked.len(), 1, "engine={state_machine:?}");
+        assert_eq!(
+            approve.asked[0].kaji_mode,
+            KajiMode::Approve,
+            "engine={state_machine:?}: the dialog names the mode the call was inspected under"
+        );
+
+        let unattended =
+            delegated_shell_after_switch(KajiMode::Auto, Some(KajiMode::Approve), None, false)
+                .await?;
+        assert!(!unattended.ran, "engine={state_machine:?}");
+
+        let chat = delegated_shell_after_switch(
+            KajiMode::Auto,
+            Some(KajiMode::Chat),
+            Some(Permission::AllowOnce),
+            false,
+        )
+        .await?;
+        assert!(
+            !chat.ran,
+            "engine={state_machine:?}: a parent in chat mode runs no tool, nor do its agents"
+        );
+        assert!(chat.asked.is_empty(), "engine={state_machine:?}");
+    }
+    Ok(())
+}
+
+/// The other way round, the delegated agent keeps the stricter mode it was
+/// started under: a parent switched to auto does not widen it.
+#[tokio::test]
+async fn a_delegated_agent_keeps_its_stricter_mode_when_the_parent_relaxes() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            ("KAJI_SHELL_SANDBOX", None),
+        ]);
+        let outcome = delegated_shell_after_switch(
+            KajiMode::Approve,
+            Some(KajiMode::Auto),
+            Some(Permission::DenyOnce),
+            false,
+        )
+        .await?;
+        assert!(!outcome.ran, "engine={state_machine:?}");
+        assert_eq!(outcome.asked.len(), 1, "engine={state_machine:?}");
     }
     Ok(())
 }

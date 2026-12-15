@@ -33,10 +33,10 @@ use crate::agents::reply_parts::named_by;
 use crate::agents::retry::{RetryManager, RetryResult};
 use crate::agents::state_machine::{
     event_stream, BangShellOperation, CompactionOperation, DoctorOperation, ExitOnErrorOperation,
-    InferenceRunner, MaxTurnsOperation, Operation, ProjectOperation, RecipeOperation,
-    RetryOperation, SkillOperation, SlashCommandOperation, StateMachine, SteerOperation,
-    SteerQueue, Step, StopHookOperation, ToolApprovalOperation, ToolExecutionOperation,
-    ToolPairCompactionOperation, UnknownToolOperation, MAX_TURNS_MESSAGE,
+    InferenceRunner, MaxTurnsOperation, Operation, ParentModeOperation, ProjectOperation,
+    RecipeOperation, RetryOperation, SkillOperation, SlashCommandOperation, StateMachine,
+    SteerOperation, SteerQueue, Step, StopHookOperation, ToolApprovalOperation,
+    ToolExecutionOperation, ToolPairCompactionOperation, UnknownToolOperation, MAX_TURNS_MESSAGE,
 };
 use crate::agents::types::{
     FrontendTool, SessionConfig, SharedProvider, ToolResultReceiver,
@@ -161,7 +161,6 @@ pub struct ReplyContext {
     pub tools: Vec<Tool>,
     pub toolshim_tools: Vec<Tool>,
     pub system_prompt: String,
-    pub kaji_mode: KajiMode,
     pub tool_call_cut_off: usize,
     pub model_config: kaji_providers::model::ModelConfig,
 }
@@ -262,6 +261,9 @@ pub struct Agent {
     pub(super) provider: SharedProvider,
     pub config: AgentConfig,
     pub(super) current_kaji_mode: Mutex<KajiMode>,
+    /// The mode this agent was set to; `current_kaji_mode` is it, tightened
+    /// to the parent's current mode when the agent is a delegated one.
+    own_kaji_mode: Mutex<KajiMode>,
 
     pub extension_manager: Arc<ExtensionManager>,
     pub(super) final_output_tool: Arc<Mutex<Option<FinalOutputTool>>>,
@@ -717,6 +719,7 @@ impl Agent {
             provider: provider.clone(),
             config,
             current_kaji_mode: Mutex::new(initial_mode),
+            own_kaji_mode: Mutex::new(initial_mode),
             extension_manager: Arc::clone(&extension_manager),
             final_output_tool: Arc::new(Mutex::new(None)),
             frontend_extensions: Mutex::new(HashMap::new()),
@@ -774,6 +777,7 @@ impl Agent {
     /// d'une session.
     pub fn set_replay_mode(&mut self, replay_mode: ReplayMode) {
         *self.current_kaji_mode.get_mut() = replay_mode.kaji_mode;
+        *self.own_kaji_mode.get_mut() = replay_mode.kaji_mode;
         self.replay_mode = Some(replay_mode);
         self.tool_inspection_manager.drop_inspectors_for_replay();
     }
@@ -1475,8 +1479,6 @@ impl Agent {
             }
         }
 
-        let kaji_mode = *self.current_kaji_mode.lock().await;
-
         let tool_call_cut_off = match Config::global().get_param::<usize>("KAJI_TOOL_CALL_CUTOFF") {
             Ok(v) => v,
             Err(_) => {
@@ -1499,7 +1501,6 @@ impl Agent {
             tools,
             toolshim_tools,
             system_prompt,
-            kaji_mode,
             tool_call_cut_off,
             model_config,
         })
@@ -2555,7 +2556,16 @@ impl Agent {
         command_handlers.push(inference.clone());
         let command_operation: Arc<dyn Operation + '_> =
             Arc::new(SlashCommandOperation::new(command_handlers));
-        let operations: Vec<_> = std::iter::once(command_operation)
+        let parent_mode: Option<Arc<dyn Operation + '_>> = (!self.is_replay()).then(|| {
+            Arc::new(ParentModeOperation::new(
+                self.config.session_manager.clone(),
+                &self.own_kaji_mode,
+                &self.current_kaji_mode,
+            )) as Arc<dyn Operation + '_>
+        });
+        let operations: Vec<_> = parent_mode
+            .into_iter()
+            .chain(std::iter::once(command_operation))
             .chain(operations)
             .collect();
 
@@ -3446,7 +3456,6 @@ impl Agent {
             mut toolshim_tools,
             mut system_prompt,
             tool_call_cut_off,
-            kaji_mode,
             model_config,
         } = context;
 
@@ -3901,6 +3910,7 @@ impl Agent {
                                         yield AgentEvent::Message(msg);
                                     }
                                 }
+                                let kaji_mode = self.mode_for_tool_calls(&session_config.id).await;
                                 if kaji_mode == KajiMode::Chat {
                                     for request in remaining_requests.iter() {
                                         // An unparseable tool call should surface the parse error
@@ -4820,6 +4830,7 @@ impl Agent {
                 .map_err(|e| anyhow::anyhow!("Provider rejected mode update: {e}"))?;
         }
         *self.current_kaji_mode.lock().await = mode;
+        *self.own_kaji_mode.lock().await = mode;
         self.config
             .session_manager
             .clone()
@@ -4831,6 +4842,30 @@ impl Agent {
     }
 
     pub async fn kaji_mode(&self) -> KajiMode {
+        *self.current_kaji_mode.lock().await
+    }
+
+    /// The mode the next batch of calls is inspected under: for a delegated
+    /// agent, never more permissive than its parent's mode as it is now
+    /// (`subagent_approval::follow_parent_mode`). A replay keeps the logged
+    /// mode.
+    pub(crate) async fn mode_for_tool_calls(&self, session_id: &str) -> KajiMode {
+        if !self.is_replay() {
+            if let Ok(session) = self
+                .config
+                .session_manager
+                .get_session(session_id, false)
+                .await
+            {
+                return crate::agents::subagent_approval::follow_parent_mode(
+                    &self.config.session_manager,
+                    &session,
+                    &self.own_kaji_mode,
+                    &self.current_kaji_mode,
+                )
+                .await;
+            }
+        }
         *self.current_kaji_mode.lock().await
     }
 
@@ -5006,6 +5041,7 @@ impl Agent {
                 .map_err(|e| anyhow!("Failed to propagate mode to provider: {}", e))?;
         }
         *self.current_kaji_mode.lock().await = session.kaji_mode;
+        *self.own_kaji_mode.lock().await = session.kaji_mode;
         Ok(provider_changed)
     }
 

@@ -109,6 +109,77 @@ pub async fn inherited_mode(
     }
 }
 
+/// The stricter of two modes. Chat runs no tool at all; approve asks for
+/// every call, smart approve for sensitive ones, auto for none.
+pub fn stricter(a: crate::config::KajiMode, b: crate::config::KajiMode) -> crate::config::KajiMode {
+    use crate::config::KajiMode;
+    fn rank(mode: KajiMode) -> u8 {
+        match mode {
+            KajiMode::Auto => 0,
+            KajiMode::SmartApprove => 1,
+            KajiMode::Approve => 2,
+            KajiMode::Chat => 3,
+        }
+    }
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The current mode of the session that started `session`, when `session`
+/// is a delegated agent's. A parent that cannot be read gives approve.
+pub async fn parent_mode_now(
+    session_manager: &crate::session::SessionManager,
+    session: &crate::session::Session,
+) -> Option<crate::config::KajiMode> {
+    if session.session_type != crate::session::SessionType::SubAgent {
+        return None;
+    }
+    let parent = session.parent_session_id.as_deref()?;
+    Some(inherited_mode(session_manager, parent).await)
+}
+
+/// A delegated agent never runs under a mode more permissive than its
+/// parent's mode as it is now: `current` becomes the stricter of `own`, the
+/// mode the agent was started under, and the parent's. The parent switching
+/// to a stricter mode reaches agents already running; switching back never
+/// widens them past `own`. Both agent loops call this before they inspect a
+/// batch of calls.
+pub async fn follow_parent_mode(
+    session_manager: &crate::session::SessionManager,
+    session: &crate::session::Session,
+    own: &tokio::sync::Mutex<crate::config::KajiMode>,
+    current: &tokio::sync::Mutex<crate::config::KajiMode>,
+) -> crate::config::KajiMode {
+    if let Some(parent) = parent_mode_now(session_manager, session).await {
+        let own = *own.lock().await;
+        *current.lock().await = stricter(own, parent);
+    }
+    *current.lock().await
+}
+
+/// The configuration of a delegated agent's own `Agent`: it runs under the
+/// mode of its session, which took its parent's when it was created. Every
+/// place that starts a delegated agent builds it here, so none can pass a
+/// mode of its own.
+pub fn delegate_agent_config(
+    session_manager: std::sync::Arc<crate::session::SessionManager>,
+    delegate: &crate::session::Session,
+    use_login_shell_path: bool,
+) -> crate::agents::AgentConfig {
+    crate::agents::AgentConfig::new(
+        session_manager,
+        crate::config::permission::PermissionManager::instance(),
+        None,
+        delegate.kaji_mode,
+        true,
+        crate::agents::KajiPlatform::KajiCli,
+    )
+    .with_use_login_shell_path(use_login_shell_path)
+}
+
 /// The answer to a call no one could be asked about.
 pub fn no_approver_answer() -> SubagentAnswer {
     SubagentAnswer {
