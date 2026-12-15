@@ -29,13 +29,13 @@ fn argument<'a>(arguments: Option<&'a JsonObject>, name: &str) -> Option<&'a ser
     arguments.and_then(|arguments| arguments.get(name))
 }
 
-/// `process` reading or stopping a process the session started under an
+/// `process` reading, waiting on or stopping a process the session started under an
 /// already judged `shell` command: no new command runs.
 fn is_process_control(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
     canonical_tool_name(tool_name) == "process"
         && argument(arguments, "action")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|action| matches!(action, "read" | "list" | "stop"))
+            .is_some_and(|action| matches!(action, "read" | "wait" | "list" | "stop"))
 }
 
 fn is_background_shell(tool_name: &str, arguments: Option<&JsonObject>) -> bool {

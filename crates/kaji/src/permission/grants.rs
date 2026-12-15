@@ -187,6 +187,23 @@ pub(crate) fn is_path_tool(tool_name: &str) -> bool {
     PATH_TOOLS.contains(&tool_name)
 }
 
+/// `process` with action `input` writes a command line to a running program,
+/// so it answers to the `shell(...)` rules on its text. Missing text yields no
+/// command, which a `shell(...)` deny rule refuses.
+fn input_as_shell_call(tool_name: &str, arguments: Option<&JsonObject>) -> Option<JsonObject> {
+    let arguments = arguments?;
+    if canonical_tool_name(tool_name) != "process"
+        || arguments.get("action").and_then(|action| action.as_str()) != Some("input")
+    {
+        return None;
+    }
+    let mut call = JsonObject::new();
+    if let Some(text) = arguments.get("text").filter(|text| text.is_string()) {
+        call.insert("command".to_string(), text.clone());
+    }
+    Some(call)
+}
+
 /// Whether a `tool_name(spec)` rule can be checked against the tool's calls.
 pub fn evaluates_argument(tool_name: &str) -> bool {
     let tool_name = canonical_tool_name(tool_name);
@@ -344,6 +361,11 @@ pub fn call_allowed_by_any(
     tool_name: &str,
     arguments: Option<&JsonObject>,
 ) -> bool {
+    if let Some(input) = input_as_shell_call(tool_name, arguments) {
+        return SHELL_TOOLS
+            .iter()
+            .any(|shell| call_allowed_by_any(rules, shell, Some(&input)));
+    }
     let specs = match collect_specs(rules, tool_name) {
         SpecSet::ToolWide => return true,
         SpecSet::None => return false,
@@ -388,6 +410,11 @@ pub fn call_denied_by_any(
     arguments: Option<&JsonObject>,
     working_dir: Option<&Path>,
 ) -> bool {
+    if let Some(input) = input_as_shell_call(tool_name, arguments) {
+        if call_denied_by_any(rules, SHELL_TOOLS[0], Some(&input), working_dir) {
+            return true;
+        }
+    }
     let tool_name = canonical_tool_name(tool_name);
     let tool_name = tool_name.as_str();
     let rules: Vec<_> = rules

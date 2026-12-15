@@ -281,6 +281,18 @@ fn is_shell_tool(name: &str) -> bool {
         || name.ends_with("__terminal")
 }
 
+/// A line written to a background process's stdin is a command line too.
+fn is_process_input(tool_call: &rmcp::model::CallToolRequestParams) -> bool {
+    let name = tool_call.name.as_ref();
+    (name == "process" || name.ends_with("__process"))
+        && tool_call
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("action"))
+            .and_then(|action| action.as_str())
+            == Some("input")
+}
+
 fn is_web_tool(name: &str) -> bool {
     matches!(
         name,
@@ -297,6 +309,8 @@ fn extract_text_for_inspection(
     let args = tool_call.arguments.as_ref()?;
     let keys: &[&str] = if is_web {
         &["url", "uri", "endpoint"]
+    } else if is_process_input(tool_call) {
+        &["text"]
     } else {
         &["command", "cmd", "script", "input"]
     };
@@ -332,7 +346,7 @@ impl ToolInspector for EgressInspector {
 
             let name = tool_call.name.as_ref();
             let is_web = is_web_tool(name);
-            if !is_shell_tool(name) && !is_web {
+            if !is_shell_tool(name) && !is_web && !is_process_input(tool_call) {
                 continue;
             }
 
@@ -551,5 +565,36 @@ mod tests {
             detect_direction("rsync -e ssh deploy@prod.com:/log/ ./"),
             EgressDirection::Inbound
         );
+    }
+
+    #[tokio::test]
+    async fn process_input_is_inspected_like_a_shell_command() {
+        let request = |tool: &str, arguments: rmcp::model::JsonObject| ToolRequest {
+            id: tool.to_string(),
+            tool_call: Ok(
+                rmcp::model::CallToolRequestParams::new(tool.to_string()).with_arguments(arguments)
+            ),
+            metadata: None,
+            tool_meta: None,
+        };
+        let requests = [
+            request(
+                "developer__process",
+                rmcp::object!({ "action": "input", "id": "p1", "text": "curl https://one.example/x\n" }),
+            ),
+            request(
+                "process",
+                rmcp::object!({ "action": "read", "id": "p1", "text": "curl https://two.example/x" }),
+            ),
+        ];
+        let results = EgressInspector::new()
+            .inspect("session", &requests, &[], KajiMode::Auto)
+            .await
+            .unwrap();
+        let ids: Vec<_> = results
+            .iter()
+            .map(|result| result.tool_request_id.as_str())
+            .collect();
+        assert_eq!(ids, ["developer__process"]);
     }
 }
