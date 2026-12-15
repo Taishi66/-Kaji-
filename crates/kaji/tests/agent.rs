@@ -456,7 +456,9 @@ mod tests {
                 command: "echo 'test'".to_string(),
             }];
 
-            let result = execute_success_checks(&success_checks, &retry_config).await;
+            let result =
+                execute_success_checks(&success_checks, &retry_config, std::path::Path::new("."))
+                    .await;
             assert!(result.is_ok(), "Success check should pass");
             assert!(result.unwrap(), "Command should succeed");
 
@@ -464,7 +466,9 @@ mod tests {
                 command: "false".to_string(),
             }];
 
-            let result = execute_success_checks(&fail_checks, &retry_config).await;
+            let result =
+                execute_success_checks(&fail_checks, &retry_config, std::path::Path::new("."))
+                    .await;
             assert!(result.is_ok(), "Success check execution should not error");
             assert!(!result.unwrap(), "Command should fail");
 

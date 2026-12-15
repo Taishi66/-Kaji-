@@ -233,8 +233,12 @@ impl Operation for RetryOperation<'_> {
             .timeout_seconds
             .map(Duration::from_secs)
             .unwrap_or(self.retry_timeout);
-        let success =
-            execute_success_checks_with_timeout(&retry_config.checks, retry_timeout).await;
+        let success = execute_success_checks_with_timeout(
+            &retry_config.checks,
+            retry_timeout,
+            &session.working_dir,
+        )
+        .await;
         let success = match success {
             Ok(success) => success,
             Err(error) => {
@@ -269,7 +273,10 @@ impl Operation for RetryOperation<'_> {
                 .on_failure_timeout_seconds
                 .map(Duration::from_secs)
                 .unwrap_or(self.on_failure_timeout);
-            if let Err(error) = execute_on_failure_command_with_timeout(command, timeout).await {
+            if let Err(error) =
+                execute_on_failure_command_with_timeout(command, timeout, &session.working_dir)
+                    .await
+            {
                 let message = emit.message(retry_error(&error.to_string())).await;
                 return applied([message.into()]);
             }

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,12 +107,14 @@ impl RetryManager {
         messages: &mut Conversation,
         session_config: &SessionConfig,
         initial_messages: &[Message],
+        working_dir: &Path,
     ) -> Result<RetryResult> {
         let Some(retry_config) = &session_config.retry_config else {
             return Ok(RetryResult::Skipped);
         };
 
-        let success = execute_success_checks(&retry_config.checks, retry_config).await?;
+        let success =
+            execute_success_checks(&retry_config.checks, retry_config, working_dir).await?;
 
         if success {
             info!("All success checks passed, no retry needed");
@@ -138,7 +141,7 @@ impl RetryManager {
 
         if let Some(on_failure_cmd) = &retry_config.on_failure {
             info!("Executing on_failure command: {}", on_failure_cmd);
-            execute_on_failure_command(on_failure_cmd, retry_config).await?;
+            execute_on_failure_command(on_failure_cmd, retry_config, working_dir).await?;
         }
 
         Self::reset_status_for_retry(messages, initial_messages).await;
@@ -184,18 +187,20 @@ fn get_on_failure_timeout(retry_config: &RetryConfig) -> Duration {
 pub async fn execute_success_checks(
     checks: &[SuccessCheck],
     retry_config: &RetryConfig,
+    working_dir: &Path,
 ) -> Result<bool> {
-    execute_success_checks_with_timeout(checks, get_retry_timeout(retry_config)).await
+    execute_success_checks_with_timeout(checks, get_retry_timeout(retry_config), working_dir).await
 }
 
 pub async fn execute_success_checks_with_timeout(
     checks: &[SuccessCheck],
     timeout: Duration,
+    working_dir: &Path,
 ) -> Result<bool> {
     for check in checks {
         match check {
             SuccessCheck::Shell { command } => {
-                let result = execute_shell_command(command, timeout).await?;
+                let result = execute_shell_command(command, timeout, working_dir).await?;
                 if !result.status.success() {
                     warn!(
                         "Success check failed: command '{}' exited with status {}, stderr: {}",
@@ -219,11 +224,13 @@ pub async fn execute_success_checks_with_timeout(
 pub async fn execute_shell_command(
     command: &str,
     timeout: std::time::Duration,
+    working_dir: &Path,
 ) -> Result<std::process::Output> {
     debug!(
         "Executing shell command with timeout {:?}: {}",
         timeout, command
     );
+    let _ = working_dir;
 
     let future = async {
         let mut cmd = if cfg!(target_os = "windows") {
@@ -271,20 +278,30 @@ pub async fn execute_shell_command(
 }
 
 /// Execute an on_failure command and return an error if it fails
-pub async fn execute_on_failure_command(command: &str, retry_config: &RetryConfig) -> Result<()> {
-    execute_on_failure_command_with_timeout(command, get_on_failure_timeout(retry_config)).await
+pub async fn execute_on_failure_command(
+    command: &str,
+    retry_config: &RetryConfig,
+    working_dir: &Path,
+) -> Result<()> {
+    execute_on_failure_command_with_timeout(
+        command,
+        get_on_failure_timeout(retry_config),
+        working_dir,
+    )
+    .await
 }
 
 pub async fn execute_on_failure_command_with_timeout(
     command: &str,
     timeout: Duration,
+    working_dir: &Path,
 ) -> Result<()> {
     info!(
         "Executing on_failure command with timeout {:?}: {}",
         timeout, command
     );
 
-    let output = match execute_shell_command(command, timeout).await {
+    let output = match execute_shell_command(command, timeout, working_dir).await {
         Ok(output) => output,
         Err(e) => {
             if e.to_string().contains("timed out") {
@@ -362,7 +379,7 @@ mod tests {
         ];
         let retry_config = create_test_retry_config();
 
-        let result = execute_success_checks(&checks, &retry_config).await;
+        let result = execute_success_checks(&checks, &retry_config, Path::new(".")).await;
         assert!(result.is_ok());
         assert!(result.unwrap());
     }
@@ -379,14 +396,19 @@ mod tests {
         ];
         let retry_config = create_test_retry_config();
 
-        let result = execute_success_checks(&checks, &retry_config).await;
+        let result = execute_success_checks(&checks, &retry_config, Path::new(".")).await;
         assert!(result.is_ok());
         assert!(!result.unwrap());
     }
 
     #[tokio::test]
     async fn test_execute_shell_command_success() {
-        let result = execute_shell_command("echo 'hello world'", Duration::from_secs(30)).await;
+        let result = execute_shell_command(
+            "echo 'hello world'",
+            Duration::from_secs(30),
+            Path::new("."),
+        )
+        .await;
         assert!(result.is_ok());
         let output = result.unwrap();
         assert!(output.status.success());
@@ -395,7 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_shell_command_failure() {
-        let result = execute_shell_command("false", Duration::from_secs(30)).await;
+        let result = execute_shell_command("false", Duration::from_secs(30), Path::new(".")).await;
         assert!(result.is_ok());
         let output = result.unwrap();
         assert!(!output.status.success());
@@ -404,14 +426,15 @@ mod tests {
     #[tokio::test]
     async fn test_execute_on_failure_command_success() {
         let retry_config = create_test_retry_config();
-        let result = execute_on_failure_command("echo 'cleanup'", &retry_config).await;
+        let result =
+            execute_on_failure_command("echo 'cleanup'", &retry_config, Path::new(".")).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn test_execute_on_failure_command_failure() {
         let retry_config = create_test_retry_config();
-        let result = execute_on_failure_command("false", &retry_config).await;
+        let result = execute_on_failure_command("false", &retry_config, Path::new(".")).await;
         assert!(result.is_err());
     }
 
@@ -419,9 +442,9 @@ mod tests {
     async fn test_shell_command_timeout() {
         let timeout = std::time::Duration::from_millis(100);
         let result = if cfg!(target_os = "windows") {
-            execute_shell_command("timeout /t 1", timeout).await
+            execute_shell_command("timeout /t 1", timeout, Path::new(".")).await
         } else {
-            execute_shell_command("sleep 1", timeout).await
+            execute_shell_command("sleep 1", timeout, Path::new(".")).await
         };
 
         assert!(result.is_err());

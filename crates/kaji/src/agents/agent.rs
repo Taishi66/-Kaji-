@@ -1387,10 +1387,11 @@ impl Agent {
         messages: &mut Conversation,
         session_config: &SessionConfig,
         initial_messages: &[Message],
+        working_dir: &std::path::Path,
     ) -> Result<RetryResult> {
         let result = self
             .retry_manager
-            .handle_retry_logic(messages, session_config, initial_messages)
+            .handle_retry_logic(messages, session_config, initial_messages, working_dir)
             .await?;
         if matches!(result, RetryResult::Retried) {
             if let Some(tool) = self.final_output_tool.lock().await.as_mut() {
@@ -4479,7 +4480,7 @@ impl Agent {
                             // on_failure, and max_retries. Only when no recipe
                             // retry is configured (Skipped) does the empty-turn
                             // fallback apply.
-                            match self.handle_retry_logic(&mut conversation, &session_config, &initial_messages).await {
+                            match self.handle_retry_logic(&mut conversation, &session_config, &initial_messages, &session.working_dir).await {
                                 Ok(RetryResult::Retried) => {
                                     info!("Retry logic triggered, restarting agent loop");
                                     messages_to_add = Conversation::default();
