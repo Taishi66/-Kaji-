@@ -51,6 +51,7 @@ fn apply_profile_from_argv() {
 
 async fn run() -> Result<()> {
     apply_profile_from_argv();
+    kaji_cli::commands::configure::settings::promote_capture_content(kaji::config::Config::global());
 
     // Les hooks déclarés en config n'existent que dans ce binaire : une suite
     // de tests qui construit un `Agent` ne doit jamais exécuter les hooks de la

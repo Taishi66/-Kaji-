@@ -4,6 +4,7 @@
 
 use kaji::config::{Config, ConfigError};
 use serde_json::Value;
+use std::path::PathBuf;
 
 use super::rows::{Row, Screen};
 
@@ -14,23 +15,34 @@ pub enum SecretLocation {
     File,
 }
 
-/// Secrets written while setting up one provider. Dropping the transaction
-/// without [`SecretTransaction::commit`] restores every touched key to its
+/// Secrets and settings written while setting up. Dropping the transaction
+/// without [`SecretTransaction::commit`] restores every touched secret to its
 /// value before the attempt, except keys the provider rejected: those are
-/// removed, so a bad key never becomes the saved default.
+/// removed, so a bad key never becomes the saved default. The config file is
+/// put back as it was too, or removed if it did not exist.
 pub struct SecretTransaction<'a> {
     config: &'a Config,
     previous: Vec<(String, Option<Value>)>,
+    config_file: PathBuf,
+    config_before: Option<Vec<u8>>,
     committed: bool,
 }
 
 impl<'a> SecretTransaction<'a> {
     pub fn new(config: &'a Config) -> SecretTransaction<'a> {
+        let config_file = PathBuf::from(config.path());
+        let config_before = std::fs::read(&config_file).ok();
         SecretTransaction {
             config,
             previous: Vec::new(),
+            config_file,
+            config_before,
             committed: false,
         }
+    }
+
+    pub fn config(&self) -> &'a Config {
+        self.config
     }
 
     fn remember(&mut self, key: &str) {
@@ -74,7 +86,9 @@ impl<'a> SecretTransaction<'a> {
         self.committed = true;
     }
 
-    fn rollback(&mut self) {
+    /// Undoes everything written so far; the transaction stays open.
+    pub fn rollback(&mut self) {
+        self.restore_config_file();
         for (key, before) in self.previous.drain(..).rev() {
             let result = match before {
                 Some(value) => self.config.set_secret(&key, &value),
@@ -84,6 +98,22 @@ impl<'a> SecretTransaction<'a> {
                 Ok(()) | Err(ConfigError::FallbackToFileStorage) => {}
                 Err(error) => tracing::warn!(%key, %error, "could not restore secret"),
             }
+        }
+    }
+}
+
+impl SecretTransaction<'_> {
+    fn restore_config_file(&self) {
+        let now = std::fs::read(&self.config_file).ok();
+        if now == self.config_before {
+            return;
+        }
+        let result = match &self.config_before {
+            Some(content) => std::fs::write(&self.config_file, content),
+            None => std::fs::remove_file(&self.config_file),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not restore the config file");
         }
     }
 }

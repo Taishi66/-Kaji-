@@ -126,6 +126,47 @@ impl<V: Clone + PartialEq> Screen<V> {
     pub fn labels(&self) -> Vec<&str> {
         self.rows.iter().map(|row| row.label.as_str()).collect()
     }
+
+    /// Adds a last "← Back" row; the scroll note is recomputed for the new size.
+    pub fn with_back(self, back: V, visible: usize) -> Screen<V> {
+        let prompt = match self.max_rows {
+            Some(shown) => {
+                let note = format!(" {}", scroll_note(shown, self.rows.len()));
+                self.prompt
+                    .strip_suffix(note.as_str())
+                    .unwrap_or(&self.prompt)
+                    .to_string()
+            }
+            None => self.prompt,
+        };
+        let mut rows = self.rows;
+        rows.push(Row::new(back, BACK_LABEL.to_string()));
+        Screen::new(prompt, rows, self.default, visible)
+    }
+
+    /// Puts `heading` (a step indicator) before the question.
+    pub fn titled(mut self, heading: &str) -> Screen<V> {
+        if !heading.is_empty() {
+            self.prompt = format!("{heading} · {}", self.prompt);
+        }
+        self
+    }
+}
+
+pub const BACK_LABEL: &str = "← Back";
+
+/// Builds a screen from rows whose labels are already laid out.
+pub fn screen<V: Clone + PartialEq>(
+    prompt: impl Into<String>,
+    rows: Vec<Row<V>>,
+    default: V,
+    visible: usize,
+) -> Screen<V> {
+    Screen::new(prompt, rows, default, visible)
+}
+
+pub fn row<V>(value: V, label: impl Into<String>) -> Row<V> {
+    Row::new(value, label.into())
 }
 
 pub fn scroll_note(visible: usize, total: usize) -> String {
@@ -170,7 +211,7 @@ fn fit(text: &str, cell: usize) -> String {
 }
 
 /// Lays cells out in fixed columns; the last cell takes what is left of `total`.
-fn layout(cells: &[(&str, usize)], total: usize) -> String {
+pub fn layout(cells: &[(&str, usize)], total: usize) -> String {
     let mut line = String::new();
     let mut used = 0;
     for (index, (text, cell)) in cells.iter().enumerate() {
@@ -1009,6 +1050,7 @@ impl Suggestion {
 pub enum ValueChoice {
     Value(String),
     Manual,
+    Back,
 }
 
 /// A list of known values for a free-text setting; typing another value is

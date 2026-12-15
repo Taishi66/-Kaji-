@@ -1,6 +1,9 @@
+pub mod connectors;
 pub mod detect;
 pub mod recovery;
 pub mod rows;
+pub mod settings;
+pub mod wizard;
 
 use crate::recipes::github_recipe::KAJI_RECIPE_GITHUB_REPO_CONFIG_KEY;
 use cliclack::spinner;
@@ -82,6 +85,7 @@ fn pick_value(
     match pick(screen)? {
         ValueChoice::Value(value) => Ok(value),
         ValueChoice::Manual => manual(),
+        ValueChoice::Back => Err(GoBack.into()),
     }
 }
 
@@ -112,6 +116,18 @@ fn prompt_number<T: std::str::FromStr>(prompt: &str, placeholder: &str) -> anyho
         .parse::<T>()
         .map_err(|_| anyhow::anyhow!("invalid number: {value}"))
 }
+
+/// Raised by a "← Back" row; the screen that offered it goes back one step.
+#[derive(Debug)]
+pub struct GoBack;
+
+impl std::fmt::Display for GoBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("went back")
+    }
+}
+
+impl std::error::Error for GoBack {}
 
 struct CursorRestoreGuard;
 
