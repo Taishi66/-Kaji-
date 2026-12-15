@@ -202,11 +202,17 @@ impl Operation for RecipeOperation {
                 .tool_call
                 .map_err(|error| anyhow!("final output tool call could not be parsed: {error}"))?;
             let span = tool_span(&tool_call.name, &request.id, &session.id);
+            let tool_timer = crate::telemetry_metrics::ToolCall::start(
+                crate::telemetry_metrics::AgentLoop::StateMachine,
+                &tool_call.name,
+                None,
+            );
             let result = final_output
                 .execute_tool_call(tool_call)
                 .instrument(span.clone())
                 .await;
             let output = result.result.instrument(span.clone()).await;
+            tool_timer.finish(&output);
             match &output {
                 Ok(result) if result.is_error == Some(true) => {
                     span.record("error.type", "tool_error");

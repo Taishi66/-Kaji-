@@ -243,7 +243,14 @@ impl Agent {
             self.turn_recorder().as_ref(),
             self.replay_source().as_ref(),
         )
-        .await?;
+        .await;
+        if !self.is_replay() {
+            crate::telemetry_metrics::record_compaction(
+                crate::telemetry_metrics::AgentLoop::Legacy,
+                compaction.is_ok(),
+            );
+        }
+        let compaction = compaction?;
 
         manager
             .replace_conversation(session_id, &compaction.conversation)

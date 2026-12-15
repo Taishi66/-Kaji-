@@ -94,6 +94,11 @@ pub(super) async fn record(
             &ledger,
         )
         .await?;
+    crate::telemetry_metrics::record_usage(
+        crate::telemetry_metrics::AgentLoop::StateMachine,
+        session.provider_name.as_deref(),
+        usage,
+    );
     Ok(())
 }
 

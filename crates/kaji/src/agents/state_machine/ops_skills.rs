@@ -331,10 +331,16 @@ impl Operation for SkillOperation {
                         anyhow!("load_skill tool call could not be parsed: {error}")
                     })?;
                     let span = tool_span(&tool_call.name, &request.id, &session.id);
+                    let tool_timer = crate::telemetry_metrics::ToolCall::start(
+                        crate::telemetry_metrics::AgentLoop::StateMachine,
+                        &tool_call.name,
+                        None,
+                    );
                     let result = {
                         let _entered = span.enter();
                         execute_skill(&session.working_dir, tool_call.arguments.clone())
                     };
+                    tool_timer.finish_with(Some(&result));
                     if result.is_error == Some(true) {
                         span.record("error.type", "tool_error");
                     }

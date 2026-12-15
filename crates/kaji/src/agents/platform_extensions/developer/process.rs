@@ -1228,6 +1228,7 @@ impl ProcessRegistry {
         }
         tokio::spawn(supervise(Arc::clone(&process), child));
         processes.insert(number, Arc::clone(&process));
+        crate::telemetry_metrics::record_background_process_started();
         Ok(process)
     }
 

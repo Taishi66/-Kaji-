@@ -618,6 +618,7 @@ impl Inference for InferenceRunner<'_> {
                 record.as_ref(),
                 self.replay_source.as_ref(),
                 call_ctx,
+                crate::telemetry_metrics::AgentLoop::StateMachine,
             )
             .await;
 

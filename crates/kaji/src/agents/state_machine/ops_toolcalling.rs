@@ -177,6 +177,7 @@ impl<'a> ToolExecutionOperation<'a> {
         session: &Session,
         span: tracing::Span,
         tool_call_id: String,
+        tool_timer: Option<crate::telemetry_metrics::ToolCall>,
     ) -> ToolCallResult {
         let hook_manager = self.hook_manager.clone();
         let recorder = self.turn_recorder();
@@ -191,6 +192,9 @@ impl<'a> ToolExecutionOperation<'a> {
         let future = async move {
             let result =
                 crate::agents::large_response_handler::process_tool_response(result.result.await);
+            if let Some(tool_timer) = tool_timer {
+                tool_timer.finish(&result);
+            }
             match &result {
                 Ok(result) if result.is_error == Some(true) => {
                     tracing::Span::current().record("error.type", "tool_error");
@@ -277,6 +281,13 @@ impl<'a> ToolExecutionOperation<'a> {
     ) -> std::result::Result<ToolCallResult, ErrorData> {
         let span = tool_span(&tool_call.name, &request_id, &session.id);
         let result_span = span.clone();
+        let tool_timer = self.replay_source.is_none().then(|| {
+            crate::telemetry_metrics::ToolCall::start(
+                crate::telemetry_metrics::AgentLoop::StateMachine,
+                &tool_call.name,
+                Some(cancellation_token.clone()),
+            )
+        });
 
         async {
             let tool_input = tool_call
@@ -314,6 +325,9 @@ impl<'a> ToolExecutionOperation<'a> {
                     .await
                 {
                     tracing::Span::current().record("error.type", "hook_denied");
+                    if let Some(tool_timer) = tool_timer {
+                        tool_timer.deny();
+                    }
                     return Err(ErrorData::new(
                         rmcp::model::ErrorCode::INTERNAL_ERROR,
                         format!(
@@ -347,7 +361,14 @@ impl<'a> ToolExecutionOperation<'a> {
                 );
                 ToolCallResult::from(Err(error))
             });
-            Ok(self.with_post_hooks(result, &tool_call, session, result_span, tool_call_id))
+            Ok(self.with_post_hooks(
+                result,
+                &tool_call,
+                session,
+                result_span,
+                tool_call_id,
+                tool_timer,
+            ))
         }
         .instrument(span)
         .await

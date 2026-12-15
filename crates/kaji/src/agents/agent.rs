@@ -270,6 +270,7 @@ pub struct Agent {
     pub(super) tool_result_rx: ToolResultReceiver,
 
     pub(super) retry_manager: RetryManager,
+    _session_lifetime: crate::telemetry_metrics::SessionLifetime,
     pub(super) idgen: Arc<dyn IdGen>,
     pub(super) tool_inspection_manager: ToolInspectionManager,
     pub(super) hook_manager: crate::hooks::HookManager,
@@ -721,6 +722,7 @@ impl Agent {
             tool_result_tx: tool_tx,
             tool_result_rx: Arc::new(Mutex::new(tool_rx)),
             retry_manager: RetryManager::new(),
+            _session_lifetime: crate::telemetry_metrics::SessionLifetime::open(),
             idgen: default_idgen(),
             tool_inspection_manager: Self::create_tool_inspection_manager(
                 permission_manager,
@@ -1227,6 +1229,7 @@ impl Agent {
         tool_call: &CallToolRequestParams,
         session: &Session,
         tool_call_id: String,
+        tool_timer: Option<crate::telemetry_metrics::ToolCall>,
     ) -> ToolCallResult {
         let hook_manager = self.hook_manager.clone();
         let recorder = self.turn_recorder();
@@ -1244,6 +1247,9 @@ impl Agent {
         let fut = async move {
             let processed_result =
                 super::large_response_handler::process_tool_response(result.result.await);
+            if let Some(tool_timer) = tool_timer {
+                tool_timer.finish(&processed_result);
+            }
             match &processed_result {
                 Ok(call_result) if call_result.is_error == Some(true) => {
                     span.record("error.type", "tool_error");
@@ -1791,6 +1797,13 @@ impl Agent {
         cancellation_token: Option<CancellationToken>,
         session: &Session,
     ) -> (String, Result<ToolCallResult, ErrorData>) {
+        let tool_timer = (!self.is_replay()).then(|| {
+            crate::telemetry_metrics::ToolCall::start(
+                crate::telemetry_metrics::AgentLoop::Legacy,
+                &tool_call.name,
+                cancellation_token.clone(),
+            )
+        });
         let input_summary = serde_json::json!({
             "tool": tool_call.name,
             "arguments": tool_call.arguments,
@@ -1843,6 +1856,9 @@ impl Agent {
                 .await
             {
                 tracing::Span::current().record("error.type", "hook_denied");
+                if let Some(tool_timer) = tool_timer {
+                    tool_timer.deny();
+                }
                 return (
                     request_id,
                     Err(ErrorData::new(
@@ -1873,10 +1889,19 @@ impl Agent {
                 let result = final_output_tool.execute_tool_call(tool_call.clone()).await;
                 (
                     request_id,
-                    Ok(self.with_post_tool_hook(result, &tool_call, session, tool_call_id.clone())),
+                    Ok(self.with_post_tool_hook(
+                        result,
+                        &tool_call,
+                        session,
+                        tool_call_id.clone(),
+                        tool_timer,
+                    )),
                 )
             } else {
                 tracing::Span::current().record("error.type", "tool_execution_error");
+                if let Some(tool_timer) = tool_timer {
+                    tool_timer.fail();
+                }
                 (
                     request_id,
                     Err(ErrorData::new(
@@ -1927,7 +1952,13 @@ impl Agent {
 
         (
             request_id,
-            Ok(self.with_post_tool_hook(result, &tool_call, session, tool_call_id.clone())),
+            Ok(self.with_post_tool_hook(
+                result,
+                &tool_call,
+                session,
+                tool_call_id.clone(),
+                tool_timer,
+            )),
         )
     }
 
@@ -3271,6 +3302,9 @@ impl Agent {
                 .await
                 {
                     Ok(compaction) => {
+                        if !self.is_replay() {
+                            crate::telemetry_metrics::record_compaction(crate::telemetry_metrics::AgentLoop::Legacy, true);
+                        }
                         let compacted_conversation = compaction.conversation;
                         session_manager.replace_conversation(&session_config.id, &compacted_conversation).await?;
                         self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &compaction.usage, Some(compaction.retained_context_tokens)).await?;
@@ -3287,6 +3321,9 @@ impl Agent {
                         compacted_conversation
                     }
                     Err(e) => {
+                        if !self.is_replay() {
+                            crate::telemetry_metrics::record_compaction(crate::telemetry_metrics::AgentLoop::Legacy, false);
+                        }
                         yield AgentEvent::Message(
                             Message::assistant().with_text(
                                 format!("Ran into this error trying to compact: {e}.\n\nPlease try again or create a new session")
@@ -3569,6 +3606,7 @@ impl Agent {
                     record.as_ref(),
                     self.replay_source().as_ref(),
                     call_ctx,
+                    crate::telemetry_metrics::AgentLoop::Legacy,
                 ).await?;
                 last_assistant_text.clear();
 
@@ -3822,6 +3860,15 @@ impl Agent {
                                             result.needs_approval.extend(remaining_requests.iter().cloned());
                                             result
                                         });
+                                    if !self.is_replay() {
+                                        crate::telemetry_metrics::record_permission_decisions(
+                                            crate::telemetry_metrics::AgentLoop::Legacy,
+                                            kaji_mode,
+                                            permission_check_result.approved.len(),
+                                            permission_check_result.denied.len(),
+                                            permission_check_result.needs_approval.len(),
+                                        );
+                                    }
 
                                     // Track extension requests
                                     let mut enable_extension_request_ids = vec![];
@@ -4205,6 +4252,9 @@ impl Agent {
                             .await
                             {
                                 Ok(compaction) => {
+                                    if !self.is_replay() {
+                                        crate::telemetry_metrics::record_compaction(crate::telemetry_metrics::AgentLoop::Legacy, true);
+                                    }
                                     session_manager.replace_conversation(&session_config.id, &compaction.conversation).await?;
                                     self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &compaction.usage, Some(compaction.retained_context_tokens)).await?;
                                     conversation = compaction.conversation;
@@ -4213,6 +4263,9 @@ impl Agent {
                                     break;
                                 }
                                 Err(e) => {
+                                    if !self.is_replay() {
+                                        crate::telemetry_metrics::record_compaction(crate::telemetry_metrics::AgentLoop::Legacy, false);
+                                    }
                                     #[cfg(feature = "telemetry")]
                                     crate::posthog::emit_error("compaction_failed", &e.to_string());
                                     error!("Compaction failed: {}", e);
@@ -5329,6 +5382,7 @@ mod tests {
             &tool_call,
             &session,
             "test-call".to_string(),
+            None,
         );
         drop(entered);
         drop(span);

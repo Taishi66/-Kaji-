@@ -86,6 +86,15 @@ impl CompactionOperation {
         self
     }
 
+    fn record_compaction(&self, succeeded: bool) {
+        if self.replay_source.is_none() {
+            crate::telemetry_metrics::record_compaction(
+                crate::telemetry_metrics::AgentLoop::StateMachine,
+                succeeded,
+            );
+        }
+    }
+
     fn over_threshold(&self, tokens: usize) -> bool {
         if self.threshold <= 0.0 || self.threshold >= 1.0 {
             return false;
@@ -178,8 +187,12 @@ impl Operation for CompactionOperation {
         .instrument(span.clone())
         .await
         {
-            Ok(result) => result,
+            Ok(result) => {
+                self.record_compaction(true);
+                result
+            }
             Err(error) => {
+                self.record_compaction(false);
                 span.record("error.type", "compaction_error");
                 return Self::command_error(conversation, error.to_string(), emit).await;
             }
@@ -323,6 +336,7 @@ impl Operation for CompactionOperation {
         .await
         {
             Ok(result) => {
+                self.record_compaction(true);
                 let compacted = result.conversation;
                 let usage = result.usage;
                 record_chat_usage(&span, &usage);
@@ -337,6 +351,7 @@ impl Operation for CompactionOperation {
                 }])
             }
             Err(e) => {
+                self.record_compaction(false);
                 span.record("error.type", "compaction_error");
                 emit.message(Message::assistant().with_text(format!(
                     "Ran into this error trying to compact: {e}.\n\n\

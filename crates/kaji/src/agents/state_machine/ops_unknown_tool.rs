@@ -44,6 +44,14 @@ impl Operation for UnknownToolOperation {
                 .unwrap_or("unknown");
             let span = tool_span(tool_name, &request.id, &session.id);
             span.record("error.type", "tool_not_available");
+            if disposition == ToolDisposition::Execute && request.tool_call.is_ok() {
+                crate::telemetry_metrics::ToolCall::start(
+                    crate::telemetry_metrics::AgentLoop::StateMachine,
+                    tool_name,
+                    None,
+                )
+                .fail();
+            }
             let (result, unclaimed) = match disposition {
                 ToolDisposition::ParseError(error) => (
                     Ok(CallToolResult::error(vec![ContentBlock::text(format!(

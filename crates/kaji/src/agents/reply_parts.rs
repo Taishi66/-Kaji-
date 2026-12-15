@@ -570,7 +570,8 @@ pub(crate) async fn estimated_usage(
         idgen,
         record,
         replay,
-        call_ctx
+        call_ctx,
+        agent_loop
     ),
     fields(
         session.id = %session_id,
@@ -586,6 +587,7 @@ pub(crate) async fn estimated_usage(
         gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
         gen_ai.input.messages = tracing::field::Empty,
         gen_ai.output.messages = tracing::field::Empty,
+        error.type = tracing::field::Empty,
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -601,6 +603,7 @@ pub(crate) async fn stream_response_from_provider(
     record: Option<&RecordSink>,
     replay: Option<&ReplaySource>,
     call_ctx: Option<(i64, u32)>,
+    agent_loop: crate::telemetry_metrics::AgentLoop,
 ) -> Result<MessageStream, ProviderError> {
     let config = model_config.clone();
 
@@ -641,6 +644,13 @@ pub(crate) async fn stream_response_from_provider(
     let model_config =
         model_config.with_default_thinking_effort(Config::global().get_kaji_thinking_effort());
     let request_started = std::time::Instant::now();
+    let mut model_call = replay.is_none().then(|| {
+        crate::telemetry_metrics::ModelCall::start(
+            agent_loop,
+            provider.get_name(),
+            &model_config.model_name,
+        )
+    });
 
     if let (Some(record), Some((turn_seq, call_idx))) = (record, call_ctx) {
         let request_hash = crate::replay::hashing::request_hash(
@@ -683,6 +693,10 @@ pub(crate) async fn stream_response_from_provider(
         Err(e) => {
             let enhanced_error = enhance_model_error(e, &provider, config.toolshim).await;
             record_llm_failure(&record, call_ctx, &enhanced_error).await;
+            span.record("error.type", enhanced_error.telemetry_type());
+            if let Some(model_call) = model_call.take() {
+                model_call.fail(enhanced_error.telemetry_type());
+            }
             // Return a stream that immediately yields the error
             // This allows the error to be caught by existing error handling in agent.rs
             return Ok(Box::pin(try_stream! {
@@ -706,6 +720,10 @@ pub(crate) async fn stream_response_from_provider(
                     Ok(chunk) => chunk,
                     Err(error) => {
                         record_llm_failure(&record, call_ctx, &error).await;
+                        span.record("error.type", error.telemetry_type());
+                        if let Some(model_call) = model_call.take() {
+                            model_call.fail(error.telemetry_type());
+                        }
                         Err(error)?
                     }
                 };
@@ -753,6 +771,9 @@ pub(crate) async fn stream_response_from_provider(
                 fill_stream_timing(usage, request_started, first_content_at);
                 gen_ai_telemetry::record_provider_usage(&span, usage);
             }
+            if let Some(model_call) = model_call.take() {
+                model_call.succeed(final_usage.as_ref());
+            }
 
             if let Some(msg) = accumulated_message {
                 let processed = match replayed_toolshim_message {
@@ -775,6 +796,7 @@ pub(crate) async fn stream_response_from_provider(
             }
         } else {
             let mut first_content_at: Option<std::time::Instant> = None;
+            let mut last_usage: Option<ProviderUsage> = None;
             let mut active_mergeable_assistant_id: Option<String> = None;
             let mut output_message: Option<Message> = None;
             while let Some(result) = stream.next().await {
@@ -782,6 +804,10 @@ pub(crate) async fn stream_response_from_provider(
                     Ok(chunk) => chunk,
                     Err(error) => {
                         record_llm_failure(&record, call_ctx, &error).await;
+                        span.record("error.type", error.telemetry_type());
+                        if let Some(model_call) = model_call.take() {
+                            model_call.fail(error.telemetry_type());
+                        }
                         Err(error)?
                     }
                 };
@@ -797,6 +823,7 @@ pub(crate) async fn stream_response_from_provider(
                 if let Some(usage) = usage.as_mut() {
                     fill_stream_timing(usage, request_started, first_content_at);
                     gen_ai_telemetry::record_provider_usage(&span, usage);
+                    last_usage = Some(usage.clone());
                 }
                 if capture_message_content {
                     if let Some(message) = message.as_ref() {
@@ -822,6 +849,9 @@ pub(crate) async fn stream_response_from_provider(
                 yield (message, usage);
             }
             record_llm_chunks(&record, call_ctx, &chunks).await;
+            if let Some(model_call) = model_call.take() {
+                model_call.succeed(last_usage.as_ref());
+            }
             if let Some(output_message) = output_message {
                 let output_messages = gen_ai_telemetry::output_message_json(&output_message);
                 span.record("gen_ai.output.messages", output_messages.as_str());
@@ -1018,6 +1048,11 @@ impl Agent {
                     &ledger,
                 )
                 .await?;
+            crate::telemetry_metrics::record_usage(
+                crate::telemetry_metrics::AgentLoop::Legacy,
+                session.provider_name.as_deref(),
+                &enriched,
+            );
         }
 
         Ok(enriched)
@@ -1274,6 +1309,7 @@ mod tests {
             None,
             Some(&replay),
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await
         .unwrap();
@@ -1309,6 +1345,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await
         .unwrap();
@@ -1364,6 +1401,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await
         .unwrap();
@@ -1400,6 +1438,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await
         .unwrap();
@@ -1448,6 +1487,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await
         .unwrap();
@@ -1805,6 +1845,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await?;
 
@@ -1915,6 +1956,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await?;
 
@@ -1957,6 +1999,7 @@ mod tests {
             None,
             None,
             None,
+            crate::telemetry_metrics::AgentLoop::Legacy,
         )
         .await?;
 

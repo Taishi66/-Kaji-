@@ -114,6 +114,8 @@ impl Operation for ToolApprovalOperation<'_> {
             }
         }
 
+        let record_decisions = self.replay_source.is_none();
+        let mut allowed = 0;
         let pending_requests = state.pending_requests();
         if !pending_requests.is_empty() {
             let inspection_results = self
@@ -142,6 +144,19 @@ impl Operation for ToolApprovalOperation<'_> {
                         denied: Vec::new(),
                     },
                 );
+
+            // Requests allowed now stay pending until no other request needs
+            // a change: they are counted on that last pass only.
+            allowed = permission_check_result.approved.len();
+            if record_decisions {
+                crate::telemetry_metrics::record_permission_decisions(
+                    crate::telemetry_metrics::AgentLoop::StateMachine,
+                    kaji_mode,
+                    0,
+                    permission_check_result.denied.len(),
+                    permission_check_result.needs_approval.len(),
+                );
+            }
 
             for request in permission_check_result.denied {
                 effects.push(mark_executable(&request.id, false));
@@ -216,6 +231,15 @@ impl Operation for ToolApprovalOperation<'_> {
         }
 
         if effects.is_empty() {
+            if record_decisions {
+                crate::telemetry_metrics::record_permission_decisions(
+                    crate::telemetry_metrics::AgentLoop::StateMachine,
+                    kaji_mode,
+                    allowed,
+                    0,
+                    0,
+                );
+            }
             not_applicable()
         } else {
             applied(effects)
