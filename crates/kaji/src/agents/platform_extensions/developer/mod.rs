@@ -1,5 +1,6 @@
 pub mod edit;
 pub mod image;
+pub mod process;
 mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
@@ -13,6 +14,7 @@ use async_trait::async_trait;
 use edit::{EditTools, FileEditParams, FileWriteParams};
 use image::{ImageReadParams, ImageTool};
 use indoc::indoc;
+use process::ProcessParams;
 use rmcp::model::{
     Annotations, CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject,
     ListToolsResult, ServerCapabilities, TextContent, Tool, ToolAnnotations,
@@ -153,6 +155,22 @@ impl DeveloperClient {
                 Some(true),
             )),
             Tool::new(
+                "process".to_string(),
+                "Read or stop processes started by shell with background: true. read returns the \
+                 output lines not read yet under a header with the state and the next line \
+                 cursor; stop signals the whole process group, then kills it after 5 s; list \
+                 shows every process. All of them stop when the session ends."
+                    .to_string(),
+                Self::schema::<ProcessParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Process".to_string()),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+            )),
+            Tool::new(
                 "tree".to_string(),
                 "List a directory tree with line counts. Traversal respects .gitignore rules.".to_string(),
                 Self::schema::<TreeParams>(),
@@ -218,6 +236,12 @@ impl McpClientTrait for DeveloperClient {
                     .await),
                 Err(error) => Ok(ShellTool::error_result(&format!("Error: {error}"), None)),
             },
+            "process" => match Self::parse_args::<ProcessParams>(arguments) {
+                Ok(params) => Ok(self.shell_tool.process(params, Some(&ctx.session_id)).await),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
                 Ok(params) => Ok(self.edit_tools.file_write_with_cwd(params, working_dir)),
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
@@ -254,6 +278,10 @@ impl McpClientTrait for DeveloperClient {
     fn get_info(&self) -> Option<&InitializeResult> {
         Some(&self.info)
     }
+
+    async fn shutdown_processes(&self) -> Vec<String> {
+        self.shell_tool.shutdown_processes().await
+    }
 }
 
 #[cfg(test)]
@@ -271,7 +299,10 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
 
-        assert_eq!(names, vec!["write", "edit", "shell", "tree", "read_image"]);
+        assert_eq!(
+            names,
+            vec!["write", "edit", "shell", "process", "tree", "read_image"]
+        );
     }
 
     #[test]

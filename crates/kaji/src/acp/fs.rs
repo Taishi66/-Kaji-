@@ -429,7 +429,7 @@ impl McpClientTrait for AcpTools {
                 .acp_edit(arguments, ctx)
                 .await
                 .map(|r| r.with_acp_aware_meta()),
-            "shell" if self.terminal => self
+            "shell" if self.terminal && !is_background_shell(arguments.as_ref()) => self
                 .acp_shell(arguments, ctx)
                 .await
                 .map(|r| r.with_acp_aware_meta()),
@@ -444,6 +444,19 @@ impl McpClientTrait for AcpTools {
     fn get_info(&self) -> Option<&rmcp::model::InitializeResult> {
         self.inner.get_info()
     }
+
+    async fn shutdown_processes(&self) -> Vec<String> {
+        self.inner.shutdown_processes().await
+    }
+}
+
+/// A client terminal runs a command to completion and is then released, so a
+/// background start stays with the local shell tool, which owns the process.
+fn is_background_shell(arguments: Option<&rmcp::model::JsonObject>) -> bool {
+    arguments
+        .and_then(|arguments| arguments.get("background"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -457,6 +470,7 @@ mod tests {
         let params = ShellParams {
             command: "echo test".to_string(),
             timeout_secs: None,
+            ..Default::default()
         };
         let ctx = ToolCallContext::new(
             "agent-session".to_string(),

@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 use crate::agents::tool_execution::{ToolCallNotificationEmitter, INTERRUPTED_RESPONSE};
 use crate::subprocess::configure_subprocess;
 
+use super::process::{ProcessParams, ProcessRegistry};
+#[cfg(not(windows))]
+use super::process::{StartOutcome, START_DEFAULT_WAIT_SECS};
 use super::sandbox::{ShellSandbox, WorkspaceSandbox};
 pub use super::shell_output_streaming::{
     parse_shell_output_notification, ShellOutputNotificationChunk, ShellOutputNotificationParams,
@@ -182,16 +185,22 @@ struct TruncationInfo {
     reason: String,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ShellParams {
     pub command: String,
     /// Maximum time in seconds to allow the command to run before it is killed.
     /// If omitted, defaults to DEFAULT_EXTENSION_TIMEOUT.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Start in the background and return a process id (pN) with the first output lines instead of waiting for exit; use the process tool to read or stop it. timeout_secs is then the wait before returning (default 15); the process keeps running. Prefer unbuffered output (python3 -u).
+    #[serde(default)]
+    pub background: bool,
+    /// Background only: return as soon as an output line matches this regex.
+    #[serde(default)]
+    pub wait_for: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ShellOutput {
     pub stdout: String,
     pub stderr: String,
@@ -210,6 +219,16 @@ pub struct ShellOutput {
     /// Error reported by output collection after process exit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_collection_error: Option<String>,
+    /// Id of the background process this call started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<String>,
+    /// True if the background process was still running when the call returned.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+    /// Line cursor to pass as `since` to the next process read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
 }
 
 /// Resolve the user's full PATH by running a login shell.
@@ -346,12 +365,15 @@ impl LoginPath {
     }
 }
 
+const SANDBOX_BACKGROUND_REFUSAL: &str = "Background processes are refused under KAJI_SHELL_SANDBOX=workspace: the sandbox blocks network access, so a background server would be unreachable, and on Linux it holds an exclusive workspace lock for the whole command, which would block every later shell call. Run the command in the foreground or turn the sandbox off.";
+
 const SANDBOX_FAILURE_NOTICE: &str = "\n\nThis command ran in the kaji workspace shell sandbox (KAJI_SHELL_SANDBOX=workspace): network access, writes outside the workspace and reads outside the allowed system and tool directories are blocked. Errors such as \"Operation not permitted\" or an unresolvable host come from the sandbox.";
 
 pub struct ShellTool {
     output_dir: tempfile::TempDir,
     call_index: AtomicUsize,
     sandbox: ShellSandbox,
+    processes: ProcessRegistry,
     #[cfg(not(windows))]
     login_path: LoginPath,
 }
@@ -361,10 +383,13 @@ impl ShellTool {
         let sandbox = ShellSandbox::from_env().map_err(std::io::Error::other)?;
         #[cfg(windows)]
         let _unused = use_login_shell_path;
+        let output_dir = tempfile::tempdir()?;
+        let processes = ProcessRegistry::new(output_dir.path().to_path_buf());
         Ok(Self {
-            output_dir: tempfile::tempdir()?,
+            output_dir,
             call_index: AtomicUsize::new(0),
             sandbox,
+            processes,
             #[cfg(not(windows))]
             login_path: if use_login_shell_path && sandbox == ShellSandbox::Off {
                 LoginPath::spawn()
@@ -376,10 +401,13 @@ impl ShellTool {
 
     #[cfg(test)]
     pub fn new_for_test() -> std::io::Result<Self> {
+        let output_dir = tempfile::tempdir()?;
+        let processes = ProcessRegistry::new(output_dir.path().to_path_buf());
         Ok(Self {
-            output_dir: tempfile::tempdir()?,
+            output_dir,
             call_index: AtomicUsize::new(0),
             sandbox: ShellSandbox::Off,
+            processes,
             #[cfg(not(windows))]
             login_path: LoginPath::resolved(None),
         })
@@ -417,6 +445,20 @@ impl ShellTool {
     ) -> CallToolResult {
         if params.command.trim().is_empty() {
             return Self::error_result("Command cannot be empty.", None);
+        }
+        if params.background {
+            return self
+                .start_background(
+                    params,
+                    working_dir,
+                    session_id,
+                    notification_emitter,
+                    cancellation_token,
+                )
+                .await;
+        }
+        if params.wait_for.is_some() {
+            return Self::error_result("wait_for requires background: true.", None);
         }
 
         #[cfg(not(windows))]
@@ -479,6 +521,7 @@ impl ShellTool {
             timed_out: execution.timed_out,
             output_truncated: execution.output_truncated,
             output_collection_error: execution.output_collection_error.clone(),
+            ..Default::default()
         };
         let structured_content = serde_json::to_value(&shell_output).ok();
         let render_result = match render_output(&interleaved, &format!("output-{slot}"), output_dir)
@@ -555,14 +598,123 @@ impl ShellTool {
         result
     }
 
+    #[cfg(windows)]
+    async fn start_background(
+        &self,
+        _params: ShellParams,
+        _working_dir: Option<&std::path::Path>,
+        _session_id: Option<&str>,
+        _notification_emitter: Option<ToolCallNotificationEmitter>,
+        _cancellation_token: CancellationToken,
+    ) -> CallToolResult {
+        Self::error_result(
+            "Background processes are not supported on Windows yet.",
+            None,
+        )
+    }
+
+    #[cfg(not(windows))]
+    async fn start_background(
+        &self,
+        params: ShellParams,
+        working_dir: Option<&std::path::Path>,
+        session_id: Option<&str>,
+        notification_emitter: Option<ToolCallNotificationEmitter>,
+        cancellation_token: CancellationToken,
+    ) -> CallToolResult {
+        if self.sandbox == ShellSandbox::Workspace {
+            return Self::error_result(SANDBOX_BACKGROUND_REFUSAL, None);
+        }
+        let pattern = match params.wait_for.as_deref().map(regex::Regex::new) {
+            None => None,
+            Some(Ok(pattern)) => Some(pattern),
+            Some(Err(error)) => {
+                return Self::error_result(&format!("Invalid wait_for regex: {error}"), None)
+            }
+        };
+        let login_path = self.login_path.get().await;
+        let environment = filtered_shell_environment().await;
+        let command = build_shell_command(
+            &params.command,
+            working_dir,
+            login_path.as_deref(),
+            session_id,
+            &environment,
+        );
+        let process =
+            match self
+                .processes
+                .start(command, &params.command, session_id.unwrap_or_default())
+            {
+                Ok(process) => process,
+                Err(error) => return Self::error_result(&error, None),
+            };
+        let wait = Duration::from_secs(params.timeout_secs.unwrap_or(START_DEFAULT_WAIT_SECS));
+        let outcome = process
+            .wait_for_start(
+                pattern.as_ref(),
+                wait,
+                notification_emitter,
+                cancellation_token,
+            )
+            .await;
+        let extra = match (&outcome, &params.wait_for) {
+            (StartOutcome::Matched, Some(pattern)) => format!(" · matched {pattern:?}"),
+            (StartOutcome::TimedOut, Some(pattern)) => {
+                format!(" · no match for {pattern:?} after {}s", wait.as_secs())
+            }
+            _ => String::new(),
+        };
+        let report = process.start_report(&extra);
+        let running = report.exit.is_none();
+        let id = process.id();
+        let mut text = report.text.clone();
+        let interrupted = matches!(outcome, StartOutcome::Interrupted);
+        if interrupted {
+            text.push_str(&format!(
+                "\n\n{INTERRUPTED_RESPONSE}; {id} keeps running in the background."
+            ));
+        } else if running {
+            text.push_str(&format!(
+                "\n\n{id} keeps running. Use the process tool to read its output or stop it."
+            ));
+        }
+        let shell_output = ShellOutput {
+            stdout: report.stdout.clone(),
+            stderr: report.stderr.clone(),
+            exit_code: report.exit_code(),
+            process_id: Some(id),
+            running,
+            next: Some(report.next),
+            ..Default::default()
+        };
+        let content = vec![Self::visible_text(text)];
+        let mut result = if interrupted || report.failed() {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
+        };
+        result.structured_content = serde_json::to_value(&shell_output).ok();
+        result
+    }
+
+    pub async fn process(&self, params: ProcessParams, session_id: Option<&str>) -> CallToolResult {
+        self.processes
+            .handle(params, session_id.unwrap_or_default())
+            .await
+    }
+
+    /// Stops every background process this tool started; returns their ids.
+    pub async fn shutdown_processes(&self) -> Vec<String> {
+        self.processes.shutdown().await
+    }
+
     pub fn error_result(message: &str, exit_code: Option<i32>) -> CallToolResult {
         let shell_output = ShellOutput {
             stdout: String::new(),
             stderr: message.to_string(),
             exit_code,
-            timed_out: false,
-            output_truncated: false,
-            output_collection_error: None,
+            ..Default::default()
         };
         let mut result = CallToolResult::error(vec![Self::visible_text(message)]);
         result.structured_content = serde_json::to_value(&shell_output).ok();
@@ -1100,6 +1252,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo hello".to_string(),
                 timeout_secs: None,
+                ..Default::default()
             })
             .await;
 
@@ -1117,6 +1270,7 @@ mod tests {
                 ShellParams {
                     command: "printf 'out-1\\nout-2\\n'; printf 'err-1\\nerr-2\\n' >&2".to_string(),
                     timeout_secs: None,
+                    ..Default::default()
                 },
                 None,
                 None,
@@ -1140,6 +1294,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo fail && exit 7".to_string(),
                 timeout_secs: None,
+                ..Default::default()
             })
             .await;
 
@@ -1157,6 +1312,7 @@ mod tests {
                 ShellParams {
                     command: "pwd".to_string(),
                     timeout_secs: None,
+                    ..Default::default()
                 },
                 Some(dir.path()),
                 None,
@@ -1356,6 +1512,7 @@ mod tests {
                 ShellParams {
                     command: format!("sleep 30 & echo $! > {} ; wait", marker.display()),
                     timeout_secs: None,
+                    ..Default::default()
                 },
                 None,
                 None,
@@ -1412,6 +1569,7 @@ mod tests {
                 ShellParams {
                     command: "sleep 30".to_string(),
                     timeout_secs: None,
+                    ..Default::default()
                 },
                 None,
                 None,
@@ -1616,6 +1774,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo before && sleep 300 & echo bgpid:$! && echo after".to_string(),
                 timeout_secs: None,
+                ..Default::default()
             })
             .await;
 
@@ -1671,6 +1830,7 @@ mod tests {
             .shell(ShellParams {
                 command: "sleep 30".to_string(),
                 timeout_secs: Some(1),
+                ..Default::default()
             })
             .await;
 

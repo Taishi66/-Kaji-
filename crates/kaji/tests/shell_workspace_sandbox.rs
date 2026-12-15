@@ -230,6 +230,7 @@ mod native {
             ShellParams {
                 command: command.into(),
                 timeout_secs: Some(5),
+                ..Default::default()
             },
             Some(cwd),
             Some("sandbox-fixture"),
@@ -473,6 +474,7 @@ mod native {
                     let task = tool.shell_with_cwd(ShellParams {
                         command: "printf '%s' \"$TMPDIR\" > scratch-path; (/bin/sleep 2; printf leaked > late-marker) & wait".into(),
                         timeout_secs: Some(1),
+                        ..Default::default()
                     }, Some(&cwd), None, token.clone());
                     let cancel_task = async {
                         if cancel {
@@ -529,6 +531,7 @@ mod native {
                             ShellParams {
                                 command,
                                 timeout_secs: Some(60),
+                                ..Default::default()
                             },
                             Some(&cwd),
                             None,
@@ -613,6 +616,7 @@ mod native {
                             ShellParams {
                                 command: "printf escaped > should-not-exist".into(),
                                 timeout_secs: Some(2),
+                                ..Default::default()
                             },
                             cwd.as_deref(),
                             None,
@@ -672,6 +676,7 @@ mod native {
                                 "printf ready > ready; /bin/sleep 1; printf leaked > late-marker"
                                     .into(),
                             timeout_secs: Some(5),
+                            ..Default::default()
                         },
                         Some(&cwd),
                         None,
@@ -699,6 +704,7 @@ mod native {
                     ShellParams {
                         command: "printf ready > ready; /bin/sleep 5".into(),
                         timeout_secs: Some(5),
+                        ..Default::default()
                     },
                     Some(&cwd),
                     None,
@@ -897,6 +903,7 @@ async fn requested_workspace_sandbox_refuses_unsupported_platforms() {
             ShellParams {
                 command: "echo escaped".into(),
                 timeout_secs: Some(2),
+                ..Default::default()
             },
             Some(root.path()),
             None,

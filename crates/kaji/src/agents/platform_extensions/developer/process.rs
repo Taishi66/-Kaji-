@@ -1,0 +1,1239 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use super::shell_output_streaming::{ShellOutputBatcher, SHELL_LIVE_OUTPUT_FLUSH_INTERVAL};
+use crate::agents::tool_execution::ToolCallNotificationEmitter;
+
+const RING_MAX_LINES: usize = 4_000;
+const RING_MAX_BYTES: usize = 512 * 1024;
+const LINE_MAX_BYTES: usize = 2 * 1024;
+/// Raw bytes kept for a line still being received; past it the rest of the
+/// line is dropped, so a stream without newlines cannot grow memory.
+const PENDING_MAX_BYTES: usize = 8 * 1024;
+const LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const READ_DEFAULT_LINES: usize = 100;
+const READ_MAX_LINES: usize = 2_000;
+const VIEW_MAX_BYTES: usize = 6 * 1024;
+const STOP_TAIL_LINES: usize = 20;
+const COMMAND_PREVIEW_CHARS: usize = 80;
+pub(crate) const START_DEFAULT_WAIT_SECS: u64 = 15;
+/// A process that exited may still have descendants writing to its pipes.
+const EXIT_DRAIN: Duration = Duration::from_millis(500);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const KILL_WAIT: Duration = Duration::from_secs(2);
+const DROP_GRACE: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessAction {
+    Read,
+    Stop,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum StopSignal {
+    #[default]
+    Term,
+    Int,
+    Hup,
+    Kill,
+}
+
+impl StopSignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Term => "TERM",
+            Self::Int => "INT",
+            Self::Hup => "HUP",
+            Self::Kill => "KILL",
+        }
+    }
+
+    #[cfg(unix)]
+    fn number(self) -> i32 {
+        match self {
+            Self::Term => libc::SIGTERM,
+            Self::Int => libc::SIGINT,
+            Self::Hup => libc::SIGHUP,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProcessParams {
+    /// read: output lines not read yet. stop: signal the process group, KILL after 5 s. list: all processes.
+    pub action: ProcessAction,
+    /// Process id from a background shell call, e.g. p1. Required by read and stop.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// read: line number to read forward from (a `next` value). Omit to get what is new since the last read.
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// read: maximum lines returned, default 100, at most 2000.
+    #[serde(default)]
+    pub lines: Option<usize>,
+    /// stop: signal sent first.
+    #[serde(default)]
+    pub signal: StopSignal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone)]
+struct Line {
+    stream: Stream,
+    text: String,
+}
+
+/// The last lines of a process, numbered from its first line so a cursor
+/// stays valid after older lines are evicted.
+struct OutputRing {
+    lines: VecDeque<Line>,
+    first: u64,
+    bytes: usize,
+}
+
+impl OutputRing {
+    fn new() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            first: 0,
+            bytes: 0,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.first + self.lines.len() as u64
+    }
+
+    fn push(&mut self, line: Line) {
+        self.bytes += line.text.len();
+        self.lines.push_back(line);
+        while self.lines.len() > RING_MAX_LINES || self.bytes > RING_MAX_BYTES {
+            let Some(evicted) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= evicted.text.len();
+            self.first += 1;
+        }
+    }
+
+    fn line(&self, number: u64) -> Option<&Line> {
+        let index = usize::try_from(number.checked_sub(self.first)?).ok()?;
+        self.lines.get(index)
+    }
+}
+
+/// Splits a byte stream into lines. A carriage return not followed by a
+/// newline rewrites the line, as a terminal would show it, so only the last
+/// segment of a progress bar is kept.
+#[derive(Default)]
+struct LineSplitter {
+    pending: Vec<u8>,
+    after_carriage_return: bool,
+}
+
+impl LineSplitter {
+    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut lines = Vec::new();
+        for &byte in bytes {
+            match byte {
+                b'\n' => {
+                    lines.push(std::mem::take(&mut self.pending));
+                    self.after_carriage_return = false;
+                }
+                b'\r' => self.after_carriage_return = true,
+                _ => {
+                    if self.after_carriage_return {
+                        self.pending.clear();
+                        self.after_carriage_return = false;
+                    }
+                    if self.pending.len() < PENDING_MAX_BYTES {
+                        self.pending.push(byte);
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    fn finish(&mut self) -> Vec<Vec<u8>> {
+        if self.pending.is_empty() {
+            Vec::new()
+        } else {
+            vec![std::mem::take(&mut self.pending)]
+        }
+    }
+}
+
+/// Removes CSI (`ESC [ … final`), OSC (`ESC ] … BEL` or `ESC ] … ESC \`) and
+/// two-byte escape sequences.
+fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte != 0x1b {
+            output.push(byte);
+            index += 1;
+            continue;
+        }
+        match bytes.get(index + 1) {
+            Some(b'[') => {
+                index += 2;
+                while bytes
+                    .get(index)
+                    .is_some_and(|byte| !(0x40..=0x7e).contains(byte))
+                {
+                    index += 1;
+                }
+                index += 1;
+            }
+            Some(b']') => {
+                index += 2;
+                loop {
+                    match bytes.get(index) {
+                        None => break,
+                        Some(0x07) => {
+                            index += 1;
+                            break;
+                        }
+                        Some(0x1b) if bytes.get(index + 1) == Some(&b'\\') => {
+                            index += 2;
+                            break;
+                        }
+                        Some(_) => index += 1,
+                    }
+                }
+            }
+            Some(_) => index += 2,
+            None => index += 1,
+        }
+    }
+    output
+}
+
+fn truncate_to(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", text.get(..end).unwrap_or_default())
+}
+
+fn clean_line(raw: &[u8]) -> String {
+    let stripped = strip_ansi(raw);
+    truncate_to(&String::from_utf8_lossy(&stripped), LINE_MAX_BYTES)
+}
+
+/// Raw output, escape sequences kept, appended to a file until the cap.
+struct DiskLog {
+    file: Option<std::fs::File>,
+    written: u64,
+    capped: bool,
+}
+
+impl DiskLog {
+    fn create(path: &Path) -> Self {
+        Self {
+            file: std::fs::File::create(path).ok(),
+            written: 0,
+            capped: false,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if bytes.is_empty() || self.capped {
+            return;
+        }
+        let room = usize::try_from(LOG_MAX_BYTES - self.written).unwrap_or(usize::MAX);
+        let kept = bytes.get(..room.min(bytes.len())).unwrap_or_default();
+        if file.write_all(kept).is_err() {
+            self.file = None;
+            return;
+        }
+        self.written += kept.len() as u64;
+        if kept.len() < bytes.len() {
+            self.capped = true;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exit {
+    Code(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl Exit {
+    fn from_status(status: std::process::ExitStatus) -> Self {
+        if let Some(code) = status.code() {
+            return Self::Code(code);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = status.signal() {
+                return Self::Signal(signal);
+            }
+        }
+        Self::Unknown
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::Code(code) => format!("exited {code}"),
+            Self::Signal(signal) => format!("killed by {}", signal_name(signal)),
+            Self::Unknown => "exited".to_string(),
+        }
+    }
+}
+
+fn signal_name(signal: i32) -> String {
+    match signal {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        9 => "SIGKILL".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: u32, signal: i32) {
+    if let Ok(pgid) = i32::try_from(pgid) {
+        if pgid > 0 {
+            unsafe {
+                libc::kill(-pgid, signal);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn group_alive(pgid: u32) -> bool {
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return false;
+    };
+    if pgid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(-pgid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn group_alive(_pgid: u32) -> bool {
+    false
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    } else if seconds < 3600 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+fn command_preview(command: &str) -> String {
+    let flat = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= COMMAND_PREVIEW_CHARS {
+        return flat;
+    }
+    let mut preview: String = flat.chars().take(COMMAND_PREVIEW_CHARS - 1).collect();
+    preview.push('…');
+    preview
+}
+
+struct ProcessState {
+    ring: OutputRing,
+    log: DiskLog,
+    exit: Option<(Exit, Instant)>,
+    open_streams: u8,
+    read_cursor: u64,
+    group_gone: bool,
+}
+
+/// A slice of the ring chosen for the model.
+struct View {
+    lines: Vec<Line>,
+    first: u64,
+    next: u64,
+    dropped: u64,
+    skipped: u64,
+    remaining: u64,
+}
+
+/// `tail`: the newest lines win and earlier ones are reported as skipped.
+/// Otherwise the lines are read forward from `from` and the rest is reported
+/// as remaining.
+fn view(ring: &OutputRing, from: u64, max_lines: usize, tail: bool) -> View {
+    let end = ring.end();
+    let requested = from.min(end);
+    let dropped = ring.first.saturating_sub(requested);
+    let start = requested.max(ring.first);
+    let mut taken: Vec<Line> = Vec::new();
+    let mut bytes = 0;
+    let mut accept = |line: &Line, taken: &mut Vec<Line>| {
+        let cost = line.text.len() + 1;
+        if taken.len() >= max_lines || (!taken.is_empty() && bytes + cost > VIEW_MAX_BYTES) {
+            return false;
+        }
+        bytes += cost;
+        taken.push(line.clone());
+        true
+    };
+    if tail {
+        for number in (start..end).rev() {
+            let Some(line) = ring.line(number) else {
+                break;
+            };
+            if !accept(line, &mut taken) {
+                break;
+            }
+        }
+        taken.reverse();
+        let first = end - taken.len() as u64;
+        View {
+            lines: taken,
+            first,
+            next: end,
+            dropped,
+            skipped: first - start,
+            remaining: 0,
+        }
+    } else {
+        for number in start..end {
+            let Some(line) = ring.line(number) else {
+                break;
+            };
+            if !accept(line, &mut taken) {
+                break;
+            }
+        }
+        let next = start + taken.len() as u64;
+        View {
+            lines: taken,
+            first: start,
+            next,
+            dropped,
+            skipped: 0,
+            remaining: end - next,
+        }
+    }
+}
+
+/// Why a background start returned.
+pub(crate) enum StartOutcome {
+    Matched,
+    Exited,
+    TimedOut,
+    Interrupted,
+}
+
+pub(crate) struct BackgroundProcess {
+    number: u64,
+    session_id: String,
+    command: String,
+    pid: u32,
+    started: Instant,
+    log_path: PathBuf,
+    state: Mutex<ProcessState>,
+    changed: watch::Sender<u64>,
+}
+
+impl BackgroundProcess {
+    pub(crate) fn id(&self) -> String {
+        format!("p{}", self.number)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ProcessState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn record(&self, raw: &[u8], stream: Stream, lines: Vec<Vec<u8>>) {
+        {
+            let mut state = self.lock();
+            state.log.append(raw);
+            for line in lines {
+                state.ring.push(Line {
+                    stream,
+                    text: clean_line(&line),
+                });
+            }
+        }
+        self.notify();
+    }
+
+    fn stream_closed(&self) {
+        {
+            let mut state = self.lock();
+            state.open_streams = state.open_streams.saturating_sub(1);
+        }
+        self.notify();
+    }
+
+    fn mark_exited(&self, exit: Exit) {
+        {
+            let mut state = self.lock();
+            state.exit = Some((exit, Instant::now()));
+            if !group_alive(self.pid) {
+                state.group_gone = true;
+            }
+        }
+        self.notify();
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.lock().exit.is_none()
+    }
+
+    /// False once the leader exited and its process group was seen empty;
+    /// from then on the group id is never signalled again, so a reused id
+    /// cannot reach an unrelated process.
+    fn group_may_be_alive(&self) -> bool {
+        let mut state = self.lock();
+        if state.group_gone {
+            return false;
+        }
+        if state.exit.is_some() && !group_alive(self.pid) {
+            state.group_gone = true;
+            return false;
+        }
+        true
+    }
+
+    fn state_label(&self, state: &ProcessState) -> String {
+        match state.exit {
+            Some((exit, _)) => exit.describe(),
+            None => "running".to_string(),
+        }
+    }
+
+    fn elapsed(&self, state: &ProcessState) -> Duration {
+        match state.exit {
+            Some((_, at)) => at.duration_since(self.started),
+            None => self.started.elapsed(),
+        }
+    }
+
+    fn header(&self, state: &ProcessState, extra: &str) -> String {
+        format!(
+            "[{} {} · pid {} · {}{extra}]",
+            self.id(),
+            self.state_label(state),
+            self.pid,
+            format_elapsed(self.elapsed(state)),
+        )
+    }
+
+    fn render(&self, state: &ProcessState, extra: &str, view: &View) -> String {
+        let range = if view.lines.is_empty() {
+            "no new output".to_string()
+        } else {
+            format!("lines {}-{}", view.first, view.next - 1)
+        };
+        let mut text = format!("{} {range} · next {}", self.header(state, extra), view.next);
+        if view.dropped > 0 {
+            text.push_str(&format!(
+                "\n[{} lines dropped from memory; full log: {}]",
+                view.dropped,
+                self.log_path.display()
+            ));
+        }
+        if view.skipped > 0 {
+            text.push_str(&format!(
+                "\n… {} earlier new lines skipped, read with since={}",
+                view.skipped,
+                view.first - view.skipped
+            ));
+        }
+        if state.log.capped {
+            text.push_str(&format!(
+                "\n[disk log capped at {} MiB: {}]",
+                LOG_MAX_BYTES / (1024 * 1024),
+                self.log_path.display()
+            ));
+        }
+        for line in &view.lines {
+            text.push('\n');
+            text.push_str(&line.text);
+        }
+        if view.remaining > 0 {
+            text.push_str(&format!(
+                "\n… {} more lines, read with since={}",
+                view.remaining, view.next
+            ));
+        }
+        text
+    }
+
+    /// Waits until a new line matches `pattern`, the process exits, `wait`
+    /// elapses or the call is cancelled. The process keeps running in every
+    /// case.
+    pub(crate) async fn wait_for_start(
+        &self,
+        pattern: Option<&Regex>,
+        wait: Duration,
+        notification_emitter: Option<ToolCallNotificationEmitter>,
+        cancellation_token: CancellationToken,
+    ) -> StartOutcome {
+        let mut changes = self.changed.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut cursor = 0;
+        let mut batcher = notification_emitter.map(ShellOutputBatcher::new);
+        let mut flush_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + SHELL_LIVE_OUTPUT_FLUSH_INTERVAL,
+            SHELL_LIVE_OUTPUT_FLUSH_INTERVAL,
+        );
+        flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let outcome = loop {
+            let (lines, exited, drained) = {
+                let state = self.lock();
+                let from = cursor.max(state.ring.first);
+                let end = state.ring.end();
+                let lines: Vec<Line> = (from..end)
+                    .filter_map(|number| state.ring.line(number).cloned())
+                    .collect();
+                cursor = end;
+                (lines, state.exit.is_some(), state.open_streams == 0)
+            };
+            let mut matched = false;
+            for line in &lines {
+                if let Some(batcher) = batcher.as_mut() {
+                    if batcher.push_line(line.stream == Stream::Stderr, &line.text) {
+                        flush_interval.reset();
+                    }
+                }
+                if pattern.is_some_and(|pattern| pattern.is_match(&line.text)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                break StartOutcome::Matched;
+            }
+            let now = tokio::time::Instant::now();
+            if exited {
+                let drain = *drain_deadline.get_or_insert(now + EXIT_DRAIN);
+                if drained || now >= drain {
+                    break StartOutcome::Exited;
+                }
+            }
+            if now >= deadline {
+                break StartOutcome::TimedOut;
+            }
+            let wake = drain_deadline.map_or(deadline, |drain| drain.min(deadline));
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep_until(wake) => {}
+                _ = cancellation_token.cancelled() => break StartOutcome::Interrupted,
+                _ = flush_interval.tick(), if batcher.is_some() => {
+                    if let Some(batcher) = batcher.as_mut() {
+                        batcher.flush();
+                    }
+                }
+            }
+        };
+        if let Some(batcher) = batcher.as_mut() {
+            batcher.flush();
+        }
+        outcome
+    }
+
+    /// The start result: the output so far, newest lines first when there is
+    /// too much. Marks it read.
+    pub(crate) fn start_report(&self, extra: &str) -> StartReport {
+        let mut state = self.lock();
+        let shown = view(&state.ring, 0, READ_DEFAULT_LINES, true);
+        state.read_cursor = state.read_cursor.max(shown.next);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for line in &shown.lines {
+            match line.stream {
+                Stream::Stdout => stdout.push(line.text.as_str()),
+                Stream::Stderr => stderr.push(line.text.as_str()),
+            }
+        }
+        StartReport {
+            text: self.render(&state, extra, &shown),
+            stdout: stdout.join("\n"),
+            stderr: stderr.join("\n"),
+            exit: state.exit.map(|(exit, _)| exit),
+            next: shown.next,
+        }
+    }
+
+    fn read(&self, since: Option<u64>, lines: Option<usize>) -> String {
+        let max_lines = lines.unwrap_or(READ_DEFAULT_LINES).clamp(1, READ_MAX_LINES);
+        let mut state = self.lock();
+        let shown = match since {
+            Some(from) => view(&state.ring, from, max_lines, false),
+            None => view(&state.ring, state.read_cursor, max_lines, true),
+        };
+        state.read_cursor = state.read_cursor.max(shown.next);
+        self.render(&state, "", &shown)
+    }
+
+    async fn wait_gone(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.is_running() && !self.group_may_be_alive() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Signals the whole process group, then kills it if it outlives `grace`.
+    /// Returns whether the kill was needed.
+    #[cfg(unix)]
+    async fn terminate(&self, signal: StopSignal, grace: Duration) -> bool {
+        signal_group(self.pid, signal.number());
+        if signal == StopSignal::Kill || self.wait_gone(grace).await {
+            self.wait_gone(KILL_WAIT).await;
+            return false;
+        }
+        signal_group(self.pid, libc::SIGKILL);
+        self.wait_gone(KILL_WAIT).await;
+        true
+    }
+
+    #[cfg(not(unix))]
+    async fn terminate(&self, _signal: StopSignal, _grace: Duration) -> bool {
+        false
+    }
+
+    async fn stop(&self, signal: StopSignal) -> String {
+        if !self.group_may_be_alive() {
+            let state = self.lock();
+            let tail = view(
+                &state.ring,
+                state.ring.end().saturating_sub(STOP_TAIL_LINES as u64),
+                STOP_TAIL_LINES,
+                true,
+            );
+            return self.render(&state, " · had already exited", &tail);
+        }
+        let escalated = self.terminate(signal, STOP_GRACE).await;
+        let extra = if escalated {
+            format!(
+                " · sent {}, then KILL after {} s",
+                signal.name(),
+                STOP_GRACE.as_secs()
+            )
+        } else {
+            format!(" · stopped with {}", signal.name())
+        };
+        let mut state = self.lock();
+        let tail = view(
+            &state.ring,
+            state.ring.end().saturating_sub(STOP_TAIL_LINES as u64),
+            STOP_TAIL_LINES,
+            true,
+        );
+        state.read_cursor = state.read_cursor.max(tail.next);
+        self.render(&state, &extra, &tail)
+    }
+
+    fn list_line(&self) -> String {
+        let state = self.lock();
+        format!(
+            "{} {} · pid {} · {} · {}",
+            self.id(),
+            self.state_label(&state),
+            self.pid,
+            format_elapsed(self.elapsed(&state)),
+            command_preview(&self.command)
+        )
+    }
+
+    fn expired(&self, ttl: Duration) -> bool {
+        let expired = self.lock().exit.is_some_and(|(_, at)| at.elapsed() >= ttl);
+        expired && !self.group_may_be_alive()
+    }
+}
+
+pub(crate) struct StartReport {
+    pub(crate) text: String,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit: Option<Exit>,
+    pub(crate) next: u64,
+}
+
+impl StartReport {
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        match self.exit {
+            Some(Exit::Code(code)) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.exit.is_some_and(|exit| exit != Exit::Code(0))
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(
+    process: Arc<BackgroundProcess>,
+    mut reader: R,
+    stream: Stream,
+) {
+    let mut buffer = vec![0u8; 8 * 1024];
+    let mut splitter = LineSplitter::default();
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        let chunk = buffer.get(..read).unwrap_or_default();
+        let lines = splitter.push(chunk);
+        process.record(chunk, stream, lines);
+    }
+    process.record(&[], stream, splitter.finish());
+    process.stream_closed();
+}
+
+async fn supervise(process: Arc<BackgroundProcess>, mut child: tokio::process::Child) {
+    let exit = match child.wait().await {
+        Ok(status) => Exit::from_status(status),
+        Err(_) => Exit::Unknown,
+    };
+    process.mark_exited(exit);
+}
+
+fn max_background_processes() -> usize {
+    crate::config::Config::global()
+        .get_param::<usize>("KAJI_MAX_BACKGROUND_PROCESSES")
+        .unwrap_or(8)
+}
+
+fn completed_process_ttl() -> Duration {
+    Duration::from_secs(
+        crate::config::Config::global()
+            .get_param::<u64>("KAJI_COMPLETED_PROCESS_TTL_SECS")
+            .unwrap_or(600),
+    )
+}
+
+fn text_result(text: String, is_error: bool) -> CallToolResult {
+    let content = vec![ContentBlock::Text(
+        TextContent::new(text).with_annotations(Annotations::default().with_priority(0.0)),
+    )];
+    if is_error {
+        CallToolResult::error(content)
+    } else {
+        CallToolResult::success(content)
+    }
+}
+
+struct RegistryInner {
+    next_number: AtomicU64,
+    processes: Mutex<BTreeMap<u64, Arc<BackgroundProcess>>>,
+    log_dir: PathBuf,
+}
+
+static REGISTRIES: Mutex<Vec<Weak<RegistryInner>>> = Mutex::new(Vec::new());
+
+impl RegistryInner {
+    fn processes(&self) -> MutexGuard<'_, BTreeMap<u64, Arc<BackgroundProcess>>> {
+        self.processes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn shutdown(&self) -> Vec<String> {
+        let live: Vec<Arc<BackgroundProcess>> = self
+            .processes()
+            .values()
+            .filter(|process| process.group_may_be_alive())
+            .cloned()
+            .collect();
+        futures::future::join_all(
+            live.iter()
+                .map(|process| process.terminate(StopSignal::Term, SHUTDOWN_GRACE)),
+        )
+        .await;
+        live.iter().map(|process| process.id()).collect()
+    }
+}
+
+impl Drop for RegistryInner {
+    fn drop(&mut self) {
+        let live: Vec<Arc<BackgroundProcess>> = self
+            .processes()
+            .values()
+            .filter(|process| process.group_may_be_alive())
+            .cloned()
+            .collect();
+        #[cfg(unix)]
+        {
+            for process in &live {
+                signal_group(process.pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + DROP_GRACE;
+            while Instant::now() < deadline && live.iter().any(|process| group_alive(process.pid)) {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            for process in &live {
+                if group_alive(process.pid) {
+                    signal_group(process.pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        drop(live);
+    }
+}
+
+/// Background processes owned by one `ShellTool`. Dropping it stops them.
+pub(crate) struct ProcessRegistry {
+    inner: Arc<RegistryInner>,
+}
+
+impl ProcessRegistry {
+    pub(crate) fn new(log_dir: PathBuf) -> Self {
+        let inner = Arc::new(RegistryInner {
+            next_number: AtomicU64::new(0),
+            processes: Mutex::new(BTreeMap::new()),
+            log_dir,
+        });
+        let mut registries = REGISTRIES.lock().unwrap_or_else(PoisonError::into_inner);
+        registries.retain(|registry| registry.strong_count() > 0);
+        registries.push(Arc::downgrade(&inner));
+        Self { inner }
+    }
+
+    /// Spawns `command` with piped output and tracks it. `command` must come
+    /// from the same builder as a foreground command, so it carries the same
+    /// environment scrubbing and its own process group.
+    pub(crate) fn start(
+        &self,
+        mut command: tokio::process::Command,
+        command_line: &str,
+        session_id: &str,
+    ) -> Result<Arc<BackgroundProcess>, String> {
+        let mut processes = self.inner.processes();
+        let ttl = completed_process_ttl();
+        processes.retain(|_, process| !process.expired(ttl));
+        let running = processes
+            .values()
+            .filter(|process| process.is_running())
+            .count();
+        let limit = max_background_processes();
+        if running >= limit {
+            return Err(format!(
+                "Too many background processes are running ({running}, limit {limit} set by \
+                 KAJI_MAX_BACKGROUND_PROCESSES). Stop one with the process tool first."
+            ));
+        }
+
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("Failed to spawn shell command: {error}"))?;
+        let Some(pid) = child.id() else {
+            return Err("The background process could not be tracked.".to_string());
+        };
+        let number = self.inner.next_number.fetch_add(1, Ordering::Relaxed) + 1;
+        let log_path = self.inner.log_dir.join(format!("p{number}.log"));
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let open_streams = u8::from(stdout.is_some()) + u8::from(stderr.is_some());
+        let (changed, _) = watch::channel(0);
+        let process = Arc::new(BackgroundProcess {
+            number,
+            session_id: session_id.to_string(),
+            command: command_line.to_string(),
+            pid,
+            started: Instant::now(),
+            state: Mutex::new(ProcessState {
+                ring: OutputRing::new(),
+                log: DiskLog::create(&log_path),
+                exit: None,
+                open_streams,
+                read_cursor: 0,
+                group_gone: false,
+            }),
+            log_path,
+            changed,
+        });
+        if let Some(stdout) = stdout {
+            tokio::spawn(pump(Arc::clone(&process), stdout, Stream::Stdout));
+        }
+        if let Some(stderr) = stderr {
+            tokio::spawn(pump(Arc::clone(&process), stderr, Stream::Stderr));
+        }
+        tokio::spawn(supervise(Arc::clone(&process), child));
+        processes.insert(number, Arc::clone(&process));
+        Ok(process)
+    }
+
+    fn find(&self, session_id: &str, id: &str) -> Result<Arc<BackgroundProcess>, String> {
+        let number = id
+            .trim()
+            .strip_prefix('p')
+            .and_then(|number| number.parse::<u64>().ok());
+        number
+            .and_then(|number| self.inner.processes().get(&number).cloned())
+            .filter(|process| process.session_id == session_id)
+            .ok_or_else(|| {
+                format!(
+                    "Unknown process {id} (processes do not survive a kaji restart). \
+                     Use action list to see the current ones."
+                )
+            })
+    }
+
+    fn list(&self, session_id: &str) -> String {
+        let processes: Vec<Arc<BackgroundProcess>> = self
+            .inner
+            .processes()
+            .values()
+            .filter(|process| process.session_id == session_id)
+            .cloned()
+            .collect();
+        if processes.is_empty() {
+            return "No background processes.".to_string();
+        }
+        processes
+            .iter()
+            .map(|process| process.list_line())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn lookup(
+        &self,
+        session_id: &str,
+        id: Option<&str>,
+    ) -> Result<Arc<BackgroundProcess>, CallToolResult> {
+        let Some(id) = id else {
+            return Err(text_result(
+                "Error: id is required for read and stop (e.g. p1).".to_string(),
+                true,
+            ));
+        };
+        self.find(session_id, id)
+            .map_err(|error| text_result(format!("Error: {error}"), true))
+    }
+
+    pub(crate) async fn handle(&self, params: ProcessParams, session_id: &str) -> CallToolResult {
+        match params.action {
+            ProcessAction::List => text_result(self.list(session_id), false),
+            ProcessAction::Read => match self.lookup(session_id, params.id.as_deref()) {
+                Ok(process) => text_result(process.read(params.since, params.lines), false),
+                Err(result) => result,
+            },
+            ProcessAction::Stop => match self.lookup(session_id, params.id.as_deref()) {
+                Ok(process) => text_result(process.stop(params.signal).await, false),
+                Err(result) => result,
+            },
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) -> Vec<String> {
+        self.inner.shutdown().await
+    }
+}
+
+/// Stops every background process of every live registry. Exit paths that
+/// skip destructors (`std::process::exit`) call it first.
+pub async fn shutdown_all() -> Vec<String> {
+    let registries: Vec<Arc<RegistryInner>> = REGISTRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    let mut stopped = Vec::new();
+    for registry in registries {
+        stopped.extend(registry.shutdown().await);
+    }
+    stopped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str) -> Line {
+        Line {
+            stream: Stream::Stdout,
+            text: text.to_string(),
+        }
+    }
+
+    fn texts(view: &View) -> Vec<&str> {
+        view.lines.iter().map(|line| line.text.as_str()).collect()
+    }
+
+    #[test]
+    fn ring_evicts_by_count_and_keeps_absolute_numbers() {
+        let mut ring = OutputRing::new();
+        for number in 0..RING_MAX_LINES + 10 {
+            ring.push(line(&format!("line {number}")));
+        }
+        assert_eq!(ring.lines.len(), RING_MAX_LINES);
+        assert_eq!(ring.first, 10);
+        assert_eq!(ring.end(), (RING_MAX_LINES + 10) as u64);
+        assert_eq!(ring.line(10).unwrap().text, "line 10");
+        assert!(ring.line(9).is_none());
+    }
+
+    #[test]
+    fn ring_evicts_by_bytes() {
+        let mut ring = OutputRing::new();
+        let text = "x".repeat(LINE_MAX_BYTES);
+        for _ in 0..1_000 {
+            ring.push(line(&text));
+        }
+        assert!(ring.bytes <= RING_MAX_BYTES);
+        assert_eq!(ring.lines.len(), RING_MAX_BYTES / LINE_MAX_BYTES);
+    }
+
+    #[test]
+    fn view_reports_dropped_and_skipped_lines() {
+        let mut ring = OutputRing::new();
+        for number in 0..RING_MAX_LINES + 500 {
+            ring.push(line(&format!("{number}")));
+        }
+        let tail = view(&ring, 0, 3, true);
+        assert_eq!(tail.dropped, 500);
+        assert_eq!(texts(&tail), ["4497", "4498", "4499"]);
+        assert_eq!(tail.next, 4500);
+        assert_eq!(tail.skipped, (RING_MAX_LINES - 3) as u64);
+
+        let forward = view(&ring, 600, 2, false);
+        assert_eq!(texts(&forward), ["600", "601"]);
+        assert_eq!(forward.next, 602);
+        assert_eq!(forward.remaining, 4500 - 602);
+
+        let caught_up = view(&ring, 4500, 10, true);
+        assert!(caught_up.lines.is_empty());
+        assert_eq!(caught_up.next, 4500);
+    }
+
+    #[test]
+    fn view_is_byte_bounded() {
+        let mut ring = OutputRing::new();
+        let text = "y".repeat(1_000);
+        for _ in 0..50 {
+            ring.push(line(&text));
+        }
+        let shown = view(&ring, 0, 100, true);
+        assert_eq!(shown.lines.len(), VIEW_MAX_BYTES / 1_001);
+    }
+
+    #[test]
+    fn splitter_handles_split_chunks_and_carriage_returns() {
+        let mut splitter = LineSplitter::default();
+        assert!(splitter.push(b"rea").is_empty());
+        assert_eq!(splitter.push(b"dy\nnext"), vec![b"ready".to_vec()]);
+        assert_eq!(splitter.push(b"\r\n"), vec![b"next".to_vec()]);
+        assert_eq!(splitter.push(b"10%\r50%\r100%\n"), vec![b"100%".to_vec()]);
+        splitter.push(b"tail");
+        assert_eq!(splitter.finish(), vec![b"tail".to_vec()]);
+    }
+
+    #[test]
+    fn splitter_bounds_a_line_without_newline() {
+        let mut splitter = LineSplitter::default();
+        splitter.push(&vec![b'z'; PENDING_MAX_BYTES * 4]);
+        assert_eq!(splitter.pending.len(), PENDING_MAX_BYTES);
+    }
+
+    #[test]
+    fn clean_line_strips_escape_sequences_and_caps_length() {
+        assert_eq!(
+            clean_line(b"\x1b[32m  VITE\x1b[0m ready \x1b]8;;http://x\x07link\x1b]8;;\x1b\\"),
+            "  VITE ready link"
+        );
+        let long = clean_line("é".repeat(LINE_MAX_BYTES).as_bytes());
+        assert!(long.len() <= LINE_MAX_BYTES + '…'.len_utf8());
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn command_preview_is_single_line_and_bounded() {
+        assert_eq!(command_preview("npm  run\n dev"), "npm run dev");
+        assert_eq!(
+            command_preview(&"a".repeat(200)).chars().count(),
+            COMMAND_PREVIEW_CHARS
+        );
+    }
+
+    #[test]
+    fn exit_descriptions_name_the_signal() {
+        assert_eq!(Exit::Code(3).describe(), "exited 3");
+        assert_eq!(Exit::Signal(15).describe(), "killed by SIGTERM");
+    }
+
+    #[test]
+    fn elapsed_is_compact() {
+        assert_eq!(format_elapsed(Duration::from_millis(3_250)), "3.2s");
+        assert_eq!(format_elapsed(Duration::from_secs(125)), "2m05s");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ids_count_up_per_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = ProcessRegistry::new(directory.path().to_path_buf());
+        for expected in ["p1", "p2"] {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            let process = registry.start(command, "exit 0", "session").unwrap();
+            assert_eq!(process.id(), expected);
+        }
+        assert!(registry.find("other-session", "p1").is_err());
+        assert!(registry.find("session", "p1").is_ok());
+    }
+}
