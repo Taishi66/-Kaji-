@@ -59,7 +59,7 @@ async fn assert_cancel_leaves_the_process_running(engine: Option<&str>) {
     let texts = harness.tool_texts().await;
     assert_eq!(texts.len(), 2, "{label}: {texts:#?}");
     assert!(
-        texts[0].contains("interrupted before completing"),
+        texts[0].contains("interrupted before completing; p1 keeps running in the background."),
         "{label}: {}",
         texts[0]
     );
@@ -122,8 +122,12 @@ async fn assert_cancel_interrupts_a_wait_not_the_process(engine: Option<&str>) {
 
     let texts = harness.tool_texts().await;
     assert_eq!(texts.len(), 3, "{label}: {texts:#?}");
+    // The wait's own report, not the bare answer the loop substitutes once
+    // it stops driving a cancelled tool: the cut reached the model in time.
     assert!(
-        texts[1].contains("interrupted before completing"),
+        texts[1].contains(" · wait interrupted")
+            && texts[1]
+                .contains("interrupted before completing; p1 keeps running in the background."),
         "{label}: {}",
         texts[1]
     );
