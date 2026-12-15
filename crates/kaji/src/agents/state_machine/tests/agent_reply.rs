@@ -231,6 +231,78 @@ async fn live_confirmations_allow_deny_and_batch_in_both_engines() -> Result<()>
     Ok(())
 }
 
+/// The reason typed after "No, and tell the model why…" reaches the model with
+/// the declined call's result, and the approval row of the event log keeps it.
+#[tokio::test]
+async fn a_denial_reason_reaches_the_model_in_both_engines() -> Result<()> {
+    use crate::agents::tool_execution::{user_reason_note, DECLINED_RESPONSE};
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let (agent, api, session_id, _root, calculator) = live_approval_agent().await?;
+        api.on("deny with a reason")
+            .calls([("first", ADD, value(1))]);
+        api.on(DECLINED_RESPONSE)
+            .reply("declined without its reason");
+        api.on("the cache already holds it")
+            .reply("reason received");
+        api.on_system("You are the memory curator").reply("[]");
+        let config = SessionConfig {
+            id: session_id.clone(),
+            schedule_id: None,
+            max_turns: Some(3),
+            retry_config: None,
+        };
+        let mut stream = agent
+            .reply(
+                Message::user().with_text("deny with a reason"),
+                config,
+                Some(CancellationToken::new()),
+            )
+            .await?;
+        let id =
+            tokio::time::timeout(Duration::from_secs(10), next_confirmation(&mut stream)).await??;
+        agent
+            .handle_confirmation_with_note(
+                id,
+                PermissionConfirmation {
+                    principal_type: PrincipalType::Tool,
+                    permission: Permission::DenyOnce,
+                },
+                Some(user_reason_note("the cache already holds it")),
+            )
+            .await;
+        let replies = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut replies = Vec::new();
+            while let Some(event) = stream.next().await {
+                if let AgentEvent::Message(message) = event? {
+                    replies.push(message.as_concat_text());
+                }
+            }
+            anyhow::Ok(replies)
+        })
+        .await??;
+        assert_eq!(calculator.total(), 0, "engine={state_machine:?}");
+        assert!(
+            replies.join("").contains("reason received"),
+            "engine={state_machine:?}: the model saw the reason, replies={replies:?}"
+        );
+        let approval = agent
+            .config
+            .session_manager
+            .events_for_session(&session_id)
+            .await?
+            .into_iter()
+            .find(|event| event.kind == "approval")
+            .expect("the denial is journaled");
+        assert!(
+            approval.payload_json.contains("the cache already holds it"),
+            "engine={state_machine:?}: {}",
+            approval.payload_json
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn live_confirmations_cancel_waiting_in_both_engines() -> Result<()> {
     for state_machine in [None, Some("1")] {

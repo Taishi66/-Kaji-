@@ -39,5 +39,7 @@ pub use prompt_manager::PromptManager;
 pub use schedule_tool::ScheduleTool;
 pub use subagent_handler::SUBAGENT_TOOL_REQUEST_TYPE;
 pub use subagent_task_config::TaskConfig;
-pub use tool_execution::{ToolCallContext, DECLINED_RESPONSE, INTERRUPTED_RESPONSE};
+pub use tool_execution::{
+    declined_response, user_reason_note, ToolCallContext, DECLINED_RESPONSE, INTERRUPTED_RESPONSE,
+};
 pub use types::{FrontendTool, RetryConfig, SessionConfig, SuccessCheck};

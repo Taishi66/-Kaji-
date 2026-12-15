@@ -14,11 +14,11 @@ use crate::agents::state_machine::operation::{
     OperationResult, SlashCommand, StateEffect,
 };
 use crate::agents::state_machine::ops_tool_approval::{
-    request_executable, request_sandbox_refusal,
+    request_denial_note, request_executable, request_sandbox_refusal,
 };
 use crate::agents::tool_execution::{
-    interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult, ToolStreamItem,
-    CHAT_MODE_TOOL_SKIPPED_RESPONSE, DECLINED_RESPONSE,
+    declined_response, interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult,
+    ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE,
 };
 use crate::agents::AgentEvent;
 use crate::config::KajiMode;
@@ -939,7 +939,7 @@ impl Operation for ToolExecutionOperation<'_> {
                     .remove(request.id.as_str())
                     .unwrap_or_else(interrupted_tool_result),
                 ToolDisposition::Decline => Ok(CallToolResult::error(vec![ContentBlock::text(
-                    DECLINED_RESPONSE,
+                    declined_response(request_denial_note(request).as_deref()),
                 )])),
                 ToolDisposition::Refuse(refusal) => Err(rmcp::model::ErrorData::new(
                     rmcp::model::ErrorCode::INVALID_REQUEST,

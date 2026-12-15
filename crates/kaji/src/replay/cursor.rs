@@ -107,6 +107,9 @@ pub struct EventCursor {
     /// tourner. Rejouées telles quelles, jamais redemandées à l'utilisateur
     /// (spec S4).
     pub approvals: HashMap<(i64, String), bool>,
+    /// What a recorded denial told the model besides the refusal (the user's
+    /// reason), by `(turn_seq, request_id)`: it is part of the call's result.
+    pub denial_notes: HashMap<(i64, String), String>,
     /// Les décisions des gates de workflow, par nom de stage. Même règle que
     /// les approbations d'outils : servies au rejeu, jamais redemandées. Un
     /// stage n'ouvre sa gate qu'une fois par exécution et une session parente
@@ -247,6 +250,7 @@ impl EventCursor {
             condense_summaries: HashMap::new(),
             tool_pair_summaries: HashMap::new(),
             approvals: HashMap::new(),
+            denial_notes: HashMap::new(),
             gate_decisions: HashMap::new(),
             workflow_artifacts: HashMap::new(),
             workflow_agents: HashMap::new(),
@@ -461,10 +465,11 @@ impl EventCursor {
                     ) else {
                         continue;
                     };
-                    cursor.approvals.insert(
-                        (turn_seq(event, &payload), request_id.to_string()),
-                        permission,
-                    );
+                    let key = (turn_seq(event, &payload), request_id.to_string());
+                    if let Some(note) = payload.get("denial_note").and_then(Value::as_str) {
+                        cursor.denial_notes.insert(key.clone(), note.to_string());
+                    }
+                    cursor.approvals.insert(key, permission);
                 }
                 GATE_DECISION => {
                     let (Some(stage), Some(decision)) = (

@@ -181,6 +181,15 @@ impl ReplaySource {
         self.cursor.condense_turns.contains(&self.turn())
     }
 
+    /// What the recorded denial of `request_id` told the model besides the
+    /// refusal; served so the replayed result is the recorded one.
+    pub fn denial_note(&self, request_id: &str) -> Option<String> {
+        self.cursor
+            .denial_notes
+            .get(&(self.turn(), request_id.to_string()))
+            .cloned()
+    }
+
     /// L'approbation enregistrée pour `request_id`. Absente ⇒ refus : un outil
     /// que le journal ne montre pas approuvé n'a pas tourné à
     /// l'enregistrement. `AllowOnce`/`DenyOnce` plutôt que la permission
@@ -273,6 +282,10 @@ mod tests {
                 ((2, "call-allowed".to_string()), true),
                 ((2, "call-denied".to_string()), false),
             ]),
+            denial_notes: HashMap::from([(
+                (2, "call-denied".to_string()),
+                "The user's reason for declining: use the cache".to_string(),
+            )]),
             gate_decisions: HashMap::new(),
             workflow_artifacts: HashMap::new(),
             workflow_agents: HashMap::new(),
@@ -394,6 +407,11 @@ mod tests {
         let source = open(cursor(), 2);
         assert_eq!(source.approval("call-allowed"), Permission::AllowOnce);
         assert_eq!(source.approval("call-denied"), Permission::DenyOnce);
+        assert_eq!(
+            source.denial_note("call-denied").as_deref(),
+            Some("The user's reason for declining: use the cache")
+        );
+        assert_eq!(source.denial_note("call-allowed"), None);
         assert_eq!(source.approval("call-unknown"), Permission::DenyOnce);
     }
 

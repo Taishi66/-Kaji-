@@ -261,7 +261,16 @@ fn new_agent(session_manager: &Arc<SessionManager>, data_dir: &TempDir, mode: Ka
 /// fois, la mémoire est amorcée pour qu'un `memory_block` soit journalisé.
 /// L'appelant détient déjà le verrou d'environnement.
 async fn record_fixture(probe: &ProbeFixture) -> Result<Fixture> {
-    let mode = KajiMode::Auto;
+    record_fixture_with(probe, KajiMode::Auto, None).await
+}
+
+/// `record_fixture` in `mode`; each approval the turn asks for is denied with
+/// `denial_note` when one is given.
+async fn record_fixture_with(
+    probe: &ProbeFixture,
+    mode: KajiMode,
+    denial_note: Option<String>,
+) -> Result<Fixture> {
     let mut seed = SessionMemory::load("seeding-session");
     seed.remember(MEMORY_FACT, &["dashboard"], None);
     drop(seed);
@@ -295,16 +304,39 @@ async fn record_fixture(probe: &ProbeFixture) -> Result<Fixture> {
         )
         .await?;
 
-    drain(
-        agent
-            .reply(
-                Message::user().with_text(RECORDED_QUERY),
-                session_config(&session.id),
-                None,
-            )
-            .await?,
-    )
-    .await?;
+    let mut stream = agent
+        .reply(
+            Message::user().with_text(RECORDED_QUERY),
+            session_config(&session.id),
+            None,
+        )
+        .await?;
+    while let Some(event) = stream.next().await {
+        let AgentEvent::Message(message) = event? else {
+            continue;
+        };
+        for content in &message.content {
+            if let MessageContent::ActionRequired(action) = content {
+                if let kaji::conversation::message::ActionRequiredData::ToolConfirmation {
+                    id,
+                    ..
+                } = &action.data
+                {
+                    agent
+                        .handle_confirmation_with_note(
+                            id.clone(),
+                            PermissionConfirmation {
+                                principal_type: PrincipalType::Tool,
+                                permission: Permission::DenyOnce,
+                            },
+                            denial_note.clone(),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+    drop(stream);
 
     let events = session_manager.session_events(&session.id).await?;
     Ok(Fixture {
@@ -578,6 +610,49 @@ async fn assert_approval_is_replayed_from_the_log(state_machine: Option<&str>) -
         "{label}: the approved tool's logged result is served: {replayed}"
     );
     Ok(())
+}
+
+/// A denial recorded with the user's reason is replayed with it: the replayed
+/// call's result is the one the model read, reason included.
+async fn assert_denial_reason_is_replayed_from_the_log(state_machine: Option<&str>) -> Result<()> {
+    let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
+    let memory_dir = tempfile::tempdir()?;
+    let _guard = env(state_machine, &memory_dir);
+
+    let probe = ProbeFixture::new().await;
+    let fixture = record_fixture_with(
+        &probe,
+        KajiMode::Approve,
+        Some(kaji::agents::user_reason_note("the probe is flaky")),
+    )
+    .await?;
+    let turn = fixture.first_turn();
+
+    let cursor = Arc::new(EventCursor::load(&fixture.session_manager, &fixture.session_id).await?);
+    let (agent, session_id, position, _) =
+        replay_agent(&fixture, &probe, cursor, LENIENT, KajiMode::Approve).await?;
+    position.begin_turn(turn);
+    let replayed = replay_turn(&agent, &session_id, &fixture).await?;
+
+    assert!(
+        replayed.contains("the probe is flaky"),
+        "{label}: the replayed denial carries the recorded reason: {replayed}"
+    );
+    assert!(
+        !replayed.contains(PROBE_PAYLOAD),
+        "{label}: the denied tool did not run: {replayed}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn denial_reason_is_replayed_from_the_log_on_the_legacy_loop() -> Result<()> {
+    assert_denial_reason_is_replayed_from_the_log(None).await
+}
+
+#[tokio::test]
+async fn denial_reason_is_replayed_from_the_log_on_the_state_machine_loop() -> Result<()> {
+    assert_denial_reason_is_replayed_from_the_log(Some("1")).await
 }
 
 #[tokio::test]

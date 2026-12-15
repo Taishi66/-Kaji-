@@ -10,6 +10,10 @@ use crate::replay::source::ReplaySource;
 pub struct ToolConfirmationRouter {
     pending: Mutex<HashMap<String, oneshot::Sender<PermissionConfirmation>>>,
     replay: std::sync::Mutex<Option<ReplaySource>>,
+    /// What the denial of a call tells the model besides the refusal itself:
+    /// the user's reason, or why no one could be asked. Taken by the loop
+    /// that writes the call's result.
+    denial_notes: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl ToolConfirmationRouter {
@@ -17,6 +21,7 @@ impl ToolConfirmationRouter {
         Self {
             pending: Mutex::new(HashMap::new()),
             replay: std::sync::Mutex::new(None),
+            denial_notes: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -28,7 +33,14 @@ impl ToolConfirmationRouter {
     }
 
     fn replayed_confirmation(&self, request_id: &str) -> Option<PermissionConfirmation> {
-        let permission = self.replay.lock().unwrap().as_ref()?.approval(request_id);
+        let (permission, note) = {
+            let replay = self.replay.lock().unwrap();
+            let replay = replay.as_ref()?;
+            (replay.approval(request_id), replay.denial_note(request_id))
+        };
+        if let Some(note) = note {
+            self.set_denial_note(request_id, note);
+        }
         Some(PermissionConfirmation {
             principal_type: PrincipalType::Tool,
             permission,
@@ -45,6 +57,17 @@ impl ToolConfirmationRouter {
         pending.retain(|_, sender| !sender.is_closed());
         pending.insert(request_id, tx);
         rx
+    }
+
+    pub fn set_denial_note(&self, request_id: &str, note: String) {
+        self.denial_notes
+            .lock()
+            .unwrap()
+            .insert(request_id.to_string(), note);
+    }
+
+    pub fn take_denial_note(&self, request_id: &str) -> Option<String> {
+        self.denial_notes.lock().unwrap().remove(request_id)
     }
 
     pub async fn deliver(&self, request_id: String, confirmation: PermissionConfirmation) -> bool {

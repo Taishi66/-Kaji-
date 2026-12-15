@@ -1605,6 +1605,7 @@ mod tests {
                 })
                 .collect(),
             approvals: std::collections::HashMap::new(),
+            denial_notes: std::collections::HashMap::new(),
             gate_decisions: std::collections::HashMap::new(),
             workflow_artifacts: std::collections::HashMap::new(),
             workflow_agents: std::collections::HashMap::new(),

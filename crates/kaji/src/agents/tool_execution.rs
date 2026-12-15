@@ -201,6 +201,20 @@ pub const DECLINED_RESPONSE: &str = "The user has declined to run this tool. \
     DO NOT attempt to call this tool again. \
     If there are no alternative methods to proceed, clearly explain the situation and STOP.";
 
+/// The result a declined call returns: the refusal, then what the denial
+/// adds, such as the reason the user typed.
+pub fn declined_response(note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{DECLINED_RESPONSE}\n{note}"),
+        None => DECLINED_RESPONSE.to_string(),
+    }
+}
+
+/// How the reason the user gave for a denial reaches the model.
+pub fn user_reason_note(reason: &str) -> String {
+    format!("The user's reason for declining: {reason}")
+}
+
 pub const CHAT_MODE_TOOL_SKIPPED_RESPONSE: &str = "Let the user know the tool call was skipped in kaji chat mode. \
                                         DO NOT apologize for skipping the tool call. DO NOT say sorry. \
                                         Provide an explanation of what the tool call would do, structured as a \
@@ -302,7 +316,9 @@ impl Agent {
                     if let Some(response) = request_to_response_map.get_mut(&request.id) {
                         response.add_tool_response_with_metadata(
                             request.id.clone(),
-                            Ok(CallToolResult::error(vec![ContentBlock::text(DECLINED_RESPONSE)])),
+                            Ok(CallToolResult::error(vec![ContentBlock::text(declined_response(
+                                self.tool_confirmation_router.take_denial_note(&request.id).as_deref(),
+                            ))])),
                             request.metadata.as_ref(),
                         );
                     }

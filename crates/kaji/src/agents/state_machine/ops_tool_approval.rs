@@ -26,6 +26,9 @@ use tokio::sync::Mutex;
 pub const TOOL_EXECUTABLE_KEY: &str = "kaji.executable";
 /// The workspace sandbox's refusal of a request, returned as its result.
 pub const TOOL_SANDBOX_REFUSAL_KEY: &str = "kaji.sandbox_refusal";
+/// What a denial tells the model besides the refusal, such as the user's
+/// reason; returned with the declined call's result.
+pub const TOOL_DENIAL_NOTE_KEY: &str = "kaji.denial_note";
 
 pub struct ToolApprovalOperation<'a> {
     kaji_mode: &'a Mutex<KajiMode>,
@@ -206,7 +209,12 @@ impl Operation for ToolApprovalOperation<'_> {
                 effects.push(action_required.into());
 
                 let mut live_answer = None;
+                let mut denial_note = None;
                 if let Some(answer) = replayed_answer {
+                    denial_note = self
+                        .replay_source
+                        .as_ref()
+                        .and_then(|replay| replay.denial_note(&request.id));
                     effects.push(emit.message(answer).await.into());
                 } else if let Some(confirmation_rx) = confirmation_rx {
                     let confirmation = tokio::select! {
@@ -217,6 +225,9 @@ impl Operation for ToolApprovalOperation<'_> {
                         ))?,
                     };
                     live_answer = Some(confirmation.permission.clone());
+                    denial_note = self
+                        .confirmation_router
+                        .and_then(|router| router.take_denial_note(&request.id));
                     let answer = Message::user()
                         .with_content(MessageContent::action_required_tool_confirmation_response(
                             request.id.clone(),
@@ -224,6 +235,13 @@ impl Operation for ToolApprovalOperation<'_> {
                         ))
                         .with_visibility(false, false);
                     effects.push(emit.message(answer).await.into());
+                }
+
+                if let Some(note) = denial_note {
+                    effects.push(StateEffect::PatchToolRequestMeta {
+                        tool_call_id: request.id.clone(),
+                        patch: serde_json::json!({ TOOL_DENIAL_NOTE_KEY: note }),
+                    });
                 }
 
                 if let (Some(finding_id), Some(permission)) = (
@@ -368,6 +386,15 @@ pub fn request_sandbox_refusal(request: &ToolRequest) -> Option<String> {
         .tool_meta
         .as_ref()
         .and_then(|meta| meta.get(TOOL_SANDBOX_REFUSAL_KEY))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+}
+
+pub fn request_denial_note(request: &ToolRequest) -> Option<String> {
+    request
+        .tool_meta
+        .as_ref()
+        .and_then(|meta| meta.get(TOOL_DENIAL_NOTE_KEY))
         .and_then(|value| value.as_str())
         .map(str::to_string)
 }

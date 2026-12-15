@@ -2338,7 +2338,25 @@ impl Agent {
         request_id: String,
         confirmation: PermissionConfirmation,
     ) {
-        self.log_approval_event(&request_id, &confirmation).await;
+        self.handle_confirmation_with_note(request_id, confirmation, None)
+            .await
+    }
+
+    /// A confirmation whose denial carries `note` to the model as part of the
+    /// call's result, in both loops and in a replay of the session.
+    pub async fn handle_confirmation_with_note(
+        &self,
+        request_id: String,
+        confirmation: PermissionConfirmation,
+        note: Option<String>,
+    ) {
+        let note = note.filter(|_| !confirmation.permission.allows_execution());
+        self.log_approval_event(&request_id, &confirmation, note.as_deref())
+            .await;
+        if let Some(note) = note {
+            self.tool_confirmation_router
+                .set_denial_note(&request_id, note);
+        }
 
         let provider = self.provider.lock().await.clone();
         if let Some(provider) = provider.as_ref() {
@@ -2365,7 +2383,12 @@ impl Agent {
     /// omitted: it isn't resolvable from `PermissionConfirmation` or
     /// `ToolConfirmationRouter` at this layer without plumbing it in from
     /// `tool_execution.rs`, out of scope here. Never fails the confirmation.
-    async fn log_approval_event(&self, request_id: &str, confirmation: &PermissionConfirmation) {
+    async fn log_approval_event(
+        &self,
+        request_id: &str,
+        confirmation: &PermissionConfirmation,
+        denial_note: Option<&str>,
+    ) {
         if self.is_replay() {
             return;
         }
@@ -2390,11 +2413,14 @@ impl Agent {
             );
             return;
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "request_id": request_id,
             "permission": confirmation.permission,
-        })
-        .to_string();
+        });
+        if let Some(note) = denial_note {
+            payload["denial_note"] = serde_json::Value::String(note.to_string());
+        }
+        let payload = payload.to_string();
         if let Err(error) = self
             .config
             .session_manager
