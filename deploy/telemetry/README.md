@@ -19,10 +19,15 @@ an endpoint is set.
 ```bash
 export OTEL_EXPORTER_OTLP_ENDPOINT=https://kaji-otel.apps.example.internal   # local trial: http://localhost:4318
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export KAJI_TELEMETRY_TEAM=platform-team    # or `kaji_telemetry_team: platform-team` in config.yaml
+export KAJI_TELEMETRY_TEAM=platform-team    # or `KAJI_TELEMETRY_TEAM: platform-team` in config.yaml or the team file
 ```
 
 - The endpoint can also be saved with `kaji configure`, row **Telemetry**.
+- An administrator can set `otel_exporter_otlp_endpoint` and
+  `KAJI_TELEMETRY_TEAM` for every developer in the team file
+  ([docs/team-setup.md](../../docs/team-setup.md)); a locked value wins over
+  these variables. `kaji configure --check` prints the endpoint and team kaji
+  will actually use.
 - Leave `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` unset: content
   capture only affects traces and logs, and this kit discards both.
 - `OTEL_SDK_DISABLED=true` turns every export off.

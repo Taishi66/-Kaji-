@@ -48,6 +48,7 @@ pub fn clear_otel_env(overrides: &[(&'static str, &'static str)]) -> OtelTestGua
         "OTEL_SDK_DISABLED",
         "OTEL_SERVICE_NAME",
         "OTEL_TRACES_EXPORTER",
+        "KAJI_TELEMETRY_TEAM",
     ];
     for &(k, _) in overrides {
         if !keys.contains(&k) {

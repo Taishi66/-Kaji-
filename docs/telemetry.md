@@ -21,7 +21,9 @@ Build: the `otel` cargo feature (enabled in the default kaji-cli build).
 | `OTEL_LOG_LEVEL` | Minimum log level for exported logs (after `RUST_LOG`). |
 
 The config keys `otel_exporter_otlp_endpoint` and `otel_exporter_otlp_timeout`
-are used when the matching environment variable is unset.
+are used when the matching environment variable is unset; a value the team
+file locks wins over the variable (see
+[Where each setting comes from](#team-metrics)).
 
 ### The content switch
 
@@ -127,11 +129,22 @@ Sessions: one per agent instance, so subagents and scheduled runs count.
 Active sessions are `opened - closed`; a process killed with `SIGKILL` never
 reports its close.
 
-**Team label.** Set `KAJI_TELEMETRY_TEAM` or the config key
-`kaji_telemetry_team` (trimmed, at most 64 characters) to add `kaji.team` to
-every point. It is a metric label rather than a resource attribute such as
-`service.namespace` so that it survives the collector's resource filtering and
-reaches Prometheus as `kaji_team`.
+**Team label.** Set `KAJI_TELEMETRY_TEAM` (team file, config file or
+environment; 1 to 64 letters, digits, `-`, `_` and `.`) to add `kaji.team` to
+every point. It is a metric label as well as a resource attribute (see
+[Identity attributes](#identity-attributes)), so that it survives the
+collector's resource filtering and reaches Prometheus as `kaji_team`. A value
+outside these rules is not exported, and `kaji configure --check` warns about
+it.
+
+**Where each setting comes from.** For the collector endpoint
+(`otel_exporter_otlp_endpoint`), its timeout (`otel_exporter_otlp_timeout`), the
+content switch (`otel_instrumentation_genai_capture_message_content`) and the
+team label (`KAJI_TELEMETRY_TEAM`), kaji takes a value locked by the team file
+first, then the environment variable (the key in upper case), then the config
+files, team defaults included. The exporter, the metric labels, the settings
+hub and `kaji configure --check` read them the same way: a locked value wins
+over the environment everywhere.
 
 **Guarantees, and how they are checked.**
 
@@ -187,8 +200,8 @@ Every signal carries these resource attributes:
 
 These are pseudonyms, not anonymisation: anyone who can guess a login or a path
 can recompute its hash. Add team or environment labels with
-`OTEL_RESOURCE_ATTRIBUTES`, or set `KAJI_TEAM_LABEL` (team file, config file
-or environment; letters, digits, `-`, `_` and `.` only): kaji adds it as
+`OTEL_RESOURCE_ATTRIBUTES`, or set `KAJI_TELEMETRY_TEAM` (team file, config
+file or environment; see [Team label](#team-metrics)): kaji adds it as
 `kaji.team=<label>`, replacing any `kaji.team` already in
 `OTEL_RESOURCE_ATTRIBUTES`.
 

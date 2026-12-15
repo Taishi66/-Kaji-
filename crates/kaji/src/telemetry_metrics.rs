@@ -180,11 +180,6 @@ pub const LABEL_ALLOWLIST: &[&str] = &[
     COST_SOURCE,
 ];
 
-/// Config key (environment variable `KAJI_TELEMETRY_TEAM`) naming the team
-/// whose metrics these are, exported as the `kaji.team` label.
-pub const TEAM_CONFIG_KEY: &str = "kaji_telemetry_team";
-const TEAM_MAX_CHARS: usize = 64;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentLoop {
     Legacy,
@@ -218,15 +213,9 @@ fn identity() -> &'static Identity {
 }
 
 fn configured_team() -> Option<String> {
-    let value = crate::config::Config::global()
-        .get_param::<serde_json::Value>(TEAM_CONFIG_KEY)
-        .ok()?;
-    let team = match value {
-        serde_json::Value::String(team) => team,
-        other => other.to_string(),
-    };
-    let team: String = team.trim().chars().take(TEAM_MAX_CHARS).collect();
-    (!team.is_empty()).then_some(team)
+    crate::telemetry_policy::TelemetrySettings::current(crate::config::Config::global())
+        .team
+        .map(|team| team.value)
 }
 
 struct Labels(Vec<(&'static str, String)>);

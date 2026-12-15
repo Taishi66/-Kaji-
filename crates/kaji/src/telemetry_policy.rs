@@ -18,48 +18,177 @@ pub fn capture_message_content() -> bool {
 /// The config key holding the content switch when the variable is absent.
 pub const CAPTURE_MESSAGE_CONTENT_KEY: &str = "otel_instrumentation_genai_capture_message_content";
 pub const OTLP_ENDPOINT_KEY: &str = "otel_exporter_otlp_endpoint";
-const OTLP_ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+pub const OTLP_TIMEOUT_KEY: &str = "otel_exporter_otlp_timeout";
 const RESOURCE_ATTRIBUTES_ENV: &str = "OTEL_RESOURCE_ATTRIBUTES";
 pub const TEAM_RESOURCE_ATTRIBUTE: &str = "kaji.team";
 
-/// Makes the saved telemetry settings visible to the exporter, which reads
-/// the environment: the content switch, a locked collector endpoint and the
-/// team label. Every entry point (CLI, ACP server) calls it before telemetry
-/// starts. A variable already set wins, except over a value the team file locks.
-pub fn apply_config(config: &crate::config::Config) {
-    let set = |name: &str, value: &str| std::env::set_var(name, value);
-    let locked_capture = match config.locked_value(CAPTURE_MESSAGE_CONTENT_KEY) {
-        Some(serde_yaml::Value::Bool(capture)) => Some(capture.to_string()),
-        _ => config.locked_string(CAPTURE_MESSAGE_CONTENT_KEY),
-    };
-    match locked_capture {
-        Some(locked) => set(CAPTURE_MESSAGE_CONTENT_ENV, &locked),
-        None if std::env::var_os(CAPTURE_MESSAGE_CONTENT_ENV).is_none()
-            && config
-                .get_param_from_files::<bool>(CAPTURE_MESSAGE_CONTENT_KEY)
-                .unwrap_or(false) =>
-        {
-            set(CAPTURE_MESSAGE_CONTENT_ENV, "true")
-        }
-        None => {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingSource {
+    Locked,
+    Environment,
+    Config,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sourced<T> {
+    pub value: T,
+    pub source: SettingSource,
+}
+
+/// The telemetry settings as the exporter applies them. Each one is the
+/// value the team file locks, else its environment variable (the key in upper
+/// case), else the config files. The settings hub, `kaji configure --check`,
+/// the metric labels and [`apply_config`] all read them here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetrySettings {
+    pub endpoint: Option<Sourced<String>>,
+    pub timeout: Option<Sourced<String>>,
+    pub capture: Sourced<bool>,
+    pub team: Option<Sourced<String>>,
+    /// A team label that is set but breaks [`crate::config::team::TEAM_LABEL_RULE`],
+    /// so it is not exported.
+    pub rejected_team: Option<String>,
+}
+
+fn scalar_text(value: serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(text) => Some(text),
+        serde_yaml::Value::Bool(flag) => Some(flag.to_string()),
+        serde_yaml::Value::Number(number) => Some(number.to_string()),
+        _ => None,
     }
-    if let Some(endpoint) = config.locked_string(OTLP_ENDPOINT_KEY) {
-        set(OTLP_ENDPOINT_ENV, &endpoint);
+}
+
+fn non_empty(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn text_setting(
+    config: &crate::config::Config,
+    env: &dyn Fn(&str) -> Option<String>,
+    key: &str,
+) -> Option<Sourced<String>> {
+    let sourced = |value, source| Sourced { value, source };
+    if let Some(locked) = config.locked_string(key).and_then(non_empty) {
+        return Some(sourced(locked, SettingSource::Locked));
     }
-    let label = config
-        .get_param::<String>(crate::config::team::TEAM_LABEL_KEY)
+    if let Some(value) = env(&key.to_uppercase()).and_then(non_empty) {
+        return Some(sourced(value, SettingSource::Environment));
+    }
+    config
+        .get_param_from_files::<serde_yaml::Value>(key)
         .ok()
-        .filter(|label| {
-            !label.is_empty()
-                && label
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        });
-    if let Some(label) = label {
-        let existing = std::env::var(RESOURCE_ATTRIBUTES_ENV).unwrap_or_default();
-        set(
+        .and_then(scalar_text)
+        .and_then(non_empty)
+        .map(|value| sourced(value, SettingSource::Config))
+}
+
+impl TelemetrySettings {
+    pub fn resolve(
+        config: &crate::config::Config,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> TelemetrySettings {
+        let capture = match config.locked_string(CAPTURE_MESSAGE_CONTENT_KEY) {
+            Some(locked) => Sourced {
+                value: capture_enabled_by(locked.trim()),
+                source: SettingSource::Locked,
+            },
+            None => match env(CAPTURE_MESSAGE_CONTENT_ENV) {
+                Some(value) => Sourced {
+                    value: capture_enabled_by(&value),
+                    source: SettingSource::Environment,
+                },
+                None => Sourced {
+                    value: config
+                        .get_param_from_files::<bool>(CAPTURE_MESSAGE_CONTENT_KEY)
+                        .unwrap_or(false),
+                    source: SettingSource::Config,
+                },
+            },
+        };
+        let (team, rejected_team) =
+            match text_setting(config, env, crate::config::team::TEAM_LABEL_KEY) {
+                Some(team) if crate::config::team::is_team_label(&team.value) => (Some(team), None),
+                Some(team) => (None, Some(team.value)),
+                None => (None, None),
+            };
+        TelemetrySettings {
+            endpoint: text_setting(config, env, OTLP_ENDPOINT_KEY),
+            timeout: text_setting(config, env, OTLP_TIMEOUT_KEY),
+            capture,
+            team,
+            rejected_team,
+        }
+    }
+
+    /// The settings for the environment this process started with.
+    pub fn current(config: &crate::config::Config) -> TelemetrySettings {
+        Self::resolve(config, &startup_env)
+    }
+}
+
+/// Variables [`apply_config`] wrote: the value each had before, and the
+/// value written.
+static WRITTEN: std::sync::Mutex<std::collections::BTreeMap<String, (Option<String>, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn value_before_kaji(
+    written: &std::collections::BTreeMap<String, (Option<String>, String)>,
+    name: &str,
+) -> Option<String> {
+    let current = std::env::var(name).ok();
+    match written.get(name) {
+        Some((before, wrote)) if current.as_deref() == Some(wrote) => before.clone(),
+        _ => current,
+    }
+}
+
+/// The value of `name` as the user set it: what [`apply_config`] wrote into
+/// the environment for the exporter does not count as the environment.
+pub fn startup_env(name: &str) -> Option<String> {
+    value_before_kaji(&WRITTEN.lock().unwrap(), name)
+}
+
+fn write_env(name: &str, value: &str) {
+    let mut written = WRITTEN.lock().unwrap();
+    let before = value_before_kaji(&written, name);
+    std::env::set_var(name, value);
+    written.insert(name.to_string(), (before, value.to_string()));
+}
+
+/// Hands the effective telemetry settings to the exporter, which reads the
+/// environment: collector endpoint and timeout, content switch and team label.
+/// Every entry point (CLI, ACP server, OTLP setup) calls it before telemetry
+/// starts; calling it again changes nothing.
+pub fn apply_config(config: &crate::config::Config) {
+    let settings = TelemetrySettings::current(config);
+    for (setting, key) in [
+        (&settings.endpoint, OTLP_ENDPOINT_KEY),
+        (&settings.timeout, OTLP_TIMEOUT_KEY),
+    ] {
+        if let Some(setting) = setting.as_ref() {
+            if setting.source != SettingSource::Environment {
+                write_env(&key.to_uppercase(), &setting.value);
+            }
+        }
+    }
+    match settings.capture {
+        Sourced {
+            value,
+            source: SettingSource::Locked,
+        } => write_env(CAPTURE_MESSAGE_CONTENT_ENV, &value.to_string()),
+        Sourced {
+            value: true,
+            source: SettingSource::Config,
+        } => write_env(CAPTURE_MESSAGE_CONTENT_ENV, "true"),
+        _ => {}
+    }
+    if let Some(team) = &settings.team {
+        let existing = startup_env(RESOURCE_ATTRIBUTES_ENV).unwrap_or_default();
+        write_env(
             RESOURCE_ATTRIBUTES_ENV,
-            &with_team_attribute(&existing, &label),
+            &with_team_attribute(&existing, &team.value),
         );
     }
 }

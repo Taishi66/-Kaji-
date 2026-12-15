@@ -25,7 +25,7 @@ defaults:
   KAJI_MODE: smart_approve
   KAJI_RECOMMENDED_MODELS: [team-model, team-fast]
   otel_instrumentation_genai_capture_message_content: false
-  KAJI_TEAM_LABEL: platform
+  KAJI_TELEMETRY_TEAM: platform
 ";
 
 fn team(content: &str) -> Result<TeamConfig, kaji::config::team::TeamConfigError> {
@@ -132,7 +132,7 @@ fn values_are_checked_like_the_settings_hub() {
         "defaults:\n  KAJI_SHELL_SANDBOX: on\n",
         "defaults:\n  otel_exporter_otlp_endpoint: collector:4318\n",
         "defaults:\n  KAJI_CA_CERT_PATH: relative/ca.pem\n",
-        "defaults:\n  KAJI_TEAM_LABEL: 'a,b=c'\n",
+        "defaults:\n  KAJI_TELEMETRY_TEAM: 'a,b=c'\n",
     ] {
         assert!(
             matches!(problem(content), TeamProblem::InvalidValue { .. }),

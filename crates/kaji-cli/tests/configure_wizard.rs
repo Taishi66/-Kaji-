@@ -372,6 +372,7 @@ fn hub_fixture() -> HubStatus {
             capture: false,
             capture_from_env: false,
             disabled_by_env: false,
+            team: None,
         },
         network: NetworkStatus {
             ca_cert: None,

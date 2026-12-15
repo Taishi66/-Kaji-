@@ -16,7 +16,9 @@ use serde_yaml::{Mapping, Value};
 pub const TEAM_CONFIG_ENV: &str = "KAJI_TEAM_CONFIG";
 pub const TEAM_FILE_NAME: &str = "team.yaml";
 pub const NEVER_ALLOW_KEY: &str = "never_allow";
-pub const TEAM_LABEL_KEY: &str = "KAJI_TEAM_LABEL";
+pub const TEAM_LABEL_KEY: &str = "KAJI_TELEMETRY_TEAM";
+pub const TEAM_LABEL_RULE: &str = "use 1 to 64 letters, digits, '-', '_' or '.'";
+const TEAM_LABEL_MAX_CHARS: usize = 64;
 pub const RECOMMENDED_MODELS_KEY: &str = "KAJI_RECOMMENDED_MODELS";
 pub const SHELL_SANDBOX_KEY: &str = "KAJI_SHELL_SANDBOX";
 
@@ -372,6 +374,15 @@ fn text(value: &Value) -> Result<String, String> {
     }
 }
 
+/// A team label is a metric label value: short, and free of the separators
+/// of `OTEL_RESOURCE_ATTRIBUTES`.
+pub fn is_team_label(label: &str) -> bool {
+    (1..=TEAM_LABEL_MAX_CHARS).contains(&label.chars().count())
+        && label
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
 /// Checks one value against its key's rules and returns it as written to
 /// the config. Shared by the team file and `kaji configure set`.
 pub fn validate_setting(key: &str, value: &Value) -> Result<Value, String> {
@@ -439,13 +450,10 @@ pub fn validate_setting(key: &str, value: &Value) -> Result<Value, String> {
         }
         SettingKind::Label => {
             let label = text(value)?;
-            if label
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-            {
+            if is_team_label(&label) {
                 Ok(Value::String(label))
             } else {
-                Err("use letters, digits, '-', '_' or '.' only".to_string())
+                Err(TEAM_LABEL_RULE.to_string())
             }
         }
         SettingKind::Connectors => validate_connectors(value),

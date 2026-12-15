@@ -106,7 +106,7 @@ defaults:
   KAJI_MODEL: <DEFAULT_MODEL_ID>
   KAJI_RECOMMENDED_MODELS: [<DEFAULT_MODEL_ID>, <FAST_MODEL_ID>]
   KAJI_MODE: smart_approve               # auto, approve, smart_approve or chat
-  KAJI_TEAM_LABEL: <TEAM_LABEL>          # letters, digits, - _ . only
+  KAJI_TELEMETRY_TEAM: <TEAM_LABEL>      # 1 to 64 letters, digits, - _ . only
   extensions:
     computercontroller:
       enabled: false
@@ -153,7 +153,7 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `otel_exporter_otlp_endpoint` | `http://` or `https://` address of an OTLP/HTTP collector |
 | `otel_exporter_otlp_timeout` | milliseconds |
 | `otel_instrumentation_genai_capture_message_content` | `true` or `false` (default `false`: no prompt, reply or tool argument is exported) |
-| `KAJI_TEAM_LABEL` | label added to telemetry as the resource attribute `kaji.team` |
+| `KAJI_TELEMETRY_TEAM` | 1 to 64 letters, digits, `-`, `_` or `.`; added to every exported metric as the label `kaji.team` and to traces and logs as the resource attribute `kaji.team` |
 | `extensions` | per extension: `enabled: true/false`, or a full extension entry without secrets |
 
 The workspace sandbox needs `/usr/bin/bwrap` (bubblewrap) on Linux and

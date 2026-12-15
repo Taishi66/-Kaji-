@@ -506,13 +506,29 @@ async fn sandbox_item() -> CheckItem {
 }
 
 pub fn telemetry_item(config: &Config) -> CheckItem {
-    let env = |name: &str| std::env::var(name).ok();
-    let status = settings::telemetry_status(config, &env);
-    let content = if status.capture {
-        "content exported"
-    } else {
-        "no content"
+    let status = settings::telemetry_status(config, &kaji::telemetry_policy::startup_env);
+    let content = match (&status.team, status.capture) {
+        (Some(team), true) => format!("content exported, team {team}"),
+        (Some(team), false) => format!("no content, team {team}"),
+        (None, true) => "content exported".to_string(),
+        (None, false) => "no content".to_string(),
     };
+    if let Some(rejected) = kaji::telemetry_policy::TelemetrySettings::current(config).rejected_team
+    {
+        return CheckItem::new(
+            "telemetry",
+            "Telemetry",
+            Status::Warn,
+            format!(
+                "team label {rejected:?} is not exported: {}",
+                kaji::config::team::TEAM_LABEL_RULE
+            ),
+        )
+        .fix(format!(
+            "kaji configure set {} <label>",
+            kaji::config::team::TEAM_LABEL_KEY
+        ));
+    }
     match &status.endpoint {
         _ if status.disabled_by_env => CheckItem::new(
             "telemetry",

@@ -40,7 +40,7 @@ defaults:
   connectors:
     gitlab:
       url: https://gitlab.example.test
-  KAJI_TEAM_LABEL: platform
+  KAJI_TELEMETRY_TEAM: platform
 ";
 
 fn team() -> TeamConfig {
@@ -285,6 +285,7 @@ fn hub_fixture() -> HubStatus {
             capture: false,
             capture_from_env: false,
             disabled_by_env: false,
+            team: None,
         },
         network: NetworkStatus {
             ca_cert: None,

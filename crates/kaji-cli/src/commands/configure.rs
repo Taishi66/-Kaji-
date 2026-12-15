@@ -607,7 +607,7 @@ async fn hub_status(config: &Config) -> settings::HubStatus {
         mode: config.get_kaji_mode().unwrap_or_default(),
         mode_saved: saved_mode.is_some(),
         connectors: connector_counts(config),
-        telemetry: settings::telemetry_status(config, &env),
+        telemetry: settings::telemetry_status(config, &kaji::telemetry_policy::startup_env),
         network: settings::network_status(config, &env),
         extensions_enabled: extensions.iter().filter(|entry| entry.enabled).count(),
         extensions_total: extensions.len(),
@@ -715,10 +715,9 @@ async fn connectors_dialog() -> anyhow::Result<()> {
 
 fn telemetry_settings_dialog() -> anyhow::Result<()> {
     let config = Config::global();
-    let env = |name: &str| std::env::var(name).ok();
     loop {
         let (_, columns) = terminal_size();
-        let status = settings::telemetry_status(config, &env);
+        let status = settings::telemetry_status(config, &kaji::telemetry_policy::startup_env);
         match pick(&settings::telemetry_screen(&status, columns))? {
             TelemetryChoice::Endpoint => {
                 if status.endpoint_from_env {

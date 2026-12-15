@@ -83,7 +83,7 @@ defaults:
   KAJI_MODEL: fixture-model
   KAJI_MODE: smart_approve
   KAJI_SHELL_SANDBOX: 'off'
-  KAJI_TEAM_LABEL: platform
+  KAJI_TELEMETRY_TEAM: platform
   connectors:
     gitlab:
       url: http://127.0.0.1:{port}
@@ -438,7 +438,7 @@ fn print_effective_names_where_each_value_comes_from() {
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let output = machine
         .command(&["configure", "--print-effective"])
-        .env("KAJI_TEAM_LABEL", "from-env")
+        .env("KAJI_TELEMETRY_TEAM", "from-env")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
@@ -458,8 +458,8 @@ fn print_effective_names_where_each_value_comes_from() {
     );
     assert_eq!(line("KAJI_MODE"), "KAJI_MODE auto user");
     assert_eq!(
-        line("KAJI_TEAM_LABEL"),
-        "KAJI_TEAM_LABEL from-env environment"
+        line("KAJI_TELEMETRY_TEAM"),
+        "KAJI_TELEMETRY_TEAM from-env environment"
     );
     assert_eq!(line("OPENAI_API_KEY"), "OPENAI_API_KEY not set -");
 }

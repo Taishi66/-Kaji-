@@ -262,20 +262,6 @@ pub fn signal_exporter(signal: &str) -> Option<ExporterType> {
     }
 }
 
-/// Promotes kaji config-file OTel settings to env vars before exporter build.
-pub fn promote_config_to_env(config: &crate::config::Config) {
-    if env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_err() {
-        if let Ok(endpoint) = config.get_param::<String>("otel_exporter_otlp_endpoint") {
-            env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint);
-        }
-    }
-    if env::var("OTEL_EXPORTER_OTLP_TIMEOUT").is_err() {
-        if let Ok(timeout) = config.get_param::<u64>("otel_exporter_otlp_timeout") {
-            env::set_var("OTEL_EXPORTER_OTLP_TIMEOUT", timeout.to_string());
-        }
-    }
-}
-
 /// Random per process. A collector needs it to tell apart the cumulative
 /// series of two kaji processes that carry the same labels; it is never a
 /// metric label and carries no session or user information.
@@ -328,7 +314,7 @@ fn create_resource() -> Resource {
 pub fn init_otlp_layers(
     config: &crate::config::Config,
 ) -> Vec<Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>> {
-    promote_config_to_env(config);
+    crate::telemetry_policy::apply_config(config);
 
     let mut layers: Vec<
         Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
@@ -1040,7 +1026,7 @@ mod tests {
         None, None;
         "no config leaves env unset"
     )]
-    fn test_promote_config_to_env(
+    fn saved_otlp_settings_reach_the_exporter_environment(
         env_overrides: &[(&'static str, &'static str)],
         cfg: &[(&str, &str)],
         expect_endpoint: Option<&str>,
@@ -1049,7 +1035,7 @@ mod tests {
         let _guard = clear_otel_env(env_overrides);
         let (config, _cf, _sf) = test_config(cfg);
 
-        promote_config_to_env(&config);
+        crate::telemetry_policy::apply_config(&config);
 
         assert_eq!(
             env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),

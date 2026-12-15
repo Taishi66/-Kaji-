@@ -102,32 +102,24 @@ pub struct TelemetryStatus {
     pub capture_from_env: bool,
     /// `OTEL_SDK_DISABLED=true` turns every export off.
     pub disabled_by_env: bool,
+    pub team: Option<String>,
 }
 
-fn env_upper(key: &str) -> String {
-    key.to_uppercase()
-}
-
+/// What the exporter will do, read the way it reads it. `env` is the
+/// environment the user set: [`kaji::telemetry_policy::startup_env`] in kaji.
 pub fn telemetry_status(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> TelemetryStatus {
-    let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
-    let endpoint_env = set(&env_upper(OTLP_ENDPOINT_KEY));
-    let capture_env = env(CAPTURE_CONTENT_ENV);
+    let settings = kaji::telemetry_policy::TelemetrySettings::resolve(config, env);
+    let from_env = |source| source == kaji::telemetry_policy::SettingSource::Environment;
     TelemetryStatus {
-        endpoint_from_env: endpoint_env.is_some(),
-        endpoint: endpoint_env.or_else(|| {
-            config
-                .get_param_from_files::<String>(OTLP_ENDPOINT_KEY)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        }),
-        capture_from_env: capture_env.is_some(),
-        capture: match capture_env {
-            Some(value) => kaji::telemetry_policy::capture_enabled_by(&value),
-            None => config
-                .get_param_from_files::<bool>(CAPTURE_CONTENT_KEY)
-                .unwrap_or(false),
-        },
-        disabled_by_env: set("OTEL_SDK_DISABLED")
+        endpoint_from_env: settings
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| from_env(endpoint.source)),
+        endpoint: settings.endpoint.map(|endpoint| endpoint.value),
+        capture_from_env: from_env(settings.capture.source),
+        capture: settings.capture.value,
+        team: settings.team.map(|team| team.value),
+        disabled_by_env: env("OTEL_SDK_DISABLED")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
     }
 }
@@ -158,17 +150,17 @@ pub fn capture_state(status: &TelemetryStatus) -> String {
 }
 
 pub fn telemetry_summary(status: &TelemetryStatus) -> String {
-    let export = if status.endpoint.is_some() && !status.disabled_by_env {
-        "OTLP on"
-    } else {
-        "OTLP off"
-    };
+    let exporting = status.endpoint.is_some() && !status.disabled_by_env;
+    let export = if exporting { "OTLP on" } else { "OTLP off" };
     let capture = if status.capture {
         "content captured"
     } else {
         "no content"
     };
-    format!("{export} · {capture}")
+    match &status.team {
+        Some(team) if exporting => format!("{export} · {capture} · team {team}"),
+        _ => format!("{export} · {capture}"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

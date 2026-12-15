@@ -680,7 +680,7 @@ impl Config {
             return Some(ValueOrigin::TeamLocked);
         }
         if let [key] = path {
-            if env::var_os(key.to_uppercase()).is_some() {
+            if crate::telemetry_policy::startup_env(&key.to_uppercase()).is_some() {
                 return Some(ValueOrigin::Environment);
             }
         }
