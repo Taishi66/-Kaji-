@@ -116,6 +116,55 @@ fn time_spent_waiting_for_approval_is_not_counted_as_tool_time() {
     assert_eq!(line, "✓ shell (0.0s)");
 }
 
+/// A batch of two calls: the first is approved, then the second dialog stays
+/// open. Neither the line of the first call nor the status bar counts that
+/// wait as the first call's running time.
+#[test]
+fn a_queued_call_does_not_count_the_next_dialog_as_its_time() {
+    let mut app = App::new(None);
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::assistant()
+            .with_tool_request("t1", Ok(CallToolRequestParams::new("analyze")))
+            .with_tool_request("t2", Ok(CallToolRequestParams::new("shell"))),
+    ));
+    let ask = |app: &mut App, id: &str, tool: &str| {
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::assistant().with_action_required(
+                id.to_string(),
+                tool.to_string(),
+                Default::default(),
+                None,
+            ),
+        ));
+    };
+    ask(&mut app, "t1", "analyze");
+    assert_eq!(
+        app.take_tool_approval().map(|r| r.id),
+        Some("t1".to_string())
+    );
+    ask(&mut app, "t2", "shell");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(
+        app.running_tool().is_none(),
+        "while a dialog is open the status bar shows no tool time"
+    );
+    assert_eq!(
+        app.take_tool_approval().map(|r| r.id),
+        Some("t2".to_string())
+    );
+    app.apply_agent_event(&AgentEvent::Message(Message::user().with_tool_response(
+        "t1",
+        Ok(CallToolResult::success(vec![ContentBlock::text("done")])),
+    )));
+    let line = app
+        .chat
+        .iter()
+        .map(|line| line.text.clone())
+        .find(|text| text.contains("analyze"))
+        .unwrap();
+    assert_eq!(line, "✓ analyze (0.0s)");
+}
+
 fn sandbox_refusal() -> rmcp::model::ErrorData {
     rmcp::model::ErrorData::new(
         rmcp::model::ErrorCode::INVALID_REQUEST,
@@ -182,4 +231,41 @@ fn a_failure_that_is_not_a_refusal_is_not_called_one() {
         .unwrap();
     assert!(line.starts_with('✗'), "{line}");
     assert!(!line.contains("refused"), "{line}");
+}
+
+/// A shell call on a machine where the workspace sandbox cannot start reads
+/// as refused for that reason, whether it was refused up front or by the
+/// shell itself; it used to read as a bare failure.
+#[test]
+fn a_shell_call_the_sandbox_cannot_run_says_why_in_the_transcript() {
+    use kaji::agents::platform_extensions::developer::sandbox::SandboxUnavailable;
+    let unavailable = SandboxUnavailable {
+        cause: "bwrap: setting up uid map: Permission denied".to_string(),
+        apparmor_restricts_user_namespaces: true,
+    }
+    .to_string();
+    for result in [
+        Ok(CallToolResult::error(vec![ContentBlock::text(unavailable)])),
+        Err(rmcp::model::ErrorData::new(
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "Refused by the shell sandbox (workspace): the shell sandbox cannot start on this machine, so no shell command runs here.",
+            None,
+        )),
+    ] {
+        let mut app = App::new(None);
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("shell"))),
+        ));
+        app.apply_agent_event(&AgentEvent::Message(
+            Message::user().with_tool_response("t1", result),
+        ));
+        let lines: Vec<String> = app.chat.iter().map(|line| line.text.clone()).collect();
+        assert!(
+            lines.contains(
+                &"✗ shell (refused: the shell sandbox cannot start on this machine)".to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.contains("allowed")), "{lines:?}");
+    }
 }

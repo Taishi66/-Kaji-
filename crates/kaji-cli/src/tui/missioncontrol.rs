@@ -613,11 +613,21 @@ fn main_row(
         .turn_started
         .filter(|_| app.turn_active || app.turn_pending)
         .map(|started| now.saturating_duration_since(started));
-    let (state, text) = if let Some(approval) = &app.tool_approval {
+    let (state, text) = if let Some(approval) = app
+        .tool_approval
+        .as_ref()
+        .filter(|approval| approval.origin.is_none())
+    {
         (
             State::NeedsYou,
             format!("waiting for approval: {}", one_line(&approval.tool_name)),
         )
+    } else if let Some(stall) = app
+        .provider_stall
+        .as_ref()
+        .filter(|_| app.turn_active || app.turn_pending)
+    {
+        (State::Running, format!("{} · Esc cancels", stall.status()))
     } else if app.turn_active || app.turn_pending {
         match app.current_tool() {
             Some(tool) => (State::Running, format!("tool: {}", one_line(tool))),
@@ -1118,13 +1128,27 @@ fn need_from(row: &Row, state: State, text: String) -> Need {
 /// workflow gates, then failures.
 fn needs(app: &App, activity: &[Row]) -> Vec<Need> {
     let mut needs = Vec::new();
-    if let Some(approval) = &app.tool_approval {
+    for (queued, approval) in app
+        .tool_approval
+        .iter()
+        .map(|approval| (false, approval))
+        .chain(app.approval_queue.iter().map(|approval| (true, approval)))
+    {
         let tool = one_line(&approval.tool_name);
         let subject = approval_subject(approval);
         let mut details = vec![
             detail("Tool", tool.clone()),
             detail("Asks", subject.clone()),
         ];
+        if let Some(agent) = &approval.origin {
+            details.insert(0, detail("Agent", one_line(agent)));
+        }
+        if queued {
+            details.push(detail(
+                "Queue",
+                "asked once the dialog on screen is answered",
+            ));
+        }
         if approval.offers_grants() {
             details.push(detail(
                 "Rule",
@@ -1137,9 +1161,13 @@ fn needs(app: &App, activity: &[Row]) -> Vec<Need> {
         } else {
             details.push(detail("Answer", "in the dialog: y once · n deny"));
         }
+        let text = match &approval.origin {
+            Some(agent) => format!("Agent {} wants to run {tool}: {subject}", one_line(agent)),
+            None => format!("Approve {tool}: {subject}"),
+        };
         needs.push(Need {
             state: State::NeedsYou,
-            text: format!("Approve {tool}: {subject}"),
+            text,
             target: MissionTarget::Approval,
             title: format!("Approval {tool}"),
             details,

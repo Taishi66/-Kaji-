@@ -124,6 +124,15 @@ pub struct ApprovalUi {
     /// Written by the draw: false when the terminal was too small to show the
     /// call, which then cannot be approved.
     pub shown_in_full: Cell<bool>,
+    /// The last key press, here or elsewhere: the guard runs from it too.
+    pub last_key: Option<Instant>,
+    /// The composer held unsent text when the dialog opened: letters typed
+    /// now were meant for it, so only ↑↓, Enter and Esc answer.
+    pub letters_off: bool,
+    /// A key was set aside by the guard or by `letters_off`: say so.
+    pub held: bool,
+    /// Enter came with no answer highlighted: say how to pick one.
+    pub enter_without_choice: bool,
 }
 
 impl Default for ApprovalUi {
@@ -135,6 +144,10 @@ impl Default for ApprovalUi {
             opened: None,
             max_scroll: Cell::new(0),
             shown_in_full: Cell::new(true),
+            last_key: None,
+            letters_off: false,
+            held: false,
+            enter_without_choice: false,
         }
     }
 }
@@ -147,8 +160,30 @@ impl ApprovalUi {
         }
     }
 
+    /// Keys answer nothing until `guard` has passed since the dialog opened
+    /// and since the last key: a burst of typing keeps restarting it.
     pub fn within_guard(&self, guard: Duration) -> bool {
         self.opened.is_some_and(|at| at.elapsed() < guard)
+            || self.last_key.is_some_and(|at| at.elapsed() < guard)
+    }
+
+    pub fn hold_key(&mut self) {
+        self.last_key = Some(Instant::now());
+        self.held = true;
+    }
+
+    /// One line under the answers when a key did not do what it may have
+    /// been meant to.
+    pub fn note(&self) -> Option<&'static str> {
+        if self.letters_off && self.held {
+            Some("Letter keys are off: the composer held unsent text when this opened. Use ↑↓ and Enter, or Esc to deny.")
+        } else if self.held {
+            Some("Keys typed as this opened were ignored. Read the call, then answer.")
+        } else if self.enter_without_choice {
+            Some("Pick an answer: its letter, or ↑↓ then Enter.")
+        } else {
+            None
+        }
     }
 
     pub fn move_choice(&mut self, count: usize, down: bool) {
@@ -202,7 +237,8 @@ fn diff_counts(detail: &str) -> (usize, usize) {
         })
 }
 
-/// The dialog's title: what is being allowed.
+/// The dialog's title: what is being allowed, and by whom when a delegated
+/// agent asks.
 pub fn title(request: &ToolApprovalRequest) -> String {
     let what = if is_process_input(request) {
         format!(
@@ -212,7 +248,14 @@ pub fn title(request: &ToolApprovalRequest) -> String {
     } else {
         sanitize_for_display(&request.tool_name)
     };
-    format!("{} Allow {what}?", theme::GATE_GLYPH)
+    match &request.origin {
+        Some(agent) => format!(
+            "{} Agent {} wants to run {what}",
+            theme::GATE_GLYPH,
+            sanitize_for_display(agent)
+        ),
+        None => format!("{} Allow {what}?", theme::GATE_GLYPH),
+    }
 }
 
 /// The lines above the call: where it runs, which process it reaches, how big
@@ -243,6 +286,11 @@ pub fn context_lines(app: &App, request: &ToolApprovalRequest, detail: &str) -> 
         ));
     } else if is_shell_tool(&request.tool_name) {
         lines.push(format!("Runs in {place} · {mode}"));
+    } else if request.tool_name.rsplit("__").next() == Some("delegate") && request.origin.is_none()
+    {
+        lines.push(format!(
+            "Starts an agent under {mode}: each of its calls that {mode} does not allow on its own is asked here, named after the agent"
+        ));
     } else if base == "edit" || base == "write" {
         let path = argument(request, "path").map_or("?".to_string(), sanitize_for_display);
         let change = if detail.starts_with("new file ") {
@@ -283,7 +331,10 @@ pub fn body_text(app: &App, request: &ToolApprovalRequest, detail: &str) -> Stri
     }
 }
 
-fn hints(raw: bool, scrollable: bool) -> Vec<Hint<'static>> {
+fn hints(app: &App, raw: bool, scrollable: bool) -> Vec<Hint<'static>> {
+    if app.denial_reason.is_some() {
+        return vec![("Enter", "send"), ("Esc", "deny without a reason")];
+    }
     let mut hints = vec![("↑↓", "select"), ("Enter", "confirm")];
     if scrollable {
         hints.push(("PgUp PgDn", "scroll"));
@@ -293,25 +344,56 @@ fn hints(raw: bool, scrollable: bool) -> Vec<Hint<'static>> {
     hints
 }
 
-fn choice_lines(app: &App, request: &ToolApprovalRequest) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = choices(request)
-        .into_iter()
-        .enumerate()
-        .map(|(index, choice)| {
-            chrome::list_row(
-                app.approval_ui.choice == Some(index),
-                vec![
-                    Span::styled(format!("{:<6}", choice.key()), theme::accent()),
-                    Span::styled(choice_label(choice, request), theme::text()),
-                ],
-            )
-        })
-        .collect();
+const KEY_COLUMN: usize = 6;
+
+/// The answers, one per row; a label too long for its row continues under
+/// itself, never back under the key column.
+fn choice_lines(app: &App, request: &ToolApprovalRequest, width: u16) -> Vec<Line<'static>> {
+    if let Some(reason) = &app.denial_reason {
+        return vec![
+            Line::from(Span::styled(
+                "Why not? (Enter to send, Esc to skip)",
+                theme::accent(),
+            )),
+            Line::from(vec![
+                Span::styled("› ", theme::accent()),
+                Span::styled(format!("{}▏", sanitize_for_display(reason)), theme::text()),
+            ]),
+            Line::from(Span::styled(
+                "The model waits: nothing else runs until you send or skip.",
+                theme::dim(),
+            )),
+        ];
+    }
+    let indent = chrome::marker(false).len() + KEY_COLUMN;
+    let room = usize::from(width).saturating_sub(indent).max(8);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, choice) in choices(request).into_iter().enumerate() {
+        let selected = app.approval_ui.choice == Some(index);
+        let mut parts =
+            crate::tui::help::wrap_words(&choice_label(choice, request), room, room).into_iter();
+        lines.push(chrome::list_row(
+            selected,
+            vec![
+                Span::styled(format!("{:<KEY_COLUMN$}", choice.key()), theme::accent()),
+                Span::styled(parts.next().unwrap_or_default(), theme::text()),
+            ],
+        ));
+        lines.extend(parts.map(|part| {
+            Line::from(Span::styled(
+                format!("{}{part}", " ".repeat(indent)),
+                theme::text(),
+            ))
+        }));
+    }
     if !request.offers_grants() {
         lines.push(Line::from(Span::styled(
             "Each connector write is confirmed on its own.",
             theme::dim(),
         )));
+    }
+    if let Some(note) = app.approval_ui.note() {
+        lines.push(Line::from(Span::styled(note, theme::dim())));
     }
     lines
 }
@@ -337,10 +419,10 @@ pub fn draw(frame: &mut Frame, app: &App, request: &ToolApprovalRequest) {
     ))
     .style(theme::dim());
     let body = Text::from(body_text(app, request, &detail)).style(theme::text());
-    let answers = Text::from(choice_lines(app, request));
+    let answers = Text::from(choice_lines(app, request, inner_width));
     let context_rows = rows_of(&context, inner_width, true);
     let body_rows = rows_of(&body, inner_width, false);
-    let answer_rows = rows_of(&answers, inner_width, true);
+    let answer_rows = rows_of(&answers, inner_width, false);
 
     let fixed = 2 + context_rows + 1 + answer_rows;
     let body_room = full.height.saturating_sub(fixed);
@@ -372,9 +454,17 @@ pub fn draw(frame: &mut Frame, app: &App, request: &ToolApprovalRequest) {
 
     let height = fixed + body_view + u16::from(overflow);
     let area = chrome::centered(full, width, height);
+    frame.render_widget(
+        ratatui::widgets::Clear,
+        Rect {
+            x: full.x,
+            width: full.width,
+            ..area
+        },
+    );
     let block = chrome::frame_block(
         &title(request),
-        &hints(app.approval_ui.raw, overflow),
+        &hints(app, app.approval_ui.raw, overflow),
         width,
     );
     let inner = chrome::draw_frame(frame, block, area);
@@ -415,7 +505,7 @@ pub fn draw(frame: &mut Frame, app: &App, request: &ToolApprovalRequest) {
     }
     place(1);
     frame.render_widget(
-        Paragraph::new(answers).wrap(Wrap { trim: true }),
+        Paragraph::new(answers).wrap(Wrap { trim: false }),
         place(answer_rows),
     );
 }
@@ -429,6 +519,7 @@ mod tests {
 
     fn request(tool_name: &str, arguments: JsonObject) -> ToolApprovalRequest {
         ToolApprovalRequest {
+            origin: None,
             id: "r".to_string(),
             tool_name: tool_name.to_string(),
             arguments,

@@ -12,6 +12,7 @@ fn a_whole_tool_grant_is_labelled_in_english() {
         tool_name: "tree".into(),
         arguments: object!({ "path": "." }),
         prompt: None,
+        origin: None,
     };
     assert_eq!(request.grant_label(), "every tree call");
 }

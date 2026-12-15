@@ -250,7 +250,7 @@ const MIN_FIRST_ROOM: usize = 8;
 
 /// Greedy word wrap in cells: `first` cells on the first line, `rest` on the
 /// others; a word wider than its line is cut.
-fn wrap_words(text: &str, first: usize, rest: usize) -> Vec<String> {
+pub(crate) fn wrap_words(text: &str, first: usize, rest: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
     for word in text.split(' ') {

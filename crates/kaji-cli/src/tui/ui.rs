@@ -489,11 +489,18 @@ fn loader_line(app: &App) -> Option<Line<'static>> {
         return None;
     }
     let elapsed = app.turn_started.map(|t| t.elapsed()).unwrap_or_default();
-    let content = format!(
-        "{} 思 thinking · {}s",
-        theme::enso_frame(elapsed),
-        elapsed.as_secs()
-    );
+    let content = match &app.provider_stall {
+        Some(stall) => format!(
+            "{} 思 {} · Esc cancels",
+            theme::enso_frame(elapsed),
+            stall.status()
+        ),
+        None => format!(
+            "{} 思 thinking · {}s",
+            theme::enso_frame(elapsed),
+            elapsed.as_secs()
+        ),
+    };
     Some(Line::from(Span::styled(content, theme::dim())))
 }
 
@@ -592,8 +599,16 @@ fn line_wrapped_rows(line: &Line, width: u16) -> usize {
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let (title, title_style) = if app.turn_active {
         let elapsed = app.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let stalled = app
+            .provider_stall
+            .as_ref()
+            .map(|stall| format!(" — {}", stall.status()))
+            .unwrap_or_default();
         (
-            format!(" {} {elapsed}s — Esc cancels ", theme::ELAPSED_GLYPH),
+            format!(
+                " {} {elapsed}s{stalled} — Esc cancels ",
+                theme::ELAPSED_GLYPH
+            ),
             theme::accent(),
         )
     } else {

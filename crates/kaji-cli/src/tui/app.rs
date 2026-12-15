@@ -7,7 +7,9 @@ use crate::tui::report;
 use crate::tui::theme::SpanRole;
 use crate::tui::ui::sanitize_for_display;
 use crate::tui::{diff, forge, gitstatus, missioncontrol, procs, theme};
-use kaji::agents::platform_extensions::developer::sandbox::REFUSAL_PREFIX as SANDBOX_REFUSAL;
+use kaji::agents::platform_extensions::developer::sandbox::{
+    CANNOT_START as SANDBOX_CANNOT_START, REFUSAL_PREFIX as SANDBOX_REFUSAL,
+};
 use kaji::agents::{
     AgentEvent, DECLINED_RESPONSE, INTERRUPTED_RESPONSE, SUBAGENT_TOOL_REQUEST_TYPE,
 };
@@ -164,6 +166,10 @@ pub enum Sender {
 pub struct ToolLineState {
     pub name: String,
     pub started: Instant,
+    /// What the call does, in a few words: the command, the path.
+    pub summary: Option<String>,
+    /// How the user answered the call's approval, shown after its outcome.
+    pub approval: Option<String>,
 }
 
 /// Token figures of the last completed model call, as its usage event
@@ -270,6 +276,8 @@ pub struct ToolApprovalRequest {
     /// from, and what the Tab detail panel renders.
     pub arguments: JsonObject,
     pub prompt: Option<String>,
+    /// The delegated agent asking, when the call is not the main agent's.
+    pub origin: Option<String>,
 }
 
 impl ToolApprovalRequest {
@@ -419,6 +427,11 @@ pub enum Action {
     /// The four approval answers, each carrying the permission the event loop
     /// hands to `Agent::handle_confirmation` verbatim.
     ToolAnswer(Permission),
+    /// "No, and tell the model why…" once the reason is sent (or skipped with
+    /// Esc): the denial goes out only now, so the turn waits for it.
+    ToolDeny {
+        reason: Option<String>,
+    },
     /// Shift+Tab already moved `App::kaji_mode` — the event loop applies the
     /// carried mode to the agent and persists it.
     Mode(KajiMode),
@@ -1074,10 +1087,18 @@ pub struct App {
     /// replace. Cleared with the approval itself.
     pub approval_detail: Option<String>,
     pub approval_ui: approval::ApprovalUi,
-    /// Keys arriving this soon after an approval opens are ignored.
+    /// Keys arriving this soon after an approval opens, or after the last
+    /// key, are ignored.
     pub approval_guard: Duration,
-    /// `e` on the approval: after the denial, say where to type the reason.
-    denial_explanation_pending: bool,
+    /// `e` on the approval: the reason being typed. The denial waits for it.
+    pub denial_reason: Option<String>,
+    /// Approvals that arrived while another was on screen, in arrival order.
+    pub approval_queue: std::collections::VecDeque<ToolApprovalRequest>,
+    /// The last key press that reached anything but an approval dialog.
+    last_key_at: Option<Instant>,
+    /// The main agent's provider accepted the request and stays silent: the
+    /// retry under way. Cleared by the next agent event or the end of the turn.
+    pub provider_stall: Option<kaji::agents::provider_stall::ProviderStall>,
     /// Mirrors the agent's mode for the header badge, and is what Shift+Tab
     /// cycles: the badge must update on the redraw that follows the keypress,
     /// not after the agent round-trip the event loop then performs.
@@ -1323,7 +1344,10 @@ impl App {
             approval_detail: None,
             approval_ui: approval::ApprovalUi::default(),
             approval_guard: approval::TYPE_THROUGH_GUARD,
-            denial_explanation_pending: false,
+            denial_reason: None,
+            approval_queue: std::collections::VecDeque::new(),
+            last_key_at: None,
+            provider_stall: None,
             kaji_mode: KajiMode::default(),
             seal_unfolded_until: None,
             icons: IconSet::Text,
@@ -1743,6 +1767,8 @@ impl App {
     pub fn finish_turn(&mut self) {
         self.turn_active = false;
         self.turn_started = None;
+        self.provider_stall = None;
+        self.forge.finish_inline();
         self.request_git_refresh();
     }
 
@@ -3427,6 +3453,14 @@ impl App {
     /// Loader zen visibility: a turn is in flight and nothing readable has
     /// arrived for it yet (thinking counts only while it's actually being
     /// shown).
+    /// A stalled attempt of the main agent's provider: shown in place of
+    /// "thinking" while a turn waits for it.
+    pub fn note_provider_stall(&mut self, stall: kaji::agents::provider_stall::ProviderStall) {
+        if self.turn_active || self.turn_pending {
+            self.provider_stall = Some(stall);
+        }
+    }
+
     pub fn show_loader(&self) -> bool {
         (self.turn_pending || self.turn_active)
             && !self.turn_has_visible_output
@@ -3699,36 +3733,118 @@ impl App {
     }
 
     /// The tool's clock restarts here: the time the user spent on the
-    /// dialog is not the tool's.
+    /// dialog is not the tool's, nor that of the calls waiting behind it.
+    /// The next queued approval, if any, opens in its place.
     pub fn take_tool_approval(&mut self) -> Option<ToolApprovalRequest> {
         self.approval_detail = None;
+        self.denial_reason = None;
+        let waited = self
+            .approval_ui
+            .opened
+            .map(|opened| opened.elapsed())
+            .unwrap_or_default();
         self.approval_ui = approval::ApprovalUi::default();
         let approval = self.tool_approval.take()?;
-        if let Some(tool) = self
-            .pending_tools
-            .get(&approval.id)
-            .and_then(|idx| self.chat.get_mut(*idx))
-            .and_then(|line| line.tool.as_mut())
-        {
-            tool.started = Instant::now();
+        if approval.origin.is_none() {
+            let now = Instant::now();
+            for idx in self.pending_tools.values() {
+                if let Some(tool) = self.chat.get_mut(*idx).and_then(|line| line.tool.as_mut()) {
+                    tool.started = (tool.started + waited).min(now);
+                }
+            }
+            if let Some(tool) = self
+                .pending_tools
+                .get(&approval.id)
+                .and_then(|idx| self.chat.get_mut(*idx))
+                .and_then(|line| line.tool.as_mut())
+            {
+                tool.started = now;
+            }
+        }
+        if let Some(next) = self.approval_queue.pop_front() {
+            self.open_tool_approval(next);
         }
         Some(approval)
     }
 
-    /// Opens the approval dialog on `request`. The call's text is built here,
-    /// once, which keeps the `write` file read off the per-frame draw path.
+    /// Opens the approval dialog on `request`, or queues it behind the one on
+    /// screen. The call's text is built here, once, which keeps the `write`
+    /// file read off the per-frame draw path.
+    ///
+    /// A dialog never takes keys typed for something else: letters answer it
+    /// only once the keyboard has been quiet for `approval_guard` since it
+    /// opened and since the last key, and never when the composer held unsent
+    /// text as it opened (↑↓ and Enter still answer, Esc denies).
     pub fn open_tool_approval(&mut self, request: ToolApprovalRequest) {
+        if self.tool_approval.is_some() {
+            self.approval_queue.push_back(request);
+            return;
+        }
         self.approval_detail = Some(request.detail_text(&self.working_dir));
         self.approval_ui = approval::ApprovalUi::opened_now();
+        self.approval_ui.last_key = self.last_key_at;
+        self.approval_ui.letters_off = !self.input.trim().is_empty();
         self.tool_approval = Some(request);
     }
 
-    /// `e` was the answer: true once, right after the denial went out.
-    pub fn take_denial_explanation(&mut self) -> bool {
-        std::mem::take(&mut self.denial_explanation_pending)
+    /// Records the answer on the call's transcript line, which then reads as
+    /// one fact: what ran, and that the user allowed or denied it. Returns
+    /// false when the call has no line of its own (a delegated agent's).
+    pub fn note_tool_answer(&mut self, request_id: &str, answer: String) -> bool {
+        match self
+            .pending_tools
+            .get(request_id)
+            .and_then(|idx| self.chat.get_mut(*idx))
+            .and_then(|line| line.tool.as_mut())
+        {
+            Some(tool) => {
+                tool.approval = Some(answer);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn denial_reason_key(&mut self, key: &KeyEvent) -> Action {
+        let Some(reason) = self.denial_reason.as_mut() else {
+            return Action::None;
+        };
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.denial_reason = None;
+                Action::ToolDeny { reason: None }
+            }
+            KeyCode::Enter => {
+                let reason = self
+                    .denial_reason
+                    .take()
+                    .map(|reason| reason.trim().to_string())
+                    .filter(|reason| !reason.is_empty());
+                Action::ToolDeny { reason }
+            }
+            KeyCode::Backspace => {
+                reason.pop();
+                Action::None
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                reason.clear();
+                Action::None
+            }
+            KeyCode::Char(c) if !chord => {
+                reason.push(c);
+                Action::None
+            }
+            _ => Action::None,
+        }
     }
 
     fn approval_key(&mut self, key: &KeyEvent) -> Action {
+        if self.denial_reason.is_some() {
+            return self.denial_reason_key(key);
+        }
         // Chorded letters belong to the bindings below (Ctrl+S flushes the
         // steer queue, Ctrl+W deletes a word): reading them as answers would
         // let an unrelated reflex grant a session-wide permission.
@@ -3739,11 +3855,16 @@ impl App {
             return Action::None;
         }
         if self.approval_ui.within_guard(self.approval_guard) {
+            self.approval_ui.hold_key();
             return Action::None;
         }
         let Some(request) = self.tool_approval.as_ref() else {
             return Action::None;
         };
+        if self.approval_ui.letters_off && matches!(key.code, KeyCode::Char(_)) {
+            self.approval_ui.hold_key();
+            return Action::None;
+        }
         let offered = approval::choices(request);
         let picked = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(approval::Choice::Once),
@@ -3751,10 +3872,14 @@ impl App {
             KeyCode::Char('a') | KeyCode::Char('A') => Some(approval::Choice::Always),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(approval::Choice::Deny),
             KeyCode::Char('e') | KeyCode::Char('E') => Some(approval::Choice::DenyAndExplain),
-            KeyCode::Enter => self
-                .approval_ui
-                .choice
-                .and_then(|index| offered.get(index).copied()),
+            KeyCode::Enter => {
+                let highlighted = self
+                    .approval_ui
+                    .choice
+                    .and_then(|index| offered.get(index).copied());
+                self.approval_ui.enter_without_choice = highlighted.is_none();
+                highlighted
+            }
             KeyCode::Up | KeyCode::Down => {
                 self.approval_ui
                     .move_choice(offered.len(), key.code == KeyCode::Down);
@@ -3779,8 +3904,8 @@ impl App {
             return Action::None;
         }
         if choice == approval::Choice::DenyAndExplain {
-            self.denial_explanation_pending = true;
-            self.focus = Focus::Composer;
+            self.denial_reason = Some(String::new());
+            return Action::None;
         }
         Action::ToolAnswer(choice.permission())
     }
@@ -3811,7 +3936,16 @@ impl App {
         Some(self.chat.get(idx)?.tool.as_ref()?.name.as_str())
     }
 
+    /// The oldest call actually running. None while the main agent's dialog
+    /// is open: the calls of its batch wait for that answer, the user's time.
     pub fn running_tool(&self) -> Option<RunningTool> {
+        if self
+            .tool_approval
+            .as_ref()
+            .is_some_and(|request| request.origin.is_none())
+        {
+            return None;
+        }
         let awaiting_approval = self.tool_approval.as_ref().map(|request| &request.id);
         let running: Vec<&ToolLineState> = self
             .pending_tools
@@ -4001,6 +4135,15 @@ impl App {
         // the finder, the theme picker or the viewer — the finder takes it as
         // query text, the other two drop it.
         if let Event::Paste(text) = ev {
+            if self.active_modal() == Some(Modal::ToolApproval) {
+                match self.denial_reason.as_mut() {
+                    Some(reason) => {
+                        reason.extend(flatten_newlines(text).chars().filter(|c| !c.is_control()))
+                    }
+                    None => self.approval_ui.hold_key(),
+                }
+                return Action::None;
+            }
             if !self.modal_active() {
                 if self.finder.is_some() {
                     let pasted: String = flatten_newlines(text)
@@ -4027,6 +4170,9 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
+        }
+        if self.active_modal() != Some(Modal::ToolApproval) {
+            self.last_key_at = Some(Instant::now());
         }
         // File navigation (task 8) sits between Ctrl+C and everything else: an
         // open finder or a focused viewer consumes the key before the global
@@ -4729,6 +4875,7 @@ impl App {
     }
 
     pub fn apply_agent_event(&mut self, ev: &AgentEvent) {
+        self.provider_stall = None;
         match ev {
             AgentEvent::Message(message) => self.apply_message(message),
             AgentEvent::Usage(usage) => self.apply_usage(usage),
@@ -4826,12 +4973,16 @@ impl App {
                         .map(|call| call.name.as_ref())
                         .unwrap_or("tool")
                         .to_string();
+                    let summary = req.tool_call.as_ref().ok().and_then(tool_call_summary);
+                    let what = tool_line_subject(&name, summary.as_deref());
                     self.chat.push(ChatLine {
                         sender: Sender::System,
-                        text: format!("{} {name}", theme::TOOL_GLYPH),
+                        text: format!("{} {what}", theme::TOOL_GLYPH),
                         tool: Some(ToolLineState {
                             name,
                             started: Instant::now(),
+                            summary,
+                            approval: None,
                         }),
                         rendered: None,
                     });
@@ -4852,6 +5003,7 @@ impl App {
                             tool_name: tool_name.clone(),
                             arguments: arguments.clone(),
                             prompt: prompt.clone(),
+                            origin: None,
                         });
                     }
                 }
@@ -4882,18 +5034,35 @@ impl App {
                 MessageContentBlock::ToolResponse(resp) => {
                     match self.pending_tools.remove(&resp.id) {
                         Some(idx) => {
-                            let (name, elapsed) = self.chat[idx]
+                            let (name, elapsed, approval) = self.chat[idx]
                                 .tool
                                 .as_ref()
-                                .map(|t| (t.name.clone(), t.started.elapsed()))
-                                .unwrap_or_else(|| ("tool".to_string(), Duration::ZERO));
+                                .map(|t| {
+                                    (
+                                        tool_line_subject(&t.name, t.summary.as_deref()),
+                                        t.started.elapsed(),
+                                        t.approval.clone(),
+                                    )
+                                })
+                                .unwrap_or_else(|| ("tool".to_string(), Duration::ZERO, None));
                             let elapsed = elapsed.as_secs_f64();
+                            let answered = approval
+                                .as_deref()
+                                .map(|answer| format!(" · {answer}"))
+                                .unwrap_or_default();
                             self.chat[idx].text = match ToolOutcome::of(&resp.tool_result) {
-                                ToolOutcome::Completed => format!("✓ {name} ({elapsed:.1}s)"),
-                                ToolOutcome::Failed => format!("✗ {name} ({elapsed:.1}s)"),
-                                ToolOutcome::Denied => format!("✗ {name} (denied)"),
-                                ToolOutcome::Refused => {
-                                    format!("✗ {name} (refused by the shell sandbox)")
+                                ToolOutcome::Completed => {
+                                    format!("✓ {name} ({elapsed:.1}s){answered}")
+                                }
+                                ToolOutcome::Failed => {
+                                    format!("✗ {name} failed ({elapsed:.1}s){answered}")
+                                }
+                                ToolOutcome::Denied => format!(
+                                    "✗ {name} · not run, {}",
+                                    approval.as_deref().unwrap_or("denied")
+                                ),
+                                ToolOutcome::Refused { cannot_start } => {
+                                    format!("✗ {name} ({})", refused_marker(cannot_start))
                                 }
                                 ToolOutcome::Interrupted => {
                                     format!("✗ {name} (interrupted after {elapsed:.1}s)")
@@ -5017,13 +5186,71 @@ fn forge_sheet_title(description: &str) -> String {
 /// fin.
 const FORGE_THREAD_LINES: usize = 60;
 
+/// A tool call's line names the tool, then what it acts on.
+fn tool_line_subject(name: &str, summary: Option<&str>) -> String {
+    match summary {
+        Some(summary) => format!("{name} · {summary}"),
+        None => name.to_string(),
+    }
+}
+
+const TOOL_SUMMARY_CELLS: usize = 60;
+
+/// What a call does in a few words, for its transcript line: the command of a
+/// shell call, the path of a file tool. Nothing for other tools.
+fn tool_call_summary(call: &rmcp::model::CallToolRequestParams) -> Option<String> {
+    let arguments = call.arguments.as_ref()?;
+    let base = call.name.rsplit("__").next().unwrap_or(&call.name);
+    let key = if is_shell_tool(&call.name) {
+        "command"
+    } else if matches!(
+        base,
+        "edit" | "write" | "view" | "read" | "tree" | "analyze"
+    ) {
+        "path"
+    } else {
+        return None;
+    };
+    let value = arguments.get(key)?.as_str()?;
+    let first_line = value.lines().next().unwrap_or_default().trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    let mut summary = crate::tui::gitstatus::truncate_cells(
+        &crate::tui::ui::sanitize_for_display(first_line),
+        TOOL_SUMMARY_CELLS,
+    );
+    if value.trim().lines().count() > 1 && !summary.ends_with('…') {
+        summary.push_str(" …");
+    }
+    Some(summary)
+}
+
 enum ToolOutcome {
     Completed,
     Failed,
     Denied,
-    /// Refused by the workspace shell sandbox, before it ran.
-    Refused,
+    /// Refused by the workspace shell sandbox, before it ran; `cannot_start`
+    /// when the sandbox itself cannot be built on this machine.
+    Refused {
+        cannot_start: bool,
+    },
     Interrupted,
+}
+
+fn refused_marker(cannot_start: bool) -> String {
+    if cannot_start {
+        format!("refused: {SANDBOX_CANNOT_START}")
+    } else {
+        "refused by the shell sandbox".to_string()
+    }
+}
+
+fn refusal_of(text: &str) -> Option<ToolOutcome> {
+    text.starts_with(SANDBOX_REFUSAL)
+        .then(|| ToolOutcome::Refused {
+            cannot_start: text.contains(SANDBOX_CANNOT_START),
+        })
 }
 
 impl ToolOutcome {
@@ -5032,17 +5259,16 @@ impl ToolOutcome {
     fn of(result: &Result<CallToolResult, rmcp::model::ErrorData>) -> Self {
         let result = match result {
             Ok(result) => result,
-            Err(error) if error.message.starts_with(SANDBOX_REFUSAL) => return Self::Refused,
-            Err(_) => return Self::Failed,
+            Err(error) => return refusal_of(&error.message).unwrap_or(Self::Failed),
         };
         if result.is_error != Some(true) {
             return Self::Completed;
         }
         let texts = || result.content.iter().filter_map(|c| c.as_text());
-        if texts().any(|text| text.text == DECLINED_RESPONSE) {
+        if texts().any(|text| text.text.starts_with(DECLINED_RESPONSE)) {
             Self::Denied
-        } else if texts().any(|text| text.text.starts_with(SANDBOX_REFUSAL)) {
-            Self::Refused
+        } else if let Some(refused) = texts().find_map(|text| refusal_of(&text.text)) {
+            refused
         } else if texts().any(|text| text.text.ends_with(INTERRUPTED_RESPONSE)) {
             Self::Interrupted
         } else {
@@ -5102,7 +5328,9 @@ pub fn forge_thread(id: &str, conversation: &Conversation, tokens: i64) -> Forge
                         ToolOutcome::Completed => format!("✓ {name}"),
                         ToolOutcome::Failed => format!("✗ {name}"),
                         ToolOutcome::Denied => format!("✗ {name} (denied)"),
-                        ToolOutcome::Refused => format!("✗ {name} (refused by the shell sandbox)"),
+                        ToolOutcome::Refused { cannot_start } => {
+                            format!("✗ {name} ({})", refused_marker(cannot_start))
+                        }
                         ToolOutcome::Interrupted => format!("✗ {name} (interrupted)"),
                     };
                 }
@@ -8948,6 +9176,7 @@ mod tests {
 
     fn approval_typed_after(app: &mut App, delay: Duration, code: KeyCode) -> Action {
         app.approval_ui.opened = Instant::now().checked_sub(delay);
+        app.approval_ui.last_key = app.approval_ui.opened;
         app.on_event(&key(code))
     }
 
@@ -9034,41 +9263,269 @@ mod tests {
             tool_name: "shell".into(),
             arguments: object!({ "command": "cargo test -p x" }),
             prompt: None,
+            origin: None,
         };
         let expected = [
-            Permission::AllowOnce,
-            Permission::AllowSession,
-            Permission::AlwaysAllow,
-            Permission::DenyOnce,
-            Permission::DenyOnce,
+            Action::ToolAnswer(Permission::AllowOnce),
+            Action::ToolAnswer(Permission::AllowSession),
+            Action::ToolAnswer(Permission::AlwaysAllow),
+            Action::ToolAnswer(Permission::DenyOnce),
+            Action::None,
         ];
         assert_eq!(approval::choices(&request).len(), expected.len());
-        for (index, permission) in expected.into_iter().enumerate() {
+        for (index, action) in expected.into_iter().enumerate() {
             let mut app = App::new(None);
             open_approval(&mut app, "shell", object!({ "command": "cargo test -p x" }));
             for _ in 0..=index {
                 app.on_event(&key(KeyCode::Down));
             }
+            assert_eq!(app.on_event(&key(KeyCode::Enter)), action, "row {index}");
+        }
+    }
+
+    /// A silent provider shows as such while the turn waits, in place of
+    /// "thinking", and stops showing once the agent moves on.
+    #[test]
+    fn a_stalled_provider_is_shown_while_it_is_retried() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        app.turn_started = Some(Instant::now());
+        app.note_provider_stall(kaji::agents::provider_stall::ProviderStall {
+            session_id: Some("s".to_string()),
+            provider: "ollama".to_string(),
+            waited: Duration::from_secs(45),
+            retry: 1,
+            retries: 2,
+        });
+        assert_eq!(
+            app.provider_stall.as_ref().map(|stall| stall.status()),
+            Some("no reply from ollama for 45s — retry 1 of 2".to_string())
+        );
+        app.apply_agent_event(&AgentEvent::Message(Message::assistant().with_text("hi")));
+        assert!(app.provider_stall.is_none());
+    }
+
+    /// Control chords edit the composer and never type their letter: Ctrl+U
+    /// used to insert `u` in front of a command, which then went to the model.
+    #[test]
+    fn ctrl_u_and_ctrl_k_delete_instead_of_typing_their_letter() {
+        let mut app = App::new(None);
+        for c in "abc def".chars() {
+            app.on_event(&key(KeyCode::Char(c)));
+        }
+        app.on_event(&key(KeyCode::Left));
+        app.on_event(&key(KeyCode::Left));
+        app.on_event(&ctrl_key(KeyCode::Char('k')));
+        assert_eq!(app.input, "abc d");
+        app.on_event(&ctrl_key(KeyCode::Char('u')));
+        assert_eq!(app.input, "");
+        app.on_event(&ctrl_key(KeyCode::Char('j')));
+        for c in "/help".chars() {
+            app.on_event(&key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.input, "/help");
+    }
+
+    /// Ctrl+T reaches mission control while an approval waits, so its
+    /// "Needs you" list can be read; the approval stays unanswered.
+    #[test]
+    fn ctrl_t_opens_mission_control_over_an_open_approval() {
+        let mut app = App::new(None);
+        approval_request(&mut app, "t1", "shell", JsonObject::new());
+        app.on_event(&ctrl_key(KeyCode::Char('t')));
+        assert!(app.mission.open);
+        assert!(app.tool_approval.is_some());
+    }
+
+    /// `/clear` empties the history: it is not reported as a compaction.
+    #[test]
+    fn a_cleared_history_is_not_called_compacted() {
+        let mut app = App::new(None);
+        app.apply_agent_event(&AgentEvent::HistoryReplaced(
+            kaji::conversation::Conversation::empty(),
+        ));
+        assert!(!app.chat.iter().any(|line| line.text.contains("compacted")));
+    }
+
+    /// `/restore` picked in the palette lists the checkpoint ids and waits
+    /// for one; it used to do nothing, however often Enter was pressed.
+    #[test]
+    fn restore_from_the_palette_lists_the_checkpoint_ids() {
+        let mut app = App::new(None);
+        for c in "/restore".chars() {
+            app.on_event(&key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::Checkpoints);
+        assert_eq!(app.input, "/restore ");
+        for c in "7a19".chars() {
+            app.on_event(&key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            Action::Restore("7a19".to_string())
+        );
+    }
+
+    fn approval_request(app: &mut App, id: &str, tool_name: &str, arguments: JsonObject) {
+        let msg = Message::assistant().with_action_required(
+            id.to_string(),
+            tool_name.to_string(),
+            arguments,
+            None,
+        );
+        app.apply_agent_event(&AgentEvent::Message(msg));
+    }
+
+    /// Plays `keys` the way the event loop does: an answer closes the dialog,
+    /// which lets the next queued one open. Returns every answer sent.
+    fn play(app: &mut App, keys: &[KeyCode]) -> Vec<Action> {
+        let mut answers = Vec::new();
+        for code in keys {
+            let action = app.on_event(&key(*code));
+            if matches!(action, Action::ToolAnswer(_) | Action::ToolDeny { .. }) {
+                app.take_tool_approval();
+                answers.push(action);
+            }
+        }
+        answers
+    }
+
+    fn typed(text: &str) -> Vec<KeyCode> {
+        text.chars().map(KeyCode::Char).collect()
+    }
+
+    fn allows(answers: &[Action]) -> usize {
+        answers
+            .iter()
+            .filter(|action| matches!(action, Action::ToolAnswer(p) if p.allows_execution()))
+            .count()
+    }
+
+    /// The acceptance sequence: `e` on a shell call, the model's next call
+    /// pops up, and the reason the user types ("why", "a reason") must answer
+    /// nothing: zero approvals, zero saved rules.
+    #[test]
+    fn the_reason_typed_after_e_never_answers_the_next_approval() {
+        for reason in ["why", "always say yes"] {
+            let mut app = App::new(None);
+            app.approval_guard = Duration::ZERO;
+            approval_request(
+                &mut app,
+                "call-cat",
+                "shell",
+                object!({ "command": "cat a" }),
+            );
+            let mut answers = play(&mut app, &[KeyCode::Char('e')]);
+            approval_request(&mut app, "call-tree", "tree", object!({ "path": "." }));
+            app.approval_ui.opened = Instant::now().checked_sub(Duration::from_secs(1));
             assert_eq!(
-                app.on_event(&key(KeyCode::Enter)),
-                Action::ToolAnswer(permission),
-                "row {index}"
+                app.tool_approval
+                    .as_ref()
+                    .map(|request| request.id.as_str()),
+                Some("call-cat"),
+                "the next call waits behind the reason"
+            );
+            answers.extend(play(&mut app, &typed(reason)));
+            assert_eq!(app.denial_reason.as_deref(), Some(reason));
+            answers.extend(play(&mut app, &[KeyCode::Enter]));
+            assert_eq!(allows(&answers), 0, "{reason:?}: {answers:?}");
+            assert_eq!(
+                answers,
+                vec![Action::ToolDeny {
+                    reason: Some(reason.to_string())
+                }]
+            );
+            assert_eq!(
+                app.tool_approval
+                    .as_ref()
+                    .map(|request| request.id.as_str()),
+                Some("call-tree"),
+                "the next call is asked only once the reason went out"
             );
         }
     }
 
+    /// Esc on the reason denies without one; a paste lands in the reason,
+    /// never on an answer.
     #[test]
-    fn deny_and_explain_denies_then_hands_the_composer_over() {
+    fn the_reason_takes_a_paste_and_esc_skips_it() {
         let mut app = App::new(None);
         open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
-        app.focus = Focus::Explorer;
+        assert_eq!(app.on_event(&key(KeyCode::Char('e'))), Action::None);
         assert_eq!(
-            app.on_event(&key(KeyCode::Char('e'))),
-            Action::ToolAnswer(Permission::DenyOnce)
+            app.on_event(&Event::Paste("y\nalways".to_string())),
+            Action::None
         );
-        assert_eq!(app.focus, Focus::Composer);
-        assert!(app.take_denial_explanation());
-        assert!(!app.take_denial_explanation(), "said once");
+        assert_eq!(app.denial_reason.as_deref(), Some("y always"));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Esc)),
+            Action::ToolDeny { reason: None }
+        );
+        assert!(app.denial_reason.is_none());
+    }
+
+    /// Typing "yes always" into the composer as a dialog pops up approves
+    /// nothing, however long the dialog has been on screen.
+    #[test]
+    fn typing_into_the_composer_as_a_dialog_opens_approves_nothing() {
+        let mut app = App::new(None);
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+        play(&mut app, &typed("ye"));
+        approval_request(
+            &mut app,
+            "call-1",
+            "shell",
+            object!({ "command": "rm -r build" }),
+        );
+        app.approval_ui.opened = Instant::now().checked_sub(Duration::from_secs(2));
+        app.approval_ui.last_key = None;
+        let answers = play(&mut app, &typed("s always"));
+        assert_eq!(allows(&answers), 0, "{answers:?}");
+        assert!(app.tool_approval.is_some(), "the dialog is still waiting");
+        assert!(app.approval_ui.note().is_some(), "the dialog says why");
+        app.approval_ui.last_key = None;
+        app.on_event(&key(KeyCode::Down));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            Action::ToolAnswer(Permission::AllowOnce),
+            "↑↓ and Enter still answer"
+        );
+    }
+
+    /// Keys typed in a burst as the dialog appears keep it from answering
+    /// until the keyboard has been quiet for the whole guard.
+    #[test]
+    fn a_burst_of_typing_keeps_restarting_the_guard() {
+        let mut app = App::new(None);
+        app.approval_guard = approval::TYPE_THROUGH_GUARD;
+        approval_request(&mut app, "call-1", "shell", object!({ "command": "ls" }));
+        app.approval_ui.opened = Instant::now().checked_sub(Duration::from_millis(300));
+        let mut answers = Vec::new();
+        for code in typed("say yes") {
+            answers.extend(play(&mut app, &[code]));
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(allows(&answers), 0, "{answers:?}");
+    }
+
+    #[test]
+    fn deny_and_explain_waits_for_the_reason() {
+        let mut app = App::new(None);
+        open_approval(&mut app, "shell", object!({ "command": "cargo test" }));
+        assert_eq!(app.on_event(&key(KeyCode::Char('e'))), Action::None);
+        assert!(app.tool_approval.is_some(), "nothing is sent yet");
+        assert_eq!(
+            play(&mut app, &typed("use make")),
+            Vec::<Action>::new(),
+            "every letter goes to the reason"
+        );
+        app.on_event(&key(KeyCode::Backspace));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            Action::ToolDeny {
+                reason: Some("use mak".to_string())
+            }
+        );
     }
 
     /// A call the terminal could not show cannot be approved; it can still

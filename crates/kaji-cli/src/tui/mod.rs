@@ -156,32 +156,58 @@ fn apply_startup_theme() -> Option<String> {
     Some(format!("{err} — {fallback} applied"))
 }
 
-/// After "No, and tell the model why…": the reason travels as a message, the
-/// way any text typed during a turn does.
-const DENIAL_EXPLANATION_HINT: &str =
-    "Type why and press Enter: it goes to the model, queued while a turn runs (Ctrl+S sends it at once).";
-
-/// A session-wide or permanent grant must say what it just covered, in the
-/// same form the permission list stores — "autorisé" alone would hide that the
-/// answer widened `cargo test -p x` into every `cargo test`.
-fn tool_answer_note(req: &ToolApprovalRequest, permission: &Permission) -> String {
+/// How the answer reads on the call's own transcript line, after its outcome.
+fn tool_answer_label(permission: &Permission) -> &'static str {
     match permission {
-        Permission::AllowSession => format!(
-            "✓ {} allowed for this session: {}",
-            req.tool_name,
-            req.grant_label()
-        ),
-        Permission::AlwaysAllow => {
-            format!("✓ {} always allowed: {}", req.tool_name, req.grant_label())
-        }
-        other if other.allows_execution() => format!("✓ {} allowed", req.tool_name),
-        _ => format!("✗ {} denied", req.tool_name),
+        Permission::AllowOnce => "allowed by you",
+        Permission::AllowSession => "allowed by you for this session",
+        Permission::AlwaysAllow => "allowed by you, always",
+        Permission::DenyOnce | Permission::AlwaysDeny | Permission::Cancel => "denied by you",
     }
 }
 
-/// The header carries the session alone since the « hanko & forge » bar: the
-/// model reads once, on the bar's telemetry ([`model_label`]), and the provider
-/// is implied by it.
+/// A session-wide or permanent grant must say what it just covered, in the
+/// same form the permission list stores — "allowed" alone would hide that the
+/// answer widened `cargo test -p x` into every `cargo test`. Worded as a rule,
+/// never as a result, so it cannot be read as the call having run.
+fn tool_grant_note(req: &ToolApprovalRequest, permission: &Permission) -> Option<String> {
+    match permission {
+        Permission::AllowSession => Some(format!(
+            "{} rule for this session: {} may run {}",
+            theme::GATE_GLYPH,
+            req.tool_name,
+            req.grant_label()
+        )),
+        Permission::AlwaysAllow => Some(format!(
+            "{} rule saved for every project: {} may run {}",
+            theme::GATE_GLYPH,
+            req.tool_name,
+            req.grant_label()
+        )),
+        _ => None,
+    }
+}
+
+/// A delegated agent's call has no line of its own in this transcript: the
+/// answer gets one, saying whose call it was.
+fn delegated_answer_line(req: &ToolApprovalRequest, label: &str) -> String {
+    match &req.origin {
+        Some(agent) => format!(
+            "{} agent {agent}: {} {label}",
+            theme::GATE_GLYPH,
+            req.tool_name
+        ),
+        None => format!("{} {} {label}", theme::GATE_GLYPH, req.tool_name),
+    }
+}
+
+fn answer_delegated(id: &str, permission: Permission, note: Option<String>) {
+    kaji::agents::subagent_approval::answer(
+        id,
+        kaji::agents::subagent_approval::SubagentAnswer { permission, note },
+    );
+}
+
 fn build_header(session_id: &str) -> String {
     session_id.to_string()
 }
@@ -1310,10 +1336,18 @@ async fn event_loop(
     if let Some(line) = &disabled_checkpoints {
         app.push_system(&format!("{line} ({})", working_dir.display()));
     }
+    if let Some(notice) =
+        crate::commands::configure::check::sandbox_startup_notice(kaji::config::Config::global())
+            .await
+    {
+        app.push_system(&format!("{} {notice}", theme::GATE_GLYPH));
+    }
     let budget_lines = boot_budget_lines(&session_manager).await;
     if !budget_lines.is_empty() {
         app.push_system_lines(budget_lines);
     }
+    let mut subagent_approvals = kaji::agents::subagent_approval::subscribe(session_id);
+    let mut provider_stalls = kaji::agents::provider_stall::subscribe();
     if resume {
         apply_interrupted_turn_marker(
             &mut app,
@@ -1401,6 +1435,20 @@ async fn event_loop(
                         Err(_) => app.context_refreshing = false,
                     }
                 }
+            }
+            Ok(stall) = provider_stalls.recv() => {
+                if stall.session_id.as_deref() == Some(session_id) {
+                    app.note_provider_stall(stall);
+                }
+            }
+            Some(request) = subagent_approvals.recv() => {
+                app.open_tool_approval(ToolApprovalRequest {
+                    id: request.id,
+                    tool_name: request.tool_name,
+                    arguments: request.arguments,
+                    prompt: request.prompt,
+                    origin: Some(request.agent),
+                });
             }
             _ = tick.tick(), if app.turn_active || app.turn_pending || app.seal_unfolded() => {}
             _ = git_tick.tick() => app.request_git_refresh(),
@@ -1545,14 +1593,44 @@ async fn event_loop(
                     Action::GateReject => app.gate_reject(),
                     Action::ToolAnswer(permission) => {
                         if let Some(req) = app.take_tool_approval() {
-                            let note = tool_answer_note(&req, &permission);
-                            alongside_turn(&mut turn, &mut pending, agent.handle_confirmation(req.id, PermissionConfirmation {
-                                principal_type: PrincipalType::Tool,
-                                permission,
-                            })).await;
-                            app.push_system(&note);
-                            if app.take_denial_explanation() {
-                                app.push_system(DENIAL_EXPLANATION_HINT);
+                            let label = tool_answer_label(&permission);
+                            if !app.note_tool_answer(&req.id, label.to_string()) {
+                                app.push_system(&delegated_answer_line(&req, label));
+                            }
+                            if let Some(note) = tool_grant_note(&req, &permission) {
+                                app.push_system(&note);
+                            }
+                            if req.origin.is_some() {
+                                answer_delegated(&req.id, permission, None);
+                            } else {
+                                alongside_turn(&mut turn, &mut pending, agent.handle_confirmation(req.id, PermissionConfirmation {
+                                    principal_type: PrincipalType::Tool,
+                                    permission,
+                                })).await;
+                            }
+                        }
+                    }
+                    Action::ToolDeny { reason } => {
+                        if let Some(req) = app.take_tool_approval() {
+                            let label = match &reason {
+                                Some(_) => "denied by you, reason sent to the model",
+                                None => "denied by you",
+                            };
+                            if !app.note_tool_answer(&req.id, label.to_string()) {
+                                app.push_system(&delegated_answer_line(&req, label));
+                            }
+                            let note = reason.as_deref().map(kaji::agents::user_reason_note);
+                            if req.origin.is_some() {
+                                answer_delegated(&req.id, Permission::DenyOnce, note);
+                            } else {
+                                alongside_turn(&mut turn, &mut pending, agent.handle_confirmation_with_note(
+                                    req.id,
+                                    PermissionConfirmation {
+                                        principal_type: PrincipalType::Tool,
+                                        permission: Permission::DenyOnce,
+                                    },
+                                    note,
+                                )).await;
                             }
                         }
                     }
