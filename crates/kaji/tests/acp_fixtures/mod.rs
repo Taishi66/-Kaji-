@@ -262,7 +262,7 @@ impl RecordedPath {
                     });
                     rewritten.push_str("data: ");
                     rewritten.push_str(&event.to_string());
-                    rewritten.push_str(&line[line.trim_end().len()..]);
+                    rewritten.push_str(line.strip_prefix(line.trim_end()).unwrap_or_default());
                 }
                 None => rewritten.push_str(line),
             }
