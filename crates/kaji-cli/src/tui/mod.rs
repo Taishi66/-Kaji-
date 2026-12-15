@@ -458,8 +458,7 @@ fn status_read(agent: &Arc<Agent>, session_id: &str) -> StatusRead {
             .flatten();
             StatusSnapshot {
                 model: config.as_ref().map(|config| config.model_name.clone()),
-                context: context
-                    .map(|report| (report.used, config.and_then(|config| config.context_limit))),
+                context: context.map(|report| statusbar::status_context(&report)),
             }
         })
         .await

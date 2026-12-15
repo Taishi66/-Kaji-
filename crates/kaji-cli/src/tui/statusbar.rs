@@ -137,6 +137,11 @@ const DROP_ORDER: [Figure; 6] = [
 
 /// The live figures of the telemetry line, already worded. `None` hides a
 /// figure: no call made yet, no tool running, no agent alive.
+/// The context figures the status bar shows: what `/context` reports.
+pub fn status_context(report: &kaji::agents::ContextBreakdown) -> (usize, Option<usize>) {
+    (report.used, Some(report.limit).filter(|limit| *limit > 0))
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveFigures {
     pub context: String,
@@ -1082,5 +1087,23 @@ mod tests {
                 assert!(render_project(&app, width).width() <= usize::from(width));
             }
         }
+    }
+
+    #[test]
+    fn the_status_bar_measures_the_context_against_the_limit_context_reports() {
+        let report = kaji::agents::ContextBreakdown {
+            system: 1134,
+            hints: 0,
+            skills: 0,
+            mcp: 0,
+            tools: 3005,
+            memory: 0,
+            messages: 432,
+            used: 4653,
+            limit: 128_000,
+            last_reported: None,
+            compaction_threshold_pct: 60,
+        };
+        assert_eq!(status_context(&report), (4653, Some(128_000)));
     }
 }
