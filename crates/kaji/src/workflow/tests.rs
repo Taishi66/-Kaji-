@@ -877,7 +877,7 @@ async fn a_cancellation_is_logged_once_and_before_everything_it_causes() {
         .await;
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_agents(&runner, 1).await;
 
     tokio::join!(handle.cancel(), handle.cancel());
 
@@ -1120,11 +1120,7 @@ async fn a_decision_on_a_stage_without_a_gate_is_refused() {
 
     // `build` tourne encore : il n'est ni inconnu ni terminal, seule l'absence
     // de gate peut le refuser.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        handle.snapshot().stage("build").unwrap().state,
-        StageState::Running
-    );
+    wait_for_stage(&handle, "build", StageState::Running).await;
     assert_eq!(handle.approve("build"), GateVerdict::NoGate);
     assert_eq!(handle.deny("build"), GateVerdict::NoGate);
 
@@ -1202,7 +1198,7 @@ async fn cancelling_an_in_flight_agent_cuts_it_and_stops_the_dag() {
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_agents(&runner, 1).await;
     handle.cancel().await;
 
     let state = tokio::time::timeout(Duration::from_secs(5), run)
@@ -2037,14 +2033,10 @@ async fn a_paused_stage_holds_its_agents_until_it_is_resumed() {
     assert!(handle.pause("collecte").applied());
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_stage(&handle, "collecte", StageState::Paused).await;
     assert!(
         runner.started().is_empty(),
         "un stage en pause ne lance aucun de ses agents"
-    );
-    assert_eq!(
-        handle.snapshot().stage("collecte").unwrap().state,
-        StageState::Paused
     );
 
     assert!(handle.resume("collecte").applied());
@@ -2146,12 +2138,7 @@ stages:
     assert!(handle.pause("collecte").applied());
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        handle.snapshot().stage("collecte").unwrap().state,
-        StageState::Paused,
-        "l'annulation doit arriver pendant la pause, pas avant"
-    );
+    wait_for_stage(&handle, "collecte", StageState::Paused).await;
     handle.cancel().await;
 
     let state = tokio::time::timeout(Duration::from_secs(5), run)
@@ -2264,7 +2251,7 @@ stages:
     let handle = executor.handle();
     let run = tokio::spawn(executor.run());
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_agents(&runner, 2).await;
     assert!(handle.cancel_agent("collecte", "bloque"));
     assert!(
         !handle.cancel_agent("collecte", "fantome"),
