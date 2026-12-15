@@ -137,6 +137,15 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
             check_path_status(path)
         );
     }
+    match (config.team_error(), config.team()) {
+        (Some(error), _) => println!(
+            "{:<label_padding$}{} {error}",
+            "Team file:",
+            style("invalid, kaji does not start:").red()
+        ),
+        (None, Some(team)) => println!("{:<label_padding$}{}", "Team file:", team.path.display()),
+        (None, None) => {}
+    }
 
     if verbose {
         println!("\n{}", style("kaji Configuration:").cyan().bold());

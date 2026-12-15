@@ -216,7 +216,7 @@ an unknown key or an invalid value, 3 for a key the team file locks. Add
 | Command | What it does |
 |---|---|
 | `kaji configure --check [--offline]` | one line per item (team file, provider, model, each connector, CA, shell sandbox, telemetry) with `ok`, `warn` or `fail` and the fix; `--offline` contacts nothing |
-| `kaji doctor` | the same report on a configured machine |
+| `kaji doctor` | the same report on a configured machine; an invalid team file is reported first, and exit code 1 when the team file is invalid, a check fails or kaji is not set up yet |
 | `kaji configure --print-effective` | every key, its value and its source; secrets as `set` or `not set` |
 | `kaji configure get <KEY>` | the effective value |
 | `kaji configure set <KEY> <VALUE>` | saves a non-secret setting in the developer's file, checked like the settings screen; lists as comma-separated values (`KAJI_RECOMMENDED_MODELS a,b`); connector fields as `connectors.gitlab.url` |

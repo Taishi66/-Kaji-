@@ -611,3 +611,56 @@ fn a_team_file_with_a_typo_stops_kaji_but_not_the_check() {
         describe(&output)
     );
 }
+
+#[test]
+fn doctor_and_info_name_an_invalid_team_file_before_anything_else() {
+    let machine = Machine::new(fake_server());
+    machine.save_provider_key();
+    std::fs::write(
+        &machine.team_file,
+        "defaults:\n  KAJI_MODLE: fixture-model\n",
+    )
+    .unwrap();
+    let team_file = machine.team_file.display().to_string();
+
+    let doctor = machine.run(&["doctor"]);
+    assert_eq!(doctor.status.code(), Some(1), "{}", describe(&doctor));
+    let text = stdout(&doctor);
+    let first_finding = text
+        .lines()
+        .find(|line| line.starts_with("fail") || line.starts_with("warn"))
+        .unwrap_or_default();
+    assert!(
+        first_finding.starts_with("fail  Team file")
+            && first_finding.contains(&team_file)
+            && first_finding.contains("unknown key `KAJI_MODLE`"),
+        "{}",
+        describe(&doctor)
+    );
+    assert!(!text.contains("pick a provider"), "{}", describe(&doctor));
+
+    let info = machine.run(&["info"]);
+    let text = stdout(&info);
+    assert!(
+        text.contains(&team_file) && text.contains("unknown key `KAJI_MODLE`"),
+        "{}",
+        describe(&info)
+    );
+}
+
+#[test]
+fn doctor_fails_on_a_machine_that_is_not_set_up() {
+    let machine = Machine::new(fake_server());
+    let doctor = machine
+        .command(&["doctor"])
+        .env_remove("KAJI_TEAM_CONFIG")
+        .env("OLLAMA_HOST", "127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert_eq!(doctor.status.code(), Some(1), "{}", describe(&doctor));
+    assert!(
+        stdout(&doctor).contains("kaji is not set up yet"),
+        "{}",
+        describe(&doctor)
+    );
+}
