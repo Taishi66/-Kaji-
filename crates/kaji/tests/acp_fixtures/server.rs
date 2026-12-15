@@ -132,11 +132,13 @@ impl Connection for AcpServerConnection {
             openai.uri(),
             &config.builtins,
             data_root.as_path(),
-            config.kaji_mode,
+            super::ServerMode {
+                mode: config.kaji_mode,
+                lock: config.mode_lock.clone(),
+            },
             config.provider_factory,
             &config.current_model,
             config.disable_session_naming,
-            config.mode_lock.clone(),
         )
         .await;
 

@@ -1371,7 +1371,7 @@ impl Config {
     }
 
     pub fn set_kaji_mode(&self, v: impl Into<KajiMode>) -> Result<(), ConfigError> {
-        self.set_param("KAJI_MODE", &v.into())
+        self.set_param("KAJI_MODE", v.into())
     }
 }
 // KAJI_PROVIDER and KAJI_MODEL are handled by crate::config::providers

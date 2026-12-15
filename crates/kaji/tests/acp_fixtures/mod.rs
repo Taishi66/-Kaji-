@@ -446,17 +446,26 @@ pub async fn serve_agent_in_process(agent: Arc<KajiAcpAgent>) -> (DuplexTranspor
     (transport, handle)
 }
 
+/// The server's configured mode, and the team's lock on it if any.
+pub struct ServerMode {
+    pub mode: KajiMode,
+    pub lock: Option<kaji::config::ModeLock>,
+}
+
 #[allow(dead_code)]
 pub async fn spawn_acp_server_in_process(
     openai_base_url: &str,
     builtins: &[String],
     data_root: &std::path::Path,
-    kaji_mode: KajiMode,
+    server_mode: ServerMode,
     provider_factory: Option<AcpProviderFactory>,
     current_model: &str,
     disable_session_naming: bool,
-    mode_lock: Option<kaji::config::ModeLock>,
 ) -> (DuplexTransport, JoinHandle<()>, Arc<PermissionManager>) {
+    let ServerMode {
+        mode: kaji_mode,
+        lock: mode_lock,
+    } = server_mode;
     fs::create_dir_all(data_root).unwrap();
     // TODO: Paths::in_state_dir is global, ignoring per-test data_root
     fs::create_dir_all(Paths::in_state_dir("logs")).unwrap();

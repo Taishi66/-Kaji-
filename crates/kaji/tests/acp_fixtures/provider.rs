@@ -159,11 +159,13 @@ impl Connection for AcpProviderConnection {
             openai.uri(),
             &config.builtins,
             data_root.as_path(),
-            kaji_mode,
+            super::ServerMode {
+                mode: kaji_mode,
+                lock: config.mode_lock.clone(),
+            },
             config.provider_factory,
             &current_model,
             config.disable_session_naming,
-            config.mode_lock.clone(),
         )
         .await;
 

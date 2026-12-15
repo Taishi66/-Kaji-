@@ -335,7 +335,7 @@ async fn create_run_session(
         .model_config(model_config)
         .apply()
         .await?;
-    Ok(session_manager.get_session(&session.id, false).await?)
+    session_manager.get_session(&session.id, false).await
 }
 
 /// The mode the run's agents work under: the one a session started here
