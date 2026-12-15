@@ -4,12 +4,9 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, Role};
 use serde_json::{json, Value};
 use tracing::Span;
 
-pub(super) const CAPTURE_MESSAGE_CONTENT_ENV: &str =
-    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
-
-pub(super) fn capture_message_content() -> bool {
-    std::env::var(CAPTURE_MESSAGE_CONTENT_ENV).is_ok_and(|value| value.eq_ignore_ascii_case("true"))
-}
+pub(super) use crate::telemetry_policy::capture_message_content;
+#[cfg(test)]
+pub(super) use crate::telemetry_policy::CAPTURE_MESSAGE_CONTENT_ENV;
 
 pub(super) fn input_messages_json(messages: &[Message]) -> String {
     Value::Array(messages.iter().map(message_json).collect()).to_string()

@@ -1,7 +1,11 @@
+use super::content_gate::{
+    ContentFreeLoggerProvider, ContentGatedSpanExporter, EXPORTED_LOG_ATTRIBUTES,
+};
+use crate::telemetry_policy::capture_message_content;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::{global, KeyValue};
 use opentelemetry_appender_tracing::layer::{OpenTelemetryTracingBridge, TracingSpanAttributes};
-use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::resource::{EnvResourceDetector, TelemetryResourceDetector};
@@ -10,14 +14,13 @@ use opentelemetry_sdk::Resource;
 use std::env;
 use std::sync::{Arc, Mutex};
 use tracing::{Level, Metadata};
-use tracing_opentelemetry::{MetricsLayer, OpenTelemetryLayer};
+use tracing_opentelemetry::MetricsLayer;
 use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::Layer as _;
 
-pub type OtlpTracingLayer =
-    OpenTelemetryLayer<tracing_subscriber::Registry, opentelemetry_sdk::trace::Tracer>;
 pub type OtlpMetricsLayer = MetricsLayer<tracing_subscriber::Registry, SdkMeterProvider>;
-pub type OtlpLogsLayer = OpenTelemetryTracingBridge<SdkLoggerProvider, SdkLogger>;
+pub type BoxedLayer =
+    Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>;
 pub type OtlpResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 static TRACER_PROVIDER: Mutex<Option<SdkTracerProvider>> = Mutex::new(None);
@@ -307,13 +310,13 @@ pub fn init_otlp_layers(
     > = Vec::new();
 
     if let Ok(layer) = create_otlp_tracing_layer() {
-        layers.push(layer.with_filter(create_otlp_tracing_filter()).boxed());
+        layers.push(layer);
     }
     if let Ok(layer) = create_otlp_metrics_layer() {
         layers.push(layer.with_filter(create_otlp_metrics_filter()).boxed());
     }
-    if let Ok(bridge) = create_otlp_logs_layer() {
-        layers.push(bridge.with_filter(create_otlp_logs_filter()).boxed());
+    if let Ok(layer) = create_otlp_logs_layer() {
+        layers.push(layer);
     }
 
     if !layers.is_empty() {
@@ -323,7 +326,37 @@ pub fn init_otlp_layers(
     layers
 }
 
-fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
+/// The traces layer kaji installs over `provider`. Content is stripped by the
+/// provider's exporter, see [`ContentGatedSpanExporter`].
+pub fn traces_layer(provider: &SdkTracerProvider) -> BoxedLayer {
+    tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("kaji"))
+        .with_filter(create_otlp_tracing_filter())
+        .boxed()
+}
+
+/// The logs layer kaji installs over `provider`: full records when content
+/// capture is on, otherwise only WARN and ERROR records from kaji's own
+/// crates, reduced to severity, target, callsite and session identifiers.
+pub fn logs_layer(provider: &SdkLoggerProvider) -> BoxedLayer {
+    let span_attributes =
+        || TracingSpanAttributes::allowlist(EXPORTED_LOG_ATTRIBUTES.iter().copied());
+    if capture_message_content() {
+        OpenTelemetryTracingBridge::builder(provider)
+            .with_tracing_span_attributes(span_attributes())
+            .build()
+            .with_filter(create_otlp_logs_filter())
+            .boxed()
+    } else {
+        OpenTelemetryTracingBridge::builder(&ContentFreeLoggerProvider(provider.clone()))
+            .with_tracing_span_attributes(span_attributes())
+            .build()
+            .with_filter(create_content_free_logs_filter())
+            .boxed()
+    }
+}
+
+fn create_otlp_tracing_layer() -> OtlpResult<BoxedLayer> {
     let exporter = signal_exporter("traces").ok_or("Traces not enabled")?;
     let resource = create_resource();
 
@@ -334,19 +367,20 @@ fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
                 return Err("OTLP traces protocol is grpc but kaji was built without grpc-tonic; skipping traces exporter".into());
             }
             let rt = get_or_create_otel_rt()?;
-            let exporter = TokioSpanExporter {
+            let exporter = ContentGatedSpanExporter::new(TokioSpanExporter {
                 inner: opentelemetry_otlp::SpanExporter::builder()
                     .with_http()
                     .build()?,
                 rt,
-            };
+            });
             SdkTracerProvider::builder()
                 .with_batch_exporter(exporter)
                 .with_resource(resource)
                 .build()
         }
         ExporterType::Console => {
-            let exporter = opentelemetry_stdout::SpanExporter::default();
+            let exporter =
+                ContentGatedSpanExporter::new(opentelemetry_stdout::SpanExporter::default());
             SdkTracerProvider::builder()
                 .with_simple_exporter(exporter)
                 .with_resource(resource)
@@ -356,10 +390,10 @@ fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
     };
 
     global::set_tracer_provider(tracer_provider.clone());
-    let tracer = tracer_provider.tracer("kaji");
+    let layer = traces_layer(&tracer_provider);
     *TRACER_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracer_provider);
 
-    Ok(tracing_opentelemetry::layer().with_tracer(tracer))
+    Ok(layer)
 }
 
 // TODO: remove once https://github.com/open-telemetry/opentelemetry-rust/pull/3351 is released.
@@ -414,7 +448,7 @@ fn create_otlp_metrics_layer() -> OtlpResult<OtlpMetricsLayer> {
     Ok(MetricsLayer::new(meter_provider))
 }
 
-fn create_otlp_logs_layer() -> OtlpResult<OtlpLogsLayer> {
+fn create_otlp_logs_layer() -> OtlpResult<BoxedLayer> {
     let exporter = signal_exporter("logs").ok_or("Logs not enabled")?;
     let resource = create_resource();
 
@@ -446,17 +480,10 @@ fn create_otlp_logs_layer() -> OtlpResult<OtlpLogsLayer> {
         ExporterType::None => return Err("Logs exporter set to none".into()),
     };
 
-    let bridge = OpenTelemetryTracingBridge::builder(&logger_provider)
-        .with_tracing_span_attributes(TracingSpanAttributes::allowlist([
-            "session.id",
-            "session.user",
-            "session.host",
-            "session.agent_type",
-        ]))
-        .build();
+    let layer = logs_layer(&logger_provider);
     *LOGGER_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(logger_provider);
 
-    Ok(bridge)
+    Ok(layer)
 }
 
 pub fn is_otlp_initialized() -> bool {
@@ -566,6 +593,15 @@ fn create_otlp_logs_filter() -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
         !OTLP_LOGS_SUPPRESSED_TARGETS
             .iter()
             .any(|suppressed| target.starts_with(suppressed))
+    })
+}
+
+/// Logs filter while content capture is off: WARN and ERROR (or stricter, per
+/// `otel_logs_level`) from kaji's own crates only.
+fn create_content_free_logs_filter() -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
+    let min_level = otel_logs_level().min(Level::WARN);
+    FilterFn::new(move |metadata: &Metadata<'_>| {
+        metadata.level() <= &min_level && metadata.target().starts_with("kaji")
     })
 }
 

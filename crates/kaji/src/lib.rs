@@ -54,6 +54,7 @@ pub mod slash_commands;
 pub mod source_roots;
 pub mod sources;
 pub mod subprocess;
+pub mod telemetry_policy;
 #[cfg(test)]
 mod test_home;
 #[cfg(test)]
