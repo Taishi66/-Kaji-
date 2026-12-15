@@ -1,0 +1,232 @@
+# Team setup: rolling kaji out to a team
+
+This guide is for the administrator who installs kaji on the developers'
+machines. A **team file** gives every machine the same provider, gateway,
+permissions, connectors and telemetry. Each developer then only adds what is
+personal: their own API key and tokens.
+
+Everything below runs without a terminal UI, so it works from a provisioning
+script, an MDM job or a container entrypoint.
+
+## 1. Where kaji looks for the team file
+
+| Situation | Path |
+|---|---|
+| Linux | `/etc/kaji/team.yaml` |
+| macOS | `/Library/Application Support/kaji/team.yaml` |
+| Windows | `%PROGRAMDATA%\kaji\team.yaml` (usually `C:\ProgramData\kaji\team.yaml`) |
+| Any OS, containers, CI | the file named by the environment variable `KAJI_TEAM_CONFIG`, for example `KAJI_TEAM_CONFIG=/opt/team/kaji-team.yaml` |
+
+- `KAJI_TEAM_CONFIG` replaces the system path; it does not add to it.
+- A missing system file means "no team file". A file named by
+  `KAJI_TEAM_CONFIG` that does not exist is an error.
+- The file must be readable by every developer and writable only by
+  administrators: `sudo install -m 0644 -o root -g root team.yaml /etc/kaji/team.yaml`
+  on Linux, `sudo install -m 0644 -o root -g wheel team.yaml "/Library/Application Support/kaji/team.yaml"` on macOS.
+
+Each developer's own settings stay in `~/.config/kaji/config.yaml` (Linux and
+macOS; `XDG_CONFIG_HOME` moves it). Their secrets go to the system keyring
+(Secret Service on Linux, Keychain on macOS), or to
+`~/.config/kaji/secrets.yaml` when no keyring is available or
+`KAJI_DISABLE_KEYRING=1` is set.
+
+## 2. Format
+
+YAML with two sections, both optional:
+
+- `defaults:` values a developer may override in their own config file or
+  environment.
+- `locked:` values nobody can override: not the developer's file, not
+  environment variables. `kaji configure set` refuses them (exit code 3) and
+  the settings screen shows them as locked.
+
+Rules:
+
+- Only the keys listed in section 5 are accepted. Any other key, or a third
+  section, is an error that names the key: a typo never silently drops a
+  setting.
+- **No secret, ever.** A key that names a secret (`*_API_KEY`, `*_TOKEN`,
+  `*_SECRET`, `*_PASSWORD`, `*_KEY`, `*_CUSTOM_HEADERS`, connector tokens),
+  and `envs:` or `headers:` with values inside an extension, make the whole
+  file invalid.
+- A key may appear in one section only.
+- `never_allow` goes under `locked:` only.
+- When the file is invalid, kaji refuses to start and prints why;
+  `kaji configure --check`, `kaji configure --print-effective`, `kaji doctor`
+  and `kaji info` still run so the problem can be diagnosed.
+
+## 3. Precedence
+
+From strongest to weakest:
+
+1. `locked:` in the team file
+2. environment variables (`KAJI_MODEL=...`)
+3. the developer's `~/.config/kaji/config.yaml`
+4. files listed in `KAJI_ADDITIONAL_CONFIG_FILES`
+5. `defaults:` in the team file
+6. `/etc/kaji/config.yaml` (Linux and macOS) or `%PROGRAMDATA%\kaji\config.yaml`
+
+`connectors:` and `extensions:` merge field by field: locking
+`connectors.gitlab.url` still lets a developer set
+`connectors.gitlab.ca_cert_path`. `never_allow` rules from the team file are
+added to the developer's own rules; they are never replaced.
+
+`kaji configure --print-effective` shows, for every key, the value in force
+and where it comes from.
+
+## 4. Complete example
+
+Replace every `<...>` placeholder before installing the file.
+
+```yaml
+# /etc/kaji/team.yaml
+locked:
+  # Every request goes through the company gateway.
+  KAJI_PROVIDER: litellm
+  LITELLM_HOST: <GATEWAY_URL>            # e.g. https://llm-gateway.<your-domain>
+  KAJI_CA_CERT_PATH: /etc/ssl/certs/<company-ca>.pem
+  KAJI_SHELL_SANDBOX: workspace          # 'off' or 'workspace'
+  never_allow:
+    - shell(rm -rf *)
+    - shell(git push --force *)
+  otel_exporter_otlp_endpoint: <OTLP_COLLECTOR_URL>   # e.g. http://otel-collector.<your-domain>:4318
+  otel_instrumentation_genai_capture_message_content: false
+  connectors:
+    gitlab:
+      url: <GITLAB_URL>                  # e.g. https://gitlab.<your-domain>
+    redmine:
+      url: <REDMINE_URL>
+    sonarqube:
+      url: <SONARQUBE_URL>
+    okd:
+      url: <OKD_API_URL>                 # e.g. https://api.<cluster>.<your-domain>:6443
+      namespaces: [<NAMESPACE_1>, <NAMESPACE_2>]
+
+defaults:
+  KAJI_MODEL: <DEFAULT_MODEL_ID>
+  KAJI_RECOMMENDED_MODELS: [<DEFAULT_MODEL_ID>, <FAST_MODEL_ID>]
+  KAJI_MODE: smart_approve               # auto, approve, smart_approve or chat
+  KAJI_TEAM_LABEL: <TEAM_LABEL>          # letters, digits, - _ . only
+  extensions:
+    computercontroller:
+      enabled: false
+```
+
+For an Azure OpenAI gateway, use instead:
+
+```yaml
+locked:
+  KAJI_PROVIDER: azure_openai
+  AZURE_OPENAI_ENDPOINT: <AZURE_ENDPOINT_URL>
+  AZURE_OPENAI_DEPLOYMENT_NAME: <DEPLOYMENT_NAME>
+  AZURE_OPENAI_API_VERSION: <API_VERSION>
+```
+
+Check the file on the machine where it is installed:
+
+```sh
+kaji configure --check --offline
+```
+
+The first line reports the team file: `ok    Team file      /etc/kaji/team.yaml: 8 locked, 5 defaults` (one per top-level key),
+or `fail` with the key at fault.
+
+## 5. Keys a team file accepts
+
+Every key below may go under `defaults:` or `locked:` (except `never_allow`:
+`locked:` only).
+
+| Key | Value |
+|---|---|
+| `KAJI_PROVIDER` | provider id (`kaji configure` lists them; e.g. `litellm`, `openai`, `anthropic`, `azure_openai`, `ollama`) |
+| `KAJI_MODEL` | model id |
+| `KAJI_RECOMMENDED_MODELS` | list of model ids shown first on the model screen |
+| `ANTHROPIC_HOST`, `OPENAI_HOST`, `OPENAI_BASE_URL`, `LITELLM_HOST`, `AZURE_OPENAI_ENDPOINT`, `AZURE_FOUNDRY_ENDPOINT`, `OPENROUTER_HOST`, `GOOGLE_HOST`, `DATABRICKS_HOST`, `SNOWFLAKE_HOST`, `XAI_HOST`, `GITHUB_COPILOT_HOST` | `http://` or `https://` address |
+| `OLLAMA_HOST` | address or `host:port` |
+| `OPENAI_BASE_PATH`, `OPENAI_ORGANIZATION`, `OPENAI_PROJECT`, `LITELLM_BASE_PATH`, `AZURE_OPENAI_DEPLOYMENT_NAME`, `AZURE_OPENAI_API_VERSION`, `AZURE_FOUNDRY_API_VERSION`, `AZURE_FOUNDRY_MODEL`, `GCP_PROJECT_ID`, `GCP_LOCATION`, `AWS_REGION`, `AWS_PROFILE` | text |
+| `OPENAI_TIMEOUT`, `LITELLM_TIMEOUT`, `OLLAMA_TIMEOUT` | seconds |
+| `KAJI_MODE` | `auto`, `approve`, `smart_approve` or `chat` |
+| `never_allow` | list of rules, `locked:` only, `tool` or `tool(argument)`; a trailing ` *` matches any argument that starts with the text before it. Examples: `shell(rm -rf *)`, `shell(git push --force *)`, `fetch` |
+| `KAJI_SHELL_SANDBOX` | `off` or `workspace`; the environment variable of the same name wins unless the key is locked |
+| `connectors` | `gitlab`, `redmine`, `sonarqube`, `okd`, each with `url` (https, or http on loopback only), `ca_cert_path`, and for `okd` `namespaces` |
+| `KAJI_CA_CERT_PATH` | absolute path of a PEM file with the company CA |
+| `otel_exporter_otlp_endpoint` | `http://` or `https://` address of an OTLP/HTTP collector |
+| `otel_exporter_otlp_timeout` | milliseconds |
+| `otel_instrumentation_genai_capture_message_content` | `true` or `false` (default `false`: no prompt, reply or tool argument is exported) |
+| `KAJI_TEAM_LABEL` | label added to telemetry as the resource attribute `kaji.team` |
+| `extensions` | per extension: `enabled: true/false`, or a full extension entry without secrets |
+
+The workspace sandbox needs `/usr/bin/bwrap` (bubblewrap) on Linux and
+`/usr/bin/sandbox-exec` on macOS; `kaji configure --check` says whether it
+works on the machine.
+
+## 6. Silent rollout (no question asked)
+
+Run as root (or from the MDM job) on each machine:
+
+```sh
+# 1. Install the team file
+sudo install -d -m 0755 /etc/kaji
+sudo install -m 0644 team.yaml /etc/kaji/team.yaml
+```
+
+Then, as the developer (their session, their keyring), with the developer's
+own key and tokens supplied by your secret distribution tool through standard
+input, never on the command line:
+
+```sh
+# 2. Personal secrets, one per command, read from stdin
+printf '%s' "$DEVELOPER_LITELLM_KEY" | kaji configure secret set LITELLM_API_KEY
+printf '%s' "$DEVELOPER_GITLAB_TOKEN" | kaji configure secret set KAJI_GITLAB_TOKEN
+printf '%s' "$DEVELOPER_REDMINE_KEY" | kaji configure secret set KAJI_REDMINE_API_KEY
+printf '%s' "$DEVELOPER_SONAR_TOKEN" | kaji configure secret set KAJI_SONARQUBE_TOKEN
+printf '%s' "$DEVELOPER_OKD_TOKEN"   | kaji configure secret set KAJI_OKD_TOKEN
+
+# 3. Verify: exit code 0 when everything answers
+kaji configure --check --format json > /var/tmp/kaji-check.json
+```
+
+The name of the provider key depends on the provider: `kaji configure secret list`
+prints the names kaji reads for the configured provider and connectors, each as
+`set` or `not set`.
+
+When the provider key and the team's provider and model are all present, the
+first `kaji` start goes straight to a session: no setup screen.
+
+## 7. First run by the developer (interactive)
+
+If the secrets were not distributed, the developer runs `kaji`. The setup
+opens on one screen that lists what the team file set (`locked` or `default`)
+and what is still needed, then asks only for that:
+
+1. the provider key (checked with one read-only call: the provider's model list);
+2. the token of each connector the team file set; when `GITLAB_TOKEN`,
+   `REDMINE_API_KEY` or `SONARQUBE_TOKEN` is already in the environment, one
+   keystroke imports it; each token is checked read-only (who it belongs to)
+   before it is saved.
+
+Esc at any point leaves nothing saved.
+
+## 8. Commands for scripts
+
+All exit with 0 on success, 1 when a check fails or a key has no value, 2 for
+an unknown key or an invalid value, 3 for a key the team file locks. Add
+`--format json` for machine-readable output.
+
+| Command | What it does |
+|---|---|
+| `kaji configure --check [--offline]` | one line per item (team file, provider, model, each connector, CA, shell sandbox, telemetry) with `ok`, `warn` or `fail` and the fix; `--offline` contacts nothing |
+| `kaji doctor` | the same report on a configured machine |
+| `kaji configure --print-effective` | every key, its value and its source; secrets as `set` or `not set` |
+| `kaji configure get <KEY>` | the effective value |
+| `kaji configure set <KEY> <VALUE>` | saves a non-secret setting in the developer's file, checked like the settings screen; lists as comma-separated values (`KAJI_RECOMMENDED_MODELS a,b`); connector fields as `connectors.gitlab.url` |
+| `kaji configure unset <KEY>` | removes it from the developer's file |
+| `kaji configure secret set <NAME>` | stores a secret read from stdin |
+| `kaji configure secret list` | secret names, `set` or `not set` |
+| `kaji configure secret unset <NAME>` | removes a stored secret |
+
+## 9. Changing the team file later
+
+Edit the file in place; every new kaji process reads it at start. Check one
+machine with `kaji configure --check` after each change. Values a developer
+saved before a key became locked stay in their file but no longer apply.
