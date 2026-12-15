@@ -3379,7 +3379,7 @@ impl Agent {
             "reply_stream",
             trace_output = tracing::field::Empty,
             session.id = %session_config.id,
-            session.user = %crate::session_context::session_user(),
+            session.user = %crate::telemetry_policy::user_hash(),
             session.host = %crate::session_context::session_host(),
             session.agent_type = "kaji",
             gen_ai.operation.name = "invoke_agent",

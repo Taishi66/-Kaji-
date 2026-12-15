@@ -274,17 +274,29 @@ pub fn promote_config_to_env(config: &crate::config::Config) {
     }
 }
 
-fn create_resource() -> Resource {
-    use crate::session_context::{session_host, session_user};
+fn identity_attributes() -> Vec<KeyValue> {
+    use crate::session_context::session_host;
+    use crate::telemetry_policy::{project_hash, user_hash};
 
+    let mut attributes = vec![
+        KeyValue::new("service.name", "kaji"),
+        KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+        KeyValue::new("service.namespace", "kaji"),
+        KeyValue::new("host.name", session_host()),
+        KeyValue::new("user.hash", user_hash()),
+    ];
+    if let Ok(working_dir) = env::current_dir() {
+        attributes.push(KeyValue::new(
+            "kaji.project.hash",
+            project_hash(&working_dir),
+        ));
+    }
+    attributes
+}
+
+fn create_resource() -> Resource {
     let mut builder = Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", "kaji"),
-            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-            KeyValue::new("service.namespace", "kaji"),
-            KeyValue::new("host.name", session_host()),
-            KeyValue::new("user.name", session_user()),
-        ])
+        .with_attributes(identity_attributes())
         .with_detector(Box::new(EnvResourceDetector::new()))
         .with_detector(Box::new(TelemetryResourceDetector));
 
@@ -658,7 +670,7 @@ pub fn shutdown_otlp() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_context::{session_host, session_user};
+    use crate::session_context::session_user;
     use kaji_test_support::otel::clear_otel_env;
     use opentelemetry_sdk::metrics::Temporality;
     use test_case::test_case;
@@ -816,7 +828,11 @@ mod tests {
         );
         assert_eq!(get("service.namespace").as_deref(), Some("kaji"));
         assert!(get("host.name").is_some(), "host.name should be set");
-        assert!(get("user.name").is_some(), "user.name should be set");
+        assert_eq!(get("user.name"), None, "the raw login is never exported");
+        let user_hash = get("user.hash").expect("user.hash should be set");
+        assert_eq!(user_hash.len(), 16);
+        assert_ne!(user_hash, session_user());
+        assert!(get("kaji.project.hash").is_some());
     }
 
     #[test]
@@ -869,7 +885,7 @@ mod tests {
         assert_eq!(get("service.name").as_deref(), Some("custom"));
         assert_eq!(get("deployment.environment").as_deref(), Some("prod"));
         assert!(get("host.name").is_some());
-        assert!(get("user.name").is_some());
+        assert!(get("user.hash").is_some());
     }
 
     /// Verify that OTLP layers initialize without panicking even when no
@@ -894,7 +910,7 @@ mod tests {
     #[test_case(
         &[],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "kaji"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "kaji"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes(identity_attributes())
             .with_detector(Box::new(TelemetryResourceDetector))
             .build();
         "no env vars uses kaji defaults"
@@ -902,7 +918,7 @@ mod tests {
     #[test_case(
         &[("OTEL_SERVICE_NAME", "custom")],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "kaji"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "kaji"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes(identity_attributes())
             .with_detector(Box::new(TelemetryResourceDetector))
             .with_service_name("custom")
             .build();
@@ -911,7 +927,7 @@ mod tests {
     #[test_case(
         &[("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=prod")],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "kaji"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "kaji"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes(identity_attributes())
             .with_detector(Box::new(TelemetryResourceDetector))
             .with_attribute(KeyValue::new("deployment.environment", "prod"))
             .build();
@@ -920,7 +936,7 @@ mod tests {
     #[test_case(
         &[("OTEL_SERVICE_NAME", "custom"), ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=prod")],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "kaji"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "kaji"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes(identity_attributes())
             .with_detector(Box::new(TelemetryResourceDetector))
             .with_service_name("custom")
             .with_attribute(KeyValue::new("deployment.environment", "prod"))

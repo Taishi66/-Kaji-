@@ -36,8 +36,8 @@ pub fn session_id_request_builder() -> kaji_providers::api_client::RequestBuilde
     })
 }
 
-/// Local OS user running kaji, shared by the OTLP `user.name` resource
-/// attribute and the `session.user` span attribute so the two never drift.
+/// Local OS user running kaji. Never exported as is: telemetry carries
+/// [`crate::telemetry_policy::user_hash`] instead.
 pub fn session_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
