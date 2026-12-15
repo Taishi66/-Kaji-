@@ -105,12 +105,27 @@ Metadata symbolic links are refused by this backend. On macOS, the backend uses
 the system's sandbox-exec. Other platforms refuse requested isolated execution.
 
 Unset `KAJI_SHELL_SANDBOX`, or set it to `off`, for host execution in a
-separately launched process. The boundary covers the native shell and its children;
-other tools, MCP servers and hooks retain their own access. Files and secrets
-already inside the project remain readable. See the
+separately launched process. Files and secrets already inside the project remain
+readable. See the
 [sandbox design](docs/superpowers/specs/2026-10-21-shell-sandbox-design.md) and
 [Linux backend design](docs/superpowers/specs/2026-10-21-linux-shell-sandbox-design.md)
 for scope and backend limitations.
+
+What `workspace` mode covers beyond the shell: recipe retry checks and
+`on_failure` commands run inside the same sandbox; an ACP client's terminal is
+never used for the shell; the `write` and `edit` tools (including writes an ACP
+client performs), computercontroller document and cache writes, and a
+subagent's working directory are refused outside the session's project or
+inside its `.git`, `.kaji`, `.agents` or `.codex` (symbolic links resolved);
+computercontroller `automation_script` and `computer_control`, and creating or
+starting scheduled recipe runs, are refused with a message naming the mode.
+What it does not cover: MCP servers, hooks and project hooks you configure,
+providers that delegate to another command-line agent, and ACP agents, keep
+your own access; reads by the read, tree, image and document tools
+are not confined; kaji's own web tools, connectors and `web_scrape` still reach
+the network; kaji still writes its own sessions, caches and apps outside the
+project; and an in-process write can still reach a file hard-linked into the
+project or race a path change between the check and the write.
 
 The terminal status update under validation separates model/context information
 from recorded session spending. Context is an estimate against the configured
