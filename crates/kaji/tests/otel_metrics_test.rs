@@ -1,7 +1,9 @@
 //! Team-level metrics: both agent loops emit the same instruments with the
 //! same label keys for the same scripted turn, every label key is on the
 //! allowlist, and no prompt, tool argument, tool output or background command
-//! reaches a metric, whatever the content switch says.
+//! reaches a metric, whatever the content switch says. The meter provider is
+//! the one kaji installs, so the allowlist holds for every metric, including
+//! counters recorded through `tracing` events.
 
 #![cfg(feature = "otel")]
 
@@ -13,6 +15,7 @@ use kaji::agents::{Agent, AgentConfig, ExtensionConfig, KajiPlatform, SessionCon
 use kaji::config::permission::PermissionManager;
 use kaji::config::KajiMode;
 use kaji::conversation::message::{Message, MessageContent};
+use kaji::otel::otlp::meter_provider_builder;
 use kaji::providers::base::{stream_from_single_message, MessageStream, Provider};
 use kaji::session::session_manager::SessionType;
 use kaji::session::SessionManager;
@@ -205,10 +208,7 @@ async fn collect_turn(agent_loop: Loop, capture: bool, scenario: Scenario) -> Ve
     }
     let _otel = kaji_test_support::otel::clear_otel_env(&overrides);
 
-    let exporter = InMemoryMetricExporter::default();
-    let meter_provider = SdkMeterProvider::builder()
-        .with_reader(PeriodicReader::builder(exporter.clone()).build())
-        .build();
+    let (exporter, meter_provider) = in_memory_meter_provider();
     opentelemetry::global::set_meter_provider(meter_provider.clone());
     let subscriber = tracing_subscriber::registry().with(MetricsLayer::new(meter_provider.clone()));
     let subscriber_guard = tracing::subscriber::set_default(subscriber);
@@ -277,8 +277,22 @@ async fn collect_turn(agent_loop: Loop, capture: bool, scenario: Scenario) -> Ve
 
     drop(agent);
     drop(subscriber_guard);
-    meter_provider.force_flush().unwrap();
+    exported_points(&exporter, meter_provider)
+}
 
+fn in_memory_meter_provider() -> (InMemoryMetricExporter, SdkMeterProvider) {
+    let exporter = InMemoryMetricExporter::default();
+    let meter_provider = meter_provider_builder()
+        .with_reader(PeriodicReader::builder(exporter.clone()).build())
+        .build();
+    (exporter, meter_provider)
+}
+
+fn exported_points(
+    exporter: &InMemoryMetricExporter,
+    meter_provider: SdkMeterProvider,
+) -> Vec<Point> {
+    meter_provider.force_flush().unwrap();
     let mut points = Vec::new();
     for resource_metrics in exporter.get_finished_metrics().unwrap() {
         for scope in resource_metrics.scope_metrics() {
@@ -467,4 +481,67 @@ async fn no_content_reaches_a_metric_whatever_the_switch() {
             }
         }
     }
+}
+
+#[test]
+fn a_careless_tracing_metric_keeps_only_allowlisted_labels() {
+    let (exporter, meter_provider) = in_memory_meter_provider();
+    let subscriber = tracing_subscriber::registry().with(MetricsLayer::new(meter_provider.clone()));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            monotonic_counter.kaji.careless_counter = 1,
+            recipe_name = COMMAND_SENTINEL,
+            user.name = PROMPT_SENTINEL,
+            session.id = "session-7",
+            gen_ai.tool.name = "shell",
+            "careless counter {ARGUMENT_SENTINEL}"
+        );
+        tracing::info!(
+            histogram.kaji.careless_histogram = 2.5,
+            path = REPLY_SENTINEL,
+            "careless histogram"
+        );
+        tracing::info!(
+            counter.kaji.careless_up_down = 1_i64,
+            command = COMMAND_SENTINEL,
+            "careless up-down counter"
+        );
+    });
+    let points = exported_points(&exporter, meter_provider);
+
+    let names: BTreeSet<&str> = points.iter().map(|point| point.metric.as_str()).collect();
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "kaji.careless_counter",
+            "kaji.careless_histogram",
+            "kaji.careless_up_down"
+        ])
+    );
+    let allowed: BTreeSet<&str> = LABEL_ALLOWLIST.iter().copied().collect();
+    for point in &points {
+        for key in point.attributes.keys() {
+            assert!(
+                allowed.contains(key.as_str()),
+                "{} carries label {key} outside the allowlist: {:?}",
+                point.metric,
+                point.attributes
+            );
+        }
+        for text in point.texts() {
+            for sentinel in SENTINELS {
+                assert!(
+                    !text.contains(sentinel),
+                    "{sentinel} reached {}",
+                    point.metric
+                );
+            }
+        }
+    }
+    let counter = points_of(&points, "kaji.careless_counter");
+    assert_eq!(
+        counter[0].attributes,
+        BTreeMap::from([("gen_ai.tool.name".to_string(), "shell".to_string())]),
+        "an allowlisted label is kept"
+    );
 }

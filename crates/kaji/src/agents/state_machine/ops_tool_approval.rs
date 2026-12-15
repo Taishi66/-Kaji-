@@ -225,6 +225,7 @@ impl Operation for ToolApprovalOperation<'_> {
                     };
                     tracing::info!(
                         monotonic_counter.kaji.prompt_injection_user_decisions = 1,
+                        kaji.permission.decision = if permission.allows_execution() { "allowed" } else { "denied" },
                         security.event_type = "user_decision",
                         security.action = action,
                         user.decision = ?permission,

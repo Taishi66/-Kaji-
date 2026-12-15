@@ -3,10 +3,12 @@ use super::content_gate::{
 };
 use crate::telemetry_policy::capture_message_content;
 use opentelemetry::trace::TracerProvider;
-use opentelemetry::{global, KeyValue};
+use opentelemetry::{global, Key, KeyValue};
 use opentelemetry_appender_tracing::layer::{OpenTelemetryTracingBridge, TracingSpanAttributes};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
-use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
+use opentelemetry_sdk::metrics::{
+    Instrument, MeterProviderBuilder, SdkMeterProvider, Stream, Temporality,
+};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::resource::{EnvResourceDetector, TelemetryResourceDetector};
 use opentelemetry_sdk::trace::SdkTracerProvider;
@@ -432,6 +434,27 @@ fn temporality_preference() -> Temporality {
     }
 }
 
+/// The builder of every meter provider kaji installs. Its view drops any
+/// label key outside [`LABEL_ALLOWLIST`] from every metric, whether it comes
+/// from a kaji instrument or from a `tracing` event turned into a metric, so a
+/// careless field (or the event's own `message`) never leaves the process.
+///
+/// [`LABEL_ALLOWLIST`]: crate::telemetry_metrics::LABEL_ALLOWLIST
+pub fn meter_provider_builder() -> MeterProviderBuilder {
+    SdkMeterProvider::builder().with_view(allowlisted_labels)
+}
+
+fn allowlisted_labels(_: &Instrument) -> Option<Stream> {
+    Stream::builder()
+        .with_allowed_attribute_keys(
+            crate::telemetry_metrics::LABEL_ALLOWLIST
+                .iter()
+                .map(|key| Key::from_static_str(key)),
+        )
+        .build()
+        .ok()
+}
+
 fn create_otlp_metrics_layer() -> OtlpResult<OtlpMetricsLayer> {
     let exporter = signal_exporter("metrics").ok_or("Metrics not enabled")?;
     let resource = create_resource();
@@ -450,14 +473,14 @@ fn create_otlp_metrics_layer() -> OtlpResult<OtlpMetricsLayer> {
                     .build()?,
                 rt,
             };
-            SdkMeterProvider::builder()
+            meter_provider_builder()
                 .with_resource(resource)
                 .with_periodic_exporter(exporter)
                 .build()
         }
         ExporterType::Console => {
             let exporter = opentelemetry_stdout::MetricExporter::default();
-            SdkMeterProvider::builder()
+            meter_provider_builder()
                 .with_resource(resource)
                 .with_periodic_exporter(exporter)
                 .build()

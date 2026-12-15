@@ -259,6 +259,7 @@ impl Agent {
                     let action = if confirmation.permission.allows_execution() { "ALLOW" } else { "BLOCK" };
                     tracing::info!(
                         monotonic_counter.kaji.prompt_injection_user_decisions = 1,
+                        kaji.permission.decision = if confirmation.permission.allows_execution() { "allowed" } else { "denied" },
                         security.event_type = "user_decision",
                         security.action = action,
                         user.decision = ?confirmation.permission,
