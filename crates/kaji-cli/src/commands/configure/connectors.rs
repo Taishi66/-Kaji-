@@ -668,14 +668,21 @@ pub async fn check(
 
     const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+    let http = match parse_base_url(kind.config_name(), instance.url.as_deref().unwrap_or("")) {
+        Ok(base) => {
+            let ca = instance
+                .ca_cert_path
+                .clone()
+                .map(std::path::PathBuf::from)
+                .or(default_ca);
+            ConnectorHttp::new(kind.label(), kind.secret_key(), base, ca)
+        }
+        Err(error) => return CheckOutcome::Failed(redact(&format!("{error:#}"), token)),
+    };
+    if let Err(error) = http.ready().await {
+        return CheckOutcome::Failed(redact(&format!("{error:#}"), token));
+    }
     let attempt = async {
-        let base = parse_base_url(kind.config_name(), instance.url.as_deref().unwrap_or(""))?;
-        let ca = instance
-            .ca_cert_path
-            .clone()
-            .map(std::path::PathBuf::from)
-            .or(default_ca);
-        let http = ConnectorHttp::new(kind.label(), kind.secret_key(), base, ca);
         let reader = ReadOnly::new(&http);
         let token = token.to_string();
         let (segments, auth) = match kind {

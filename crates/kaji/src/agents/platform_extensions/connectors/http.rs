@@ -154,7 +154,7 @@ pub struct ConnectorHttp {
     secret_key: &'static str,
     base: Url,
     ca_cert_path: Option<PathBuf>,
-    client: once_cell::sync::OnceCell<reqwest::Client>,
+    client: tokio::sync::OnceCell<reqwest::Client>,
 }
 
 impl std::fmt::Debug for ConnectorHttp {
@@ -179,7 +179,7 @@ impl ConnectorHttp {
             secret_key,
             base,
             ca_cert_path,
-            client: once_cell::sync::OnceCell::new(),
+            client: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -191,29 +191,29 @@ impl ConnectorHttp {
         self.base.host_str().unwrap_or("")
     }
 
-    fn client(&self) -> Result<&reqwest::Client> {
-        self.client.get_or_try_init(|| {
-            let mut builder = reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                .timeout(TOTAL_TIMEOUT);
-            if let Some(path) = &self.ca_cert_path {
-                builder = crate::providers::api_client::TlsConfig::new()
-                    .with_ca_cert(path.clone())
-                    .apply_to(builder)
-                    .with_context(|| {
-                        format!(
-                            "{} connector: cannot use the CA certificate at {}",
-                            self.label,
-                            path.display()
-                        )
-                    })?;
-            }
-            builder
-                .build()
-                .with_context(|| format!("{} connector: cannot build the HTTP client", self.label))
-        })
+    /// Builds the HTTP client once, on a blocking thread: on macOS the
+    /// system proxy lookup inside `ClientBuilder::build` can block for as
+    /// long as listing the executable's directory takes.
+    async fn client(&self) -> Result<&reqwest::Client> {
+        self.client
+            .get_or_try_init(|| {
+                let label = self.label;
+                let ca_cert_path = self.ca_cert_path.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || build_client(label, ca_cert_path))
+                        .await
+                        .with_context(|| {
+                            format!("{label} connector: the HTTP client build stopped")
+                        })?
+                }
+            })
+            .await
+    }
+
+    /// Builds the HTTP client now, so that a caller timing its requests does
+    /// not count the build.
+    pub async fn ready(&self) -> Result<()> {
+        self.client().await.map(|_| ())
     }
 
     /// The base URL followed by `segments`, each percent-encoded as one path
@@ -235,13 +235,13 @@ impl ConnectorHttp {
         Ok(url)
     }
 
-    fn prepare(
+    async fn prepare(
         &self,
         method: reqwest::Method,
         url: &Url,
         auth: &Auth,
     ) -> Result<reqwest::RequestBuilder> {
-        let client = self.client()?;
+        let client = self.client().await?;
         let (auth_name, auth_value) = auth
             .header()
             .with_context(|| format!("{} connector: secret {}", self.label, self.secret_key))?;
@@ -304,7 +304,7 @@ impl ConnectorHttp {
 
     /// `GET` and return any non-redirect answer, success or not.
     pub async fn get_any(&self, url: Url, auth: &Auth) -> Result<Reply> {
-        let request = self.prepare(reqwest::Method::GET, &url, auth)?;
+        let request = self.prepare(reqwest::Method::GET, &url, auth).await?;
         self.exchange("GET", &url, request).await
     }
 
@@ -318,7 +318,8 @@ impl ConnectorHttp {
         body: &serde_json::Value,
     ) -> Result<Sent> {
         let request = self
-            .prepare(method.verb(), &url, auth)?
+            .prepare(method.verb(), &url, auth)
+            .await?
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body.to_string());
         let label = method.label();
@@ -385,6 +386,28 @@ impl ConnectorHttp {
             anyhow!("{}: request to {host} failed: {error}", self.label)
         }
     }
+}
+
+fn build_client(label: &'static str, ca_cert_path: Option<PathBuf>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(TOTAL_TIMEOUT);
+    if let Some(path) = ca_cert_path {
+        builder = crate::providers::api_client::TlsConfig::new()
+            .with_ca_cert(path.clone())
+            .apply_to(builder)
+            .with_context(|| {
+                format!(
+                    "{label} connector: cannot use the CA certificate at {}",
+                    path.display()
+                )
+            })?;
+    }
+    builder
+        .build()
+        .with_context(|| format!("{label} connector: cannot build the HTTP client"))
 }
 
 /// `connectors.<kind>.url`: https, or http on a loopback host only, so a
