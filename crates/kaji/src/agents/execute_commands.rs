@@ -62,6 +62,10 @@ static COMMANDS: &[CommandDef] = &[
         name: "remember",
         description: "Save a durable note to memory",
     },
+    CommandDef {
+        name: "cascade",
+        description: "Show the model cascade, or turn it on or off for this session",
+    },
 ];
 
 pub struct ParsedSlashCommand<'a> {
@@ -207,6 +211,7 @@ impl Agent {
             "skills" => self.handle_skills_command(session_id).await,
             "doctor" => Ok(Some(crate::doctor::run(self, session_id).await?)),
             "status" => self.handle_status_command(session_id).await,
+            "cascade" => self.handle_cascade_command(params_str, session_id).await,
             "goal" => self.handle_goal_command(params_str).await,
             "grind" => self.handle_grind_command(params_str).await,
             "remember" => self.handle_remember_command(params_str, session_id).await,
@@ -298,6 +303,30 @@ impl Agent {
             .map(|s| s.working_dir);
         let output = skill_slash_command::format_installed_skills(working_dir.as_deref());
         Ok(Some(Message::assistant().with_text(output)))
+    }
+
+    async fn handle_cascade_command(
+        &self,
+        params_str: &str,
+        session_id: &str,
+    ) -> Result<Option<Message>> {
+        let provider = self.provider().await?;
+        let model_config = self.model_config_for_session(session_id).await?;
+        let session = self
+            .config
+            .session_manager
+            .get_session(session_id, false)
+            .await?;
+        let text = crate::agents::cascade::run_command(
+            params_str,
+            provider.as_ref(),
+            &model_config,
+            &session,
+            &self.cascade_switch,
+            self.config.model_lock.as_ref(),
+        )
+        .await;
+        Ok(Some(user_only_assistant_text(text)))
     }
 
     async fn handle_status_command(&self, session_id: &str) -> Result<Option<Message>> {

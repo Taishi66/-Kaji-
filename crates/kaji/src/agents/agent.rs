@@ -287,6 +287,7 @@ pub struct Agent {
     /// The mode this agent was set to; `current_kaji_mode` is it, tightened
     /// to the parent's current mode when the agent is a delegated one.
     own_kaji_mode: Mutex<KajiMode>,
+    pub(crate) cascade_switch: crate::agents::cascade::SessionSwitch,
 
     pub extension_manager: Arc<ExtensionManager>,
     pub(super) final_output_tool: Arc<Mutex<Option<FinalOutputTool>>>,
@@ -744,6 +745,7 @@ impl Agent {
             config,
             current_kaji_mode: Mutex::new(initial_mode),
             own_kaji_mode: Mutex::new(initial_mode),
+            cascade_switch: Default::default(),
             extension_manager: Arc::clone(&extension_manager),
             final_output_tool: Arc::new(Mutex::new(None)),
             frontend_extensions: Mutex::new(HashMap::new()),
@@ -2589,7 +2591,9 @@ impl Agent {
             .with_idgen(self.idgen.clone())
             .with_turn_recorder(self.turn_recorder())
             .with_replay(self.is_replay())
-            .with_replay_source(self.replay_source()),
+            .with_replay_source(self.replay_source())
+            .with_model_lock(self.config.model_lock.clone())
+            .with_cascade_switch(self.cascade_switch.clone()),
         );
         let mut command_handlers = operations.clone();
         command_handlers.push(inference.clone());
@@ -3517,6 +3521,15 @@ impl Agent {
                 requested_model,
                 resolved_model: Some(resolved_model),
             });
+        let cascade_policy = crate::agents::cascade::reply_policy(
+            provider.as_ref(),
+            &model_config,
+            &session,
+            &self.cascade_switch,
+            self.config.model_lock.as_ref(),
+            self.is_replay(),
+        )
+        .await;
         let session_manager = self.config.session_manager.clone();
         let session_id = session_config.id.clone();
         // Spawné, donc en course avec la boucle au rejeu — cf. la boucle
@@ -3729,9 +3742,26 @@ impl Agent {
                 }
 
                 let (record, call_ctx) = next_llm_call(self.turn_recorder().as_ref());
-                let mut stream = crate::agents::reply_parts::stream_response_from_provider(
+                let routed = crate::agents::cascade::call_route(
+                    cascade_policy.as_ref(),
+                    self.replay_source().as_ref(),
+                    &model_config,
+                    conversation.messages(),
+                );
+                if let Some(notice) = routed.as_ref().and_then(|call| {
+                    crate::agents::cascade::escalation_notice(conversation.messages(), call)
+                }) {
+                    yield AgentEvent::Message(notice);
+                }
+                let inference = routed
+                    .as_ref()
+                    .map(|call| crate::agents::cascade::inference(&provider_name, call))
+                    .or_else(|| inference.clone());
+                let mut stream = crate::agents::reply_parts::stream_routed_response(
                     self.provider().await?,
-                    model_config.clone(),
+                    routed
+                        .as_ref()
+                        .map_or_else(|| model_config.clone(), |call| call.model_config.clone()),
                     &session_config.id,
                     &system_prompt,
                     conversation.messages(),
@@ -3742,6 +3772,7 @@ impl Agent {
                     self.replay_source().as_ref(),
                     call_ctx,
                     crate::telemetry_metrics::AgentLoop::Legacy,
+                    routed.as_ref(),
                 ).await?;
                 last_assistant_text.clear();
 
@@ -3807,7 +3838,7 @@ impl Agent {
                                     match response {
                                         Some(response) => Some(
                                             crate::agents::reply_parts::estimated_usage(
-                                                &model_config.model_name,
+                                                routed.as_ref().map_or(model_config.model_name.as_str(), |call| call.model()),
                                                 &system_prompt,
                                                 conversation.messages(),
                                                 response,

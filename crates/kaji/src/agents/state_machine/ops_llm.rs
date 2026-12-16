@@ -140,6 +140,8 @@ pub struct InferenceRunner<'a> {
     turn_recorder: Option<Arc<TurnRecorder>>,
     replay: bool,
     replay_source: Option<ReplaySource>,
+    model_lock: Option<crate::config::ModelLock>,
+    cascade_switch: crate::agents::cascade::SessionSwitch,
 }
 
 /// The agent-visible conversation as the provider sees it: tool requests left
@@ -204,7 +206,19 @@ impl<'a> InferenceRunner<'a> {
             turn_recorder: None,
             replay: false,
             replay_source: None,
+            model_lock: None,
+            cascade_switch: Default::default(),
         }
+    }
+
+    pub fn with_cascade_switch(mut self, switch: crate::agents::cascade::SessionSwitch) -> Self {
+        self.cascade_switch = switch;
+        self
+    }
+
+    pub fn with_model_lock(mut self, model_lock: Option<crate::config::ModelLock>) -> Self {
+        self.model_lock = model_lock;
+        self
     }
 
     pub fn with_idgen(mut self, idgen: Arc<dyn IdGen>) -> Self {
@@ -329,6 +343,21 @@ impl Operation for InferenceRunner<'_> {
     ) -> Result<OperationResult> {
         match command.command {
             "status" => self.run_status_command(session, conversation, emit).await,
+            "cascade" => {
+                let text = crate::agents::cascade::run_command(
+                    command.params_str,
+                    self.provider.as_ref(),
+                    &self.model_config,
+                    session,
+                    &self.cascade_switch,
+                    self.model_lock.as_ref(),
+                )
+                .await;
+                let response = Message::assistant()
+                    .with_text(text)
+                    .with_visibility(true, false);
+                command_reply(response, conversation, emit).await
+            }
             "remember" => {
                 self.run_remember_command(command.params_str, session, conversation, emit)
                     .await
@@ -618,10 +647,32 @@ impl Inference for InferenceRunner<'_> {
             let mut usage_effects: Vec<StateEffect> =
                 turn_context.into_iter().map(StateEffect::from).collect();
 
+            let cascade_policy = crate::agents::cascade::reply_policy(
+                self.provider.as_ref(),
+                &model_config,
+                session,
+                &self.cascade_switch,
+                self.model_lock.as_ref(),
+                self.replay,
+            )
+            .await;
             let (record, call_ctx) = next_llm_call(self.turn_recorder().as_ref());
-            let stream = crate::agents::reply_parts::stream_response_from_provider(
+            let routed = crate::agents::cascade::call_route(
+                cascade_policy.as_ref(),
+                self.replay_source.as_ref(),
+                &model_config,
+                conversation_for_provider.messages(),
+            );
+            if let Some(notice) = routed.as_ref().and_then(|call| {
+                crate::agents::cascade::escalation_notice(conversation_for_provider.messages(), call)
+            }) {
+                emit.message(notice).await;
+            }
+            let stream = crate::agents::reply_parts::stream_routed_response(
                 self.provider.clone(),
-                model_config.clone(),
+                routed
+                    .as_ref()
+                    .map_or_else(|| model_config.clone(), |call| call.model_config.clone()),
                 &session.id,
                 &system_prompt,
                 conversation_for_provider.messages(),
@@ -632,6 +683,7 @@ impl Inference for InferenceRunner<'_> {
                 self.replay_source.as_ref(),
                 call_ctx,
                 crate::telemetry_metrics::AgentLoop::StateMachine,
+                routed.as_ref(),
             )
             .await;
 
@@ -655,6 +707,10 @@ impl Inference for InferenceRunner<'_> {
                     requested_model,
                     resolved_model: Some(resolved_model),
                 });
+            let inference = routed
+                .as_ref()
+                .map(|call| crate::agents::cascade::inference(self.provider.get_name(), call))
+                .or(inference);
 
             let mut accumulator = Conversation::empty();
             let mut tool_request_ids = std::collections::HashSet::new();
@@ -734,7 +790,7 @@ impl Inference for InferenceRunner<'_> {
                     // `stream_response_from_provider` may have sent fewer bytes —
                     // overstates the estimate for providers reporting no usage.
                     let usage = crate::agents::reply_parts::estimated_usage(
-                        &self.model_config.model_name,
+                        routed.as_ref().map_or(self.model_config.model_name.as_str(), |call| call.model()),
                         &system_prompt,
                         conversation_for_provider.messages(),
                         response,

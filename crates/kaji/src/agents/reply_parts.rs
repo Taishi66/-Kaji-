@@ -564,6 +564,41 @@ pub(crate) async fn estimated_usage(
     Ok(usage)
 }
 
+/// [`stream_routed_response`] outside the model cascade.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_response_from_provider(
+    provider: Arc<dyn Provider>,
+    model_config: ModelConfig,
+    session_id: &str,
+    system_prompt: &str,
+    messages: &[Message],
+    tools: &[Tool],
+    toolshim_tools: &[Tool],
+    idgen: Arc<dyn IdGen>,
+    record: Option<&RecordSink>,
+    replay: Option<&ReplaySource>,
+    call_ctx: Option<(i64, u32)>,
+    agent_loop: crate::telemetry_metrics::AgentLoop,
+) -> Result<MessageStream, ProviderError> {
+    stream_routed_response(
+        provider,
+        model_config,
+        session_id,
+        system_prompt,
+        messages,
+        tools,
+        toolshim_tools,
+        idgen,
+        record,
+        replay,
+        call_ctx,
+        agent_loop,
+        None,
+    )
+    .await
+}
+
 #[tracing::instrument(
     skip(
         provider,
@@ -577,7 +612,8 @@ pub(crate) async fn estimated_usage(
         record,
         replay,
         call_ctx,
-        agent_loop
+        agent_loop,
+        route
     ),
     fields(
         session.id = %session_id,
@@ -594,10 +630,12 @@ pub(crate) async fn estimated_usage(
         gen_ai.input.messages = tracing::field::Empty,
         gen_ai.output.messages = tracing::field::Empty,
         error.type = tracing::field::Empty,
+        kaji.cascade.tier = tracing::field::Empty,
+        kaji.cascade.reason = tracing::field::Empty,
     )
 )]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn stream_response_from_provider(
+pub(crate) async fn stream_routed_response(
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     session_id: &str,
@@ -610,9 +648,21 @@ pub(crate) async fn stream_response_from_provider(
     replay: Option<&ReplaySource>,
     call_ctx: Option<(i64, u32)>,
     agent_loop: crate::telemetry_metrics::AgentLoop,
+    route: Option<&crate::agents::cascade::RoutedCall>,
 ) -> Result<MessageStream, ProviderError> {
     let config = model_config.clone();
 
+    let routed_messages;
+    let messages = match route {
+        Some(route) => {
+            let span = tracing::Span::current();
+            span.record("kaji.cascade.tier", route.tier.word());
+            span.record("kaji.cascade.reason", route.reason.as_str());
+            routed_messages = crate::agents::cascade::without_foreign_reasoning(messages, route);
+            routed_messages.as_slice()
+        }
+        None => messages,
+    };
     let (filtered_messages, stats) = provider_view_messages(messages);
     if stats.results_touched > 0 {
         tracing::debug!(
@@ -659,6 +709,11 @@ pub(crate) async fn stream_response_from_provider(
     });
 
     if let (Some(record), Some((turn_seq, call_idx))) = (record, call_ctx) {
+        if let Some(route) = route {
+            record
+                .record_model_route(turn_seq, call_idx, &route.into())
+                .await;
+        }
         let request_hash = crate::replay::hashing::request_hash(
             system_prompt.as_str(),
             messages_for_provider.messages(),
@@ -1282,6 +1337,7 @@ mod tests {
             turn_contexts: HashMap::new(),
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::from([((1, 0), Message::assistant().with_text(JOURNALED))]),
+            model_routes: Default::default(),
             clock_reads: HashMap::new(),
             condense_turns: HashSet::new(),
             condense_summaries: HashMap::new(),
