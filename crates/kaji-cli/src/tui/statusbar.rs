@@ -790,6 +790,44 @@ mod tests {
         app
     }
 
+    const LONG_DIR: &str =
+        "/Users/someone/workspace/kaji/.claude/worktrees/agent-a14f887d1487790a3/crates/kaji-cli";
+
+    /// A deep working directory is cut on its left at 80 columns and reduced
+    /// to its leaf below, and the line never grows past the terminal.
+    #[test_case(80, "…"; "eighty_columns_keep_the_tail")]
+    #[test_case(60, " kaji-cli"; "sixty_columns_keep_the_leaf")]
+    fn a_long_working_directory_is_cut_to_the_width(width: u16, marker: &str) {
+        let _theme = theme::test_guard();
+        let app = app_at(LONG_DIR);
+
+        let rendered = text(&render_project(&app, width));
+
+        assert_eq!(
+            gitstatus::display_width(&rendered),
+            usize::from(width),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains(marker), "{rendered:?}");
+        assert!(rendered.trim_end().ends_with("kaji-cli"), "{rendered:?}");
+    }
+
+    #[test]
+    fn a_leaf_wider_than_the_bar_is_cut_not_wrapped() {
+        let _theme = theme::test_guard();
+        let app = app_at(&format!("/tmp/{}", "x".repeat(120)));
+
+        for width in [60, 80] {
+            let rendered = text(&render_project(&app, width));
+            assert_eq!(
+                gitstatus::display_width(&rendered),
+                usize::from(width),
+                "{width}: {rendered:?}"
+            );
+            assert!(rendered.contains('…'), "{width}: {rendered:?}");
+        }
+    }
+
     /// Vingt-quatre kanji valent quarante-huit cellules : une coupe en
     /// `chars()` les laissait tous passer et le feu poussait le lieu hors de
     /// la barre.

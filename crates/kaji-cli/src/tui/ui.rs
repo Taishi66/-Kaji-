@@ -3804,6 +3804,7 @@ mod tests {
     fn the_process_list_and_tail_at_80_columns() {
         let _theme = theme::test_guard();
         let mut app = App::new(None);
+        app.set_working_dir(std::path::PathBuf::from("/p"));
         app.procs.apply_snapshot(sample_processes());
         app.open_procs();
         let list = overlay_rows(&rendered(&app, 80, 16)).join("\n");
