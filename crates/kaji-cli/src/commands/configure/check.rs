@@ -257,7 +257,7 @@ pub fn cascade_item(config: &Config, listed: Option<&[String]>) -> Option<CheckI
                 .fix("kaji configure set KAJI_CASCADE_FAST_MODEL <a smaller model>"),
             );
         }
-        if listed.is_some_and(|models| !models.iter().any(|model| *model == fast)) {
+        if listed.is_some_and(|models| !models.contains(&fast)) {
             return Some(
                 CheckItem::new(
                     "cascade",
