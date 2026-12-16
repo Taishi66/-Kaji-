@@ -1624,6 +1624,12 @@ impl CliSession {
                                         break;
                                     }
                                 }
+                            } else if !interactive && kaji::agents::cascade::notice_route(&message).is_some() {
+                                eprintln!("{}", console::style(format!("cascade: {}", cascade_notice_text(&message))).yellow());
+                                self.messages.push(message.clone());
+                                if is_stream_json_mode {
+                                    emit_stream_event(&StreamEvent::Message { message: message.clone() });
+                                }
                             } else {
                                 self.messages.push(message.clone());
 
@@ -2308,6 +2314,17 @@ fn prompt_tool_confirmation(
 }
 
 /// Extract tool confirmation request from a message
+fn cascade_notice_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .find_map(|content| match content {
+            MessageContent::SystemNotification(notification) => Some(notification.msg.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 fn find_tool_confirmation(message: &Message) -> Option<(String, String, Option<String>)> {
     message.content.iter().find_map(|content| {
         if let MessageContent::ActionRequired(action) = content {

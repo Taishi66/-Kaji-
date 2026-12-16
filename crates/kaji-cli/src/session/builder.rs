@@ -562,6 +562,9 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     if let Some(problem) = config.kaji_mode_problem() {
         eprintln!("{}", style(format!("warning: {problem}")).yellow());
     }
+    if let Some(problem) = kaji::agents::cascade::cascade_problem(config) {
+        eprintln!("{}", style(format!("warning: {problem}")).yellow());
+    }
     let agent: Agent = Agent::new();
 
     if session_config.container.is_some() {

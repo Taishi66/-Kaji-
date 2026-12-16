@@ -139,6 +139,7 @@ pub struct CheckOptions {
 
 pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
     let mut items = vec![team_item(config), mode_item(config)];
+    items.extend(cascade_item(config));
     items.extend(provider_items(config, options).await);
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
@@ -194,6 +195,38 @@ pub fn mode_item(config: &Config) -> CheckItem {
         mode.to_string()
     };
     CheckItem::new("mode", "Mode", Status::Ok, detail)
+}
+
+/// The model cascade, once KAJI_CASCADE is set: a value that is neither off
+/// nor auto is flagged, the cascade then stays off.
+pub fn cascade_item(config: &Config) -> Option<CheckItem> {
+    use kaji::agents::cascade::{configured_setting, CascadeSetting};
+    config
+        .get_param::<Value>("KAJI_CASCADE")
+        .ok()
+        .filter(|value| !value.is_null())?;
+    let (setting, problem) = configured_setting(config);
+    if let Some(problem) = problem {
+        return Some(
+            CheckItem::new("cascade", "Model cascade", Status::Warn, problem)
+                .fix("kaji configure set KAJI_CASCADE off (or auto)"),
+        );
+    }
+    let word = match setting {
+        CascadeSetting::Off => "off",
+        CascadeSetting::Auto => "auto",
+    };
+    let detail = if config.is_locked(&["KAJI_CASCADE"]) {
+        format!("{word} (locked by the team file)")
+    } else {
+        word.to_string()
+    };
+    Some(CheckItem::new(
+        "cascade",
+        "Model cascade",
+        Status::Ok,
+        detail,
+    ))
 }
 
 pub fn secret_fix(name: &str) -> String {

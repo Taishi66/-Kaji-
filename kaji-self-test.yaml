@@ -20,6 +20,7 @@ activities:
   - Test the metrics CLI surface (help exits 0, JSON parses, bad window refused)
   - Test the workflow CLI surface (help exits 0, invalid spec exits 2, unknown run exits 1)
   - Test the web tools offline (missing search backend named, private address refused)
+  - Test the model cascade command (state, on, off) without moving a turn up
   - Record the terminal onboarding verification separately (requires an interactive terminal)
   - Generate comprehensive test report
 
@@ -28,7 +29,7 @@ parameters:
     input_type: string
     requirement: optional
     default: "all"
-    description: "Which test phases to run: all, basic, sandbox, extensions, delegation, reasoning, advanced, memory, replay, metrics, workflow, web"
+    description: "Which test phases to run: all, basic, sandbox, extensions, delegation, reasoning, advanced, memory, replay, metrics, workflow, web, cascade"
 
   - key: test_depth
     input_type: string
@@ -176,6 +177,14 @@ instructions: |
   - `kaji workflow --help` exits 0 and names `run`, `list`, `status`
   - an invalid spec exits **2** and no session is created
   - an unknown run id exits **1**
+
+  ### Phase 11 — Model cascade command
+  Check `/cascade` only: which model answers a call is covered by the scripted-provider suites
+  (`crates/kaji/tests/model_cascade.rs`), and moving a turn up would spend tokens on purpose:
+  - `/cascade` answers `Model cascade: on.` or `Model cascade: off (<reason>).` and never calls
+    the model
+  - `/cascade off` then `/cascade` answers `off (turned off for this session with /cascade off)`
+  - `/cascade sideways` is refused with the three accepted forms
 
   ### Phase 10 — Web tools, offline
   The `web_search` / `web_fetch` tools reach the network, which no test may depend on. What is

@@ -9,7 +9,9 @@ use std::path::Path;
 
 use kaji::config::team::TeamConfig;
 use kaji::config::{Config, KajiMode};
-use kaji_cli::commands::configure::check::{ca_item, mode_item, telemetry_item, Status};
+use kaji_cli::commands::configure::check::{
+    ca_item, cascade_item, mode_item, telemetry_item, Status,
+};
 use kaji_cli::commands::configure::connectors::{
     self, ConnectorDraft, ConnectorKind, InstanceConfig, TokenChoice, TokenStatus,
 };
@@ -77,6 +79,39 @@ fn a_mode_that_names_no_mode_runs_as_approve_and_is_flagged() {
     let set = file("KAJI_MODE: smart_approve\n");
     assert_eq!(set.get_kaji_mode().unwrap(), KajiMode::SmartApprove);
     assert_eq!(mode_item(&set).detail, "smart_approve");
+}
+
+/// A KAJI_CASCADE that is neither off nor auto keeps the cascade off, and
+/// `kaji doctor` / `kaji configure --check` say why. Unset, the check has
+/// no cascade line.
+#[test]
+fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+    {
+        let _env = env_lock::lock_env([("KAJI_CASCADE", Some("on"))]);
+        let item = cascade_item(&config).expect("a cascade line once KAJI_CASCADE is set");
+        assert_eq!(item.status, Status::Warn);
+        assert_eq!(
+            item.detail,
+            "KAJI_CASCADE is `on`: use off or auto. The model cascade stays off."
+        );
+        assert_eq!(
+            kaji::agents::cascade::configured_setting(&config).0,
+            kaji::agents::cascade::CascadeSetting::Off
+        );
+    }
+    {
+        let _env = env_lock::lock_env([("KAJI_CASCADE", None::<&str>)]);
+        assert!(cascade_item(&config).is_none());
+    }
+    let _env = env_lock::lock_env([("KAJI_CASCADE", Some("auto"))]);
+    let item = cascade_item(&config).unwrap();
+    assert_eq!((item.status, item.detail.as_str()), (Status::Ok, "auto"));
 }
 
 #[test]

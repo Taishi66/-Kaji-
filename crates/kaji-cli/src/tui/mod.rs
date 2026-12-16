@@ -1315,6 +1315,9 @@ async fn event_loop(
     if let Some(problem) = Config::global().kaji_mode_problem() {
         app.push_system(&problem);
     }
+    if let Some(problem) = kaji::agents::cascade::cascade_problem(Config::global()) {
+        app.push_system(&problem);
+    }
     let session_manager = SessionManager::instance();
     let working_dir = session_working_dir(&session_manager, session_id).await;
     app.set_working_dir(working_dir.clone());

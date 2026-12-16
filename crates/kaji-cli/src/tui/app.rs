@@ -736,6 +736,14 @@ pub const COMMANDS: &[Command] = &[
         run: |_| Action::Submit("/status".to_string()),
     },
     Command {
+        name: "/cascade",
+        aliases: &[],
+        group: CommandGroup::ContextAndCost,
+        desc: "show the model cascade — /cascade on or /cascade off for this session",
+        shortcut: None,
+        run: |_| Action::Submit("/cascade".to_string()),
+    },
+    Command {
         name: "/think",
         aliases: &[],
         group: CommandGroup::ContextAndCost,
@@ -5082,6 +5090,11 @@ impl App {
     }
 
     fn apply_assistant_message(&mut self, message: &Message) {
+        // Under the model cascade a call may run another model than the
+        // session's: the status bar names the one that answered.
+        if let Some(inference) = &message.metadata.inference {
+            self.model.clone_from(&inference.requested_model);
+        }
         for block in &message.content {
             match block {
                 MessageContentBlock::Text(text) => {
