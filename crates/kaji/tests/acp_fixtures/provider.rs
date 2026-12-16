@@ -162,6 +162,7 @@ impl Connection for AcpProviderConnection {
             super::ServerMode {
                 mode: kaji_mode,
                 lock: config.mode_lock.clone(),
+                model_lock: config.model_lock.clone(),
             },
             config.provider_factory,
             &current_model,

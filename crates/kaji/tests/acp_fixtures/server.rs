@@ -135,6 +135,7 @@ impl Connection for AcpServerConnection {
             super::ServerMode {
                 mode: config.kaji_mode,
                 lock: config.mode_lock.clone(),
+                model_lock: config.model_lock.clone(),
             },
             config.provider_factory,
             &config.current_model,

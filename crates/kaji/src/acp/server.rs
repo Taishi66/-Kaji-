@@ -197,6 +197,7 @@ pub struct KajiAcpAgentOptions {
     pub additional_source_roots: Vec<SourceRoot>,
     pub scheduler: Option<Arc<dyn SchedulerTrait>>,
     pub mode_lock: Option<crate::config::ModeLock>,
+    pub model_lock: Option<crate::config::ModelLock>,
 }
 
 pub struct KajiAcpAgent {
@@ -664,7 +665,8 @@ impl KajiAcpAgent {
             options.disable_session_naming,
             options.kaji_platform.clone(),
         )
-        .with_mode_lock(options.mode_lock);
+        .with_mode_lock(options.mode_lock)
+        .with_model_lock(options.model_lock);
         let agent_manager = Arc::new(AgentManager::new(agent_config, None).await?);
 
         Ok(Self {

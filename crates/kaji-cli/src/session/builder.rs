@@ -231,6 +231,8 @@ struct ResolvedProviderConfig {
     provider_name: String,
     model_name: String,
     model_config: kaji_providers::model::ModelConfig,
+    /// Why the session does not run the provider or model it was saved with.
+    notice: Option<String>,
 }
 
 fn resolve_provider_and_model(
@@ -238,7 +240,8 @@ fn resolve_provider_and_model(
     config: &Config,
     saved_provider: Option<String>,
     saved_model_config: Option<kaji_providers::model::ModelConfig>,
-) -> ResolvedProviderConfig {
+    _lock: Option<&kaji::config::ModelLock>,
+) -> Result<ResolvedProviderConfig, kaji::config::ModelLocked> {
     let recipe_settings = session_config
         .recipe
         .as_ref()
@@ -290,11 +293,12 @@ fn resolve_provider_and_model(
         config
     };
 
-    ResolvedProviderConfig {
+    Ok(ResolvedProviderConfig {
         provider_name,
         model_name,
         model_config,
-    }
+        notice: None,
+    })
 }
 
 async fn resolve_session_id(
@@ -525,8 +529,21 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
         (None, None)
     };
 
-    let resolved =
-        resolve_provider_and_model(&session_config, config, saved_provider, saved_model_config);
+    let model_lock = agent.config.model_lock.clone();
+    let resolved = resolve_provider_and_model(
+        &session_config,
+        config,
+        saved_provider,
+        saved_model_config,
+        model_lock.as_ref(),
+    )
+    .unwrap_or_else(|locked| {
+        output::render_error(&locked.to_string());
+        process::exit(1);
+    });
+    if let Some(notice) = &resolved.notice {
+        eprintln!("{}", style(format!("warning: {notice}")).yellow());
+    }
 
     let recipe = session_config.recipe.as_ref();
 
@@ -704,6 +721,90 @@ mod tests {
     use super::*;
     use kaji::session::SessionManager;
     use tempfile::TempDir;
+
+    const TEAM_FILE: &str = "/etc/kaji/team.yaml";
+
+    fn resumed() -> SessionBuilderConfig {
+        SessionBuilderConfig {
+            resume: true,
+            session_id: Some("20261216_1".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_saved_on_another_model_runs_on_the_locked_one() {
+        let lock = kaji::config::ModelLock::new(None, Some("gpt-4.1"), TEAM_FILE);
+        let resolved = resolve_provider_and_model(
+            &resumed(),
+            Config::global(),
+            Some("openai".to_string()),
+            Some(kaji_providers::model::ModelConfig::new("gpt-4o")),
+            Some(&lock),
+        )
+        .unwrap();
+        assert_eq!(resolved.provider_name, "openai");
+        assert_eq!(resolved.model_name, "gpt-4.1");
+        assert_eq!(resolved.model_config.model_name, "gpt-4.1");
+        assert_eq!(
+            resolved.notice.as_deref(),
+            Some(
+                "Model is locked to gpt-4.1 by your team settings (/etc/kaji/team.yaml). \
+                 This session was saved on gpt-4o and continues on gpt-4.1."
+            )
+        );
+
+        let unchanged = resolve_provider_and_model(
+            &resumed(),
+            Config::global(),
+            Some("openai".to_string()),
+            Some(kaji_providers::model::ModelConfig::new("gpt-4.1")),
+            Some(&lock),
+        )
+        .unwrap();
+        assert_eq!(unchanged.model_name, "gpt-4.1");
+        assert_eq!(unchanged.notice, None);
+    }
+
+    #[test]
+    fn a_model_or_provider_flag_the_team_locks_to_another_is_refused() {
+        let lock = kaji::config::ModelLock::new(Some("openai"), Some("gpt-4.1"), TEAM_FILE);
+        let flagged = SessionBuilderConfig {
+            model: Some("gpt-4o".to_string()),
+            ..resumed()
+        };
+        let refused = resolve_provider_and_model(
+            &flagged,
+            Config::global(),
+            Some("openai".to_string()),
+            Some(kaji_providers::model::ModelConfig::new("gpt-4.1")),
+            Some(&lock),
+        )
+        .err()
+        .expect("a refusal");
+        assert_eq!(
+            refused.to_string(),
+            "Model is locked to gpt-4.1 by your team settings (/etc/kaji/team.yaml)."
+        );
+
+        let flagged = SessionBuilderConfig {
+            provider: Some("anthropic".to_string()),
+            ..resumed()
+        };
+        let refused = resolve_provider_and_model(
+            &flagged,
+            Config::global(),
+            Some("openai".to_string()),
+            Some(kaji_providers::model::ModelConfig::new("gpt-4.1")),
+            Some(&lock),
+        )
+        .err()
+        .expect("a refusal");
+        assert_eq!(
+            refused.to_string(),
+            "Provider is locked to openai by your team settings (/etc/kaji/team.yaml)."
+        );
+    }
 
     #[test]
     fn provider_setup_error_is_self_contained() {

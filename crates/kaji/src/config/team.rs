@@ -21,6 +21,8 @@ pub const TEAM_LABEL_RULE: &str = "use 1 to 64 letters, digits, '-', '_' or '.'"
 const TEAM_LABEL_MAX_CHARS: usize = 64;
 pub const RECOMMENDED_MODELS_KEY: &str = "KAJI_RECOMMENDED_MODELS";
 pub const SHELL_SANDBOX_KEY: &str = "KAJI_SHELL_SANDBOX";
+pub const CASCADE_KEY: &str = "KAJI_CASCADE";
+pub const CASCADE_FAST_MODEL_KEY: &str = "KAJI_CASCADE_FAST_MODEL";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOs {
@@ -196,6 +198,8 @@ pub enum SettingKind {
     Models,
     Mode,
     Sandbox,
+    /// `off` or `auto` (`KAJI_CASCADE`).
+    Cascade,
     Bool,
     Seconds,
     /// An absolute path to a file.
@@ -225,6 +229,28 @@ pub const TEAM_SETTINGS: &[Setting] = &[
         RECOMMENDED_MODELS_KEY,
         SettingKind::Models,
         "models listed first on the model screen",
+    ),
+    setting(
+        "KAJI_FAST_MODEL",
+        SettingKind::Text,
+        "model for side tasks (compaction, summaries, names)",
+    ),
+    setting(
+        "KAJI_SUBAGENT_MODEL",
+        SettingKind::Text,
+        "delegated agents' model",
+    ),
+    setting(
+        "KAJI_MEMORY_CURATOR_MODEL",
+        SettingKind::Text,
+        "memory curation model",
+    ),
+    setting("KAJI_PLANNER_MODEL", SettingKind::Text, "/plan model"),
+    setting(CASCADE_KEY, SettingKind::Cascade, "model cascade"),
+    setting(
+        CASCADE_FAST_MODEL_KEY,
+        SettingKind::Text,
+        "fast tier of the model cascade",
     ),
     setting(
         "ANTHROPIC_HOST",
@@ -423,6 +449,10 @@ pub fn validate_setting(key: &str, value: &Value) -> Result<Value, String> {
         SettingKind::Sandbox => match text(value)?.as_str() {
             mode @ ("off" | "workspace") => Ok(Value::String(mode.to_string())),
             _ => Err("must be off or workspace".to_string()),
+        },
+        SettingKind::Cascade => match text(value)?.as_str() {
+            setting @ ("off" | "auto") => Ok(Value::String(setting.to_string())),
+            _ => Err("must be off or auto".to_string()),
         },
         SettingKind::Bool => match value {
             Value::Bool(flag) => Ok(Value::Bool(*flag)),

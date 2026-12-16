@@ -42,6 +42,11 @@ fn a_mode_switch_the_team_locks_is_refused() {
     run_test(async { common_tests::run_mode_set_locked::<AcpServerConnection>().await });
 }
 
+#[test]
+fn a_model_switch_the_team_locks_is_refused() {
+    run_test(async { common_tests::run_model_set_locked::<AcpServerConnection>().await });
+}
+
 async fn seed_list_sessions(data_root: &Path, working_dir: &Path, count: usize) {
     let session_manager = SessionManager::new(data_root.to_path_buf());
     for index in 0..count {

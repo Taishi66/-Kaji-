@@ -829,6 +829,67 @@ mod tests {
         assert_eq!(reloaded.kaji_mode, expected);
     }
 
+    /// A session saved on a model other than the one the team locks resumes
+    /// on the locked model, and is saved again on it.
+    #[tokio::test]
+    async fn a_resumed_session_runs_the_model_the_team_locks() {
+        let _env = env_lock::lock_env([
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("OPENAI_HOST", Some("http://127.0.0.1:9")),
+        ]);
+        let temp_dir = TempDir::new().unwrap();
+        let session_manager = Arc::new(SessionManager::new(temp_dir.path().to_path_buf()));
+        let agent_config = AgentConfig::new(
+            Arc::clone(&session_manager),
+            PermissionManager::instance(),
+            None,
+            KajiMode::default(),
+            false,
+            KajiPlatform::KajiDesktop,
+        )
+        .with_model_lock(Some(crate::config::ModelLock::new(
+            Some("openai"),
+            Some("gpt-4.1"),
+            "/etc/kaji/team.yaml",
+        )));
+        let manager = AgentManager::new(agent_config, Some(100)).await.unwrap();
+        let session = session_manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "saved before the lock".into(),
+                crate::session::SessionType::User,
+                KajiMode::Approve,
+            )
+            .await
+            .unwrap();
+        session_manager
+            .update(&session.id)
+            .provider_name("openai")
+            .model_config(kaji_providers::model::ModelConfig::new("gpt-4o"))
+            .apply()
+            .await
+            .unwrap();
+
+        let agent = manager
+            .get_or_create_agent(session.id.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            agent
+                .model_config_for_session(&session.id)
+                .await
+                .unwrap()
+                .model_name,
+            "gpt-4.1"
+        );
+        let reloaded = session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.model_config.unwrap().model_name, "gpt-4.1");
+    }
+
     #[tokio::test]
     async fn test_final_output_tool_restored_after_lru_eviction() {
         use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;

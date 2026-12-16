@@ -100,6 +100,7 @@ impl AcpServer {
             additional_source_roots: self.config.additional_source_roots.clone(),
             scheduler,
             mode_lock: crate::config::ModeLock::of(crate::config::Config::global()),
+            model_lock: crate::config::ModelLock::of(crate::config::Config::global()),
         })
         .await?;
         info!("Created new ACP agent");

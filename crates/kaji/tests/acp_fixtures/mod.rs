@@ -450,6 +450,7 @@ pub async fn serve_agent_in_process(agent: Arc<KajiAcpAgent>) -> (DuplexTranspor
 pub struct ServerMode {
     pub mode: KajiMode,
     pub lock: Option<kaji::config::ModeLock>,
+    pub model_lock: Option<kaji::config::ModelLock>,
 }
 
 #[allow(dead_code)]
@@ -465,6 +466,7 @@ pub async fn spawn_acp_server_in_process(
     let ServerMode {
         mode: kaji_mode,
         lock: mode_lock,
+        model_lock,
     } = server_mode;
     fs::create_dir_all(data_root).unwrap();
     // TODO: Paths::in_state_dir is global, ignoring per-test data_root
@@ -511,6 +513,7 @@ pub async fn spawn_acp_server_in_process(
         additional_source_roots: Vec::new(),
         scheduler: Some(Arc::new(FixtureScheduler::new())),
         mode_lock,
+        model_lock,
     })
     .await
     .unwrap();
@@ -843,6 +846,7 @@ pub struct TestConnectionConfig {
     pub current_model: String,
     pub disable_session_naming: bool,
     pub mode_lock: Option<kaji::config::ModeLock>,
+    pub model_lock: Option<kaji::config::ModelLock>,
 }
 
 impl Default for TestConnectionConfig {
@@ -860,6 +864,7 @@ impl Default for TestConnectionConfig {
             current_model: TEST_MODEL.to_string(),
             disable_session_naming: true,
             mode_lock: None,
+            model_lock: None,
         }
     }
 }

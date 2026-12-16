@@ -206,6 +206,7 @@ pub struct AgentConfig {
     pub session_name_update_tx: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
     pub use_login_shell_path: Option<bool>,
     pub mode_lock: Option<crate::config::ModeLock>,
+    pub model_lock: Option<crate::config::ModelLock>,
 }
 
 impl AgentConfig {
@@ -228,7 +229,13 @@ impl AgentConfig {
             session_name_update_tx: None,
             use_login_shell_path: None,
             mode_lock: crate::config::ModeLock::of(Config::global()),
+            model_lock: crate::config::ModelLock::of(Config::global()),
         }
+    }
+
+    pub fn with_model_lock(mut self, model_lock: Option<crate::config::ModelLock>) -> Self {
+        self.model_lock = model_lock;
+        self
     }
 
     pub fn with_mode_lock(mut self, mode_lock: Option<crate::config::ModeLock>) -> Self {
@@ -4796,6 +4803,19 @@ impl Agent {
 
     pub async fn get_grind(&self) -> Option<String> {
         self.grind.lock().await.clone()
+    }
+
+    /// Refuses a provider or model the team file locks to another value. A
+    /// replay talks to no model, so nothing is refused there.
+    pub fn check_model_switch(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), crate::config::ModelLocked> {
+        if self.is_replay() {
+            return Ok(());
+        }
+        crate::config::check_model_switch(self.config.model_lock.as_ref(), provider, model)
     }
 
     pub async fn update_provider(

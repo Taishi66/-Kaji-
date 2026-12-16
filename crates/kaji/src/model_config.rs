@@ -112,6 +112,47 @@ pub async fn get_fast_model(
     }
 }
 
+/// The fast model under the team's lock: with the model locked, only a fast
+/// model the team file locks too, otherwise the locked model.
+pub fn fast_model_under_lock(
+    lock: Option<&crate::config::ModelLock>,
+    wanted: Option<String>,
+) -> Option<String> {
+    crate::config::model_lock::role_model(lock, crate::config::ModelRole::Fast, wanted)
+}
+
+/// The provider and model a saved session resumes on under the team's lock:
+/// `None` when the saved choice is allowed, otherwise the locked provider and
+/// model, keeping the session's own settings (thinking effort, budget).
+pub fn locked_session_choice(
+    lock: Option<&crate::config::ModelLock>,
+    provider_name: &str,
+    model_config: &ModelConfig,
+) -> Result<Option<(String, ModelConfig)>> {
+    let Some(lock) = lock else {
+        return Ok(None);
+    };
+    if lock.check(provider_name, &model_config.model_name).is_ok() {
+        return Ok(None);
+    }
+    let provider = lock
+        .provider
+        .clone()
+        .unwrap_or_else(|| provider_name.to_string());
+    let model = lock
+        .model
+        .clone()
+        .unwrap_or_else(|| model_config.model_name.clone());
+    let locked = model_config_from_user_config_with_session_settings(
+        &provider,
+        &model,
+        Some(model_config),
+        None,
+        None,
+    )?;
+    Ok(Some((provider, locked)))
+}
+
 /// Run a completion for a lightweight "fast" task (session naming, compaction,
 /// summarization) using the provider's fast model, falling back to the supplied
 /// main `model_config` if the fast model errors.

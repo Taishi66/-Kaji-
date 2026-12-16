@@ -870,6 +870,13 @@ impl CliSession {
         Ok(())
     }
 
+    fn model_switch_refusal(&self, provider: &str, model: &str) -> Option<String> {
+        self.agent
+            .check_model_switch(provider, model)
+            .err()
+            .map(|locked| locked.to_string())
+    }
+
     async fn handle_model(&mut self, options: input::ModelCommandOptions) -> Result<()> {
         let provider = self.agent.provider().await?;
         let current_provider_name = provider.get_name().to_string();
@@ -2805,6 +2812,86 @@ mod tests {
         );
         assert_eq!(cli.agent.kaji_mode().await, KajiMode::Approve);
         assert_eq!(cli.switch_kaji_mode(KajiMode::Approve).await.unwrap(), None);
+    }
+
+    /// `/model` under the team's lock on the model leaves the session on the
+    /// locked model.
+    #[tokio::test]
+    async fn slash_model_under_the_team_lock_keeps_the_locked_model() {
+        let _env = env_lock::lock_env([
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("OPENAI_HOST", Some("http://127.0.0.1:9")),
+        ]);
+        let data = tempfile::tempdir().unwrap();
+        let session_manager = std::sync::Arc::new(kaji::session::SessionManager::new(
+            data.path().to_path_buf(),
+        ));
+        let session = session_manager
+            .create_session(
+                data.path().to_path_buf(),
+                "cli".to_string(),
+                kaji::session::SessionType::User,
+                KajiMode::Approve,
+            )
+            .await
+            .unwrap();
+        let agent = Agent::with_config(
+            kaji::agents::AgentConfig::new(
+                session_manager,
+                std::sync::Arc::new(kaji::config::permission::PermissionManager::new(
+                    data.path().join("permissions"),
+                )),
+                None,
+                KajiMode::Approve,
+                true,
+                kaji::agents::KajiPlatform::KajiCli,
+            )
+            .with_model_lock(Some(kaji::config::ModelLock::new(
+                Some("openai"),
+                Some("gpt-4.1"),
+                "/etc/kaji/team.yaml",
+            ))),
+        );
+        let provider = kaji::providers::create("openai", Vec::new()).await.unwrap();
+        agent
+            .update_provider(
+                provider,
+                kaji_providers::model::ModelConfig::new("gpt-4.1"),
+                &session.id,
+            )
+            .await
+            .unwrap();
+        let mut cli = CliSession::new(
+            agent,
+            session.id.clone(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            "text".to_string(),
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            cli.model_switch_refusal("openai", "gpt-4o"),
+            Some("Model is locked to gpt-4.1 by your team settings (/etc/kaji/team.yaml).".into())
+        );
+        cli.handle_model(input::ModelCommandOptions {
+            provider: None,
+            model: Some("gpt-4o".to_string()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            cli.agent
+                .model_config_for_session(&session.id)
+                .await
+                .unwrap()
+                .model_name,
+            "gpt-4.1"
+        );
     }
     use kaji::config::ExtensionConfig;
     use std::collections::HashMap;

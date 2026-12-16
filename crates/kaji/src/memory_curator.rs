@@ -281,6 +281,21 @@ fn existing_facts_index(project: &FactStore, user: &FactStore) -> String {
     }
 }
 
+/// The curator model the configuration asks for, under the team's lock: with
+/// the model locked, only a curator model the team file locks too; without
+/// one the curator falls back to the fast model, which the lock bounds too.
+pub fn curator_model_under_lock(
+    lock: Option<&crate::config::ModelLock>,
+    configured: Option<String>,
+) -> Option<String> {
+    match lock {
+        Some(lock) if lock.model.is_some() => lock
+            .locked_role(crate::config::ModelRole::MemoryCurator)
+            .map(str::to_string),
+        _ => configured,
+    }
+}
+
 fn configured_curator_model_name() -> Option<String> {
     Config::global()
         .get_param::<String>("KAJI_MEMORY_CURATOR_MODEL")

@@ -5,6 +5,7 @@ mod experiments;
 pub mod extensions;
 mod migrations;
 mod mode_lock;
+pub mod model_lock;
 pub mod paths;
 pub mod permission;
 pub mod providers;
@@ -25,6 +26,7 @@ pub use extensions::{
 };
 pub use kaji_providers::kaji_mode::KajiMode;
 pub use mode_lock::{check_switch as check_mode_switch, ModeLock, ModeLocked};
+pub use model_lock::{check_switch as check_model_switch, ModelLock, ModelLocked, ModelRole};
 pub use permission::PermissionManager;
 pub use signup_openrouter::configure_openrouter;
 pub use signup_tetrate::configure_tetrate;

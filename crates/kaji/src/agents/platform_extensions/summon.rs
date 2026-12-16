@@ -472,6 +472,7 @@ pub struct SummonClient {
     background_tasks: Mutex<HashMap<String, BackgroundTask>>,
     completed_tasks: Mutex<HashMap<String, CompletedTask>>,
     notification_subscribers: Arc<Mutex<Vec<mpsc::Sender<ServerNotification>>>>,
+    model_lock: Option<crate::config::ModelLock>,
 }
 
 impl Drop for SummonClient {
@@ -497,7 +498,13 @@ impl SummonClient {
             background_tasks: Mutex::new(HashMap::new()),
             completed_tasks: Mutex::new(HashMap::new()),
             notification_subscribers: Arc::new(Mutex::new(Vec::new())),
+            model_lock: crate::config::ModelLock::of(Config::global()),
         })
+    }
+
+    pub fn with_model_lock(mut self, model_lock: Option<crate::config::ModelLock>) -> Self {
+        self.model_lock = model_lock;
+        self
     }
 
     /// The delegated agent's session runs under the mode of the session that
@@ -2928,6 +2935,109 @@ You review code."#;
                 .and_then(|p| p.get("anthropic_beta")),
             None,
             "anthropic_beta must not be inherited alongside reasoning controls"
+        );
+    }
+
+    const TEAM_FILE: &str = "/etc/kaji/team.yaml";
+
+    fn locked_client(lock: crate::config::ModelLock) -> SummonClient {
+        SummonClient::new(create_test_context())
+            .unwrap()
+            .with_model_lock(Some(lock))
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_delegate_cannot_pick_a_model_the_team_locks_to_another() {
+        let _env = env_lock::lock_env([("KAJI_SUBAGENT_MODEL", None::<&str>)]);
+        let client = locked_client(crate::config::ModelLock::new(
+            None,
+            Some(PARENT_MODEL),
+            TEAM_FILE,
+        ));
+        let params = DelegateParams {
+            model: Some(OVERRIDE_MODEL.to_string()),
+            ..Default::default()
+        };
+        let refused = client
+            .resolve_model_config(
+                &params,
+                &empty_recipe(),
+                &session_with(parent_config()),
+                PROVIDER,
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Model is locked to {PARENT_MODEL} by your team settings ({TEAM_FILE}). \
+                 Call delegate without `model` to run the session's model."
+            )
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_subagent_model_setting_never_gets_past_the_lock() {
+        let _env = env_lock::lock_env([
+            ("KAJI_SUBAGENT_MODEL", Some(OVERRIDE_MODEL)),
+            ("KAJI_CONTEXT_LIMIT", None::<&str>),
+            ("KAJI_MAX_TOKENS", None::<&str>),
+        ]);
+        let lock = crate::config::ModelLock::new(None, Some(PARENT_MODEL), TEAM_FILE);
+        let resolved = locked_client(lock.clone())
+            .resolve_model_config(
+                &DelegateParams::default(),
+                &empty_recipe(),
+                &session_with(parent_config()),
+                PROVIDER,
+            )
+            .unwrap();
+        assert_eq!(resolved.model_name, PARENT_MODEL);
+
+        let locked_subagent = "claude-haiku-4-5";
+        let resolved = locked_client(
+            lock.with_locked_role(crate::config::ModelRole::Subagent, locked_subagent),
+        )
+        .resolve_model_config(
+            &DelegateParams::default(),
+            &empty_recipe(),
+            &session_with(parent_config()),
+            PROVIDER,
+        )
+        .unwrap();
+        assert_eq!(resolved.model_name, locked_subagent);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_delegate_cannot_pick_a_provider_the_team_locks_to_another() {
+        let _env = env_lock::lock_env([("KAJI_SUBAGENT_PROVIDER", None::<&str>)]);
+        let client = locked_client(crate::config::ModelLock::new(
+            Some(PROVIDER),
+            None,
+            TEAM_FILE,
+        ));
+        let params = DelegateParams {
+            provider: Some("openai".to_string()),
+            ..Default::default()
+        };
+        let refused = client
+            .resolve_provider(
+                &params,
+                &empty_recipe(),
+                &session_with(parent_config()),
+                &[],
+            )
+            .await
+            .err()
+            .expect("a refusal");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Provider is locked to {PROVIDER} by your team settings ({TEAM_FILE}). \
+                 Call delegate without `provider` to run the session's provider."
+            )
         );
     }
 

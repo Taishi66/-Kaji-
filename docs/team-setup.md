@@ -146,6 +146,8 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_PROVIDER` | provider id (`kaji configure` lists them; e.g. `litellm`, `openai`, `anthropic`, `azure_openai`, `ollama`) |
 | `KAJI_MODEL` | model id |
 | `KAJI_RECOMMENDED_MODELS` | list of model ids shown first on the model screen |
+| `KAJI_FAST_MODEL`, `KAJI_SUBAGENT_MODEL`, `KAJI_MEMORY_CURATOR_MODEL`, `KAJI_PLANNER_MODEL`, `KAJI_CASCADE_FAST_MODEL` | model id for one role: side tasks (compaction, summaries, names), delegated agents, memory curation, `/plan`, the fast tier of the cascade. With `KAJI_MODEL` locked, a role runs the model its own key locks, or else the locked `KAJI_MODEL`; a default, a user setting or an environment variable never gets past the lock |
+| `KAJI_CASCADE` | `off` (default) or `auto`: send routine model calls to the fast tier and move up to the session model when a turn starts failing |
 | `ANTHROPIC_HOST`, `OPENAI_HOST`, `OPENAI_BASE_URL`, `LITELLM_HOST`, `AZURE_OPENAI_ENDPOINT`, `AZURE_FOUNDRY_ENDPOINT`, `OPENROUTER_HOST`, `GOOGLE_HOST`, `DATABRICKS_HOST`, `SNOWFLAKE_HOST`, `XAI_HOST`, `GITHUB_COPILOT_HOST` | `http://` or `https://` address |
 | `OLLAMA_HOST` | address or `host:port` |
 | `OPENAI_BASE_PATH`, `OPENAI_ORGANIZATION`, `OPENAI_PROJECT`, `LITELLM_BASE_PATH`, `AZURE_OPENAI_DEPLOYMENT_NAME`, `AZURE_OPENAI_API_VERSION`, `AZURE_FOUNDRY_API_VERSION`, `AZURE_FOUNDRY_MODEL`, `GCP_PROJECT_ID`, `GCP_LOCATION`, `AWS_REGION`, `AWS_PROFILE` | text |

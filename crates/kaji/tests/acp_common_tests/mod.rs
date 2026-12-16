@@ -883,6 +883,45 @@ pub async fn run_mode_set_locked<C: Connection>() {
     conn.set_mode(&session_id, "approve").await.unwrap();
 }
 
+/// Under the team's lock on the model, a client cannot switch a session to
+/// another model: the error names the lock and the team file, and the
+/// session keeps the locked model.
+pub async fn run_model_set_locked<C: Connection>() {
+    let openai = OpenAiFixture::new(vec![], C::expected_session_id()).await;
+    let config = TestConnectionConfig {
+        model_lock: Some(kaji::config::ModelLock::new(
+            Some("openai"),
+            Some(TEST_MODEL),
+            "/etc/kaji/team.yaml",
+        )),
+        ..Default::default()
+    };
+    let mut conn = C::new(config, openai).await;
+    let SessionData { session, .. } = conn.new_session().await.unwrap();
+    let session_id = session.session_id().0.to_string();
+    let expected = agent_client_protocol::Error::invalid_params().data(format!(
+        "Model is locked to {TEST_MODEL} by your team settings (/etc/kaji/team.yaml)."
+    ));
+
+    let err = conn.set_model(&session_id, "gpt-4.1").await.unwrap_err();
+    assert_eq!(
+        err.downcast::<agent_client_protocol::Error>().unwrap(),
+        expected
+    );
+    let err = conn
+        .set_config_option(&session_id, "model", "gpt-4.1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast::<agent_client_protocol::Error>().unwrap(),
+        expected
+    );
+
+    let SessionData { models, .. } = conn.load_session(&session_id, vec![]).await.unwrap();
+    assert_eq!(models.unwrap().current_model_id, TEST_MODEL);
+    conn.set_model(&session_id, TEST_MODEL).await.unwrap();
+}
+
 pub async fn run_mode_set_error<C: Connection>(
     mode_id: &str,
     session_id_override: Option<&str>,
