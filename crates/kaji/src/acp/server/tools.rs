@@ -108,6 +108,13 @@ impl KajiAcpAgent {
             }
             params
         };
+        if let Some(refusal) = agent
+            .extension_manager
+            .sandbox_refusal(session_id, &tool_call, Some(&session.working_dir))
+            .await
+        {
+            return Err(agent_client_protocol::Error::invalid_params().data(refusal));
+        }
 
         let ctx = crate::agents::ToolCallContext::new(
             session_id.clone(),

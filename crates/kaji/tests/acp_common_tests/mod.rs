@@ -1608,3 +1608,75 @@ pub async fn run_shell_terminal_workspace_sandbox<C: Connection>() {
     );
     terminal.assert_not_called();
 }
+
+/// A write outside the workspace under `KAJI_SHELL_SANDBOX=workspace` comes
+/// back to the client as a failed tool call that carries the refusal itself,
+/// with no JSON-RPC code in front of it.
+pub async fn run_write_outside_the_workspace_is_refused<C: Connection>() {
+    use agent_client_protocol::schema::v1::ToolCallContent;
+
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("test_acp_write.txt");
+    let expected_session_id = C::expected_session_id();
+    let openai = OpenAiFixture::with_recorded_path(
+        vec![
+            (
+                write_prompt(RECORDED_WRITE_PATH),
+                include_str!("../acp_test_data/openai_fs_write_tool_call.txt"),
+            ),
+            (
+                "Refused by the shell sandbox".to_string(),
+                include_str!("../acp_test_data/openai_fs_write_tool_result.txt"),
+            ),
+        ],
+        expected_session_id.clone(),
+        RECORDED_WRITE_PATH,
+        &file,
+    )
+    .await;
+    let config = TestConnectionConfig {
+        builtins: vec!["developer".to_string()],
+        cwd: Some(tempfile::tempdir().unwrap()),
+        ..Default::default()
+    };
+    let mut conn = C::new(config, openai).await;
+    let SessionData { mut session, .. } = conn.new_session().await.unwrap();
+    expected_session_id.set(&session.session_id().0);
+
+    session
+        .prompt(&write_prompt(file.display()), PermissionDecision::AllowOnce)
+        .await
+        .unwrap();
+
+    let failed: Vec<String> = session
+        .session_updates()
+        .into_iter()
+        .filter_map(|update| match update {
+            SessionUpdate::ToolCallUpdate(update)
+                if update.fields.status == Some(ToolCallStatus::Failed) =>
+            {
+                Some(update)
+            }
+            _ => None,
+        })
+        .flat_map(|update| update.fields.content.unwrap_or_default())
+        .filter_map(|content| match content {
+            ToolCallContent::Content(content) => match content.content {
+                ContentBlock::Text(text) => Some(text.text),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 1, "one failed write: {failed:?}");
+    assert!(
+        failed[0].starts_with("Refused by the shell sandbox (workspace): ")
+            && failed[0].contains("is outside the workspace"),
+        "{failed:?}"
+    );
+    assert!(
+        !file.exists(),
+        "the refused write created {}",
+        file.display()
+    );
+}
