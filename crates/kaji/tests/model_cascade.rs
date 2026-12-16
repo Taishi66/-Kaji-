@@ -468,6 +468,45 @@ async fn a_compaction_does_not_move_down(engine: Option<&str>) {
     assert_held(&harness, engine, "compaction");
 }
 
+fn fast_window_smaller(model: &str) -> Option<usize> {
+    Some(if model == FAST { 32_000 } else { 200_000 })
+}
+
+fn fast_window_unknown(model: &str) -> Option<usize> {
+    (model != FAST).then_some(1_000_000)
+}
+
+async fn a_fast_model_with_a_smaller_or_unknown_window_never_runs(engine: Option<&str>) {
+    for (windows, why) in [
+        (
+            fast_window_smaller as fn(&str) -> Option<usize>,
+            format!("the fast model {FAST} has a smaller context window (32000 tokens) than the session's model (200000 tokens)"),
+        ),
+        (
+            fast_window_unknown,
+            format!("the fast model {FAST} has a smaller context window (128000 tokens) than the session's model (1000000 tokens)"),
+        ),
+    ] {
+        let memory = TempDir::new().unwrap();
+        let _env = cascade_env(engine, Some("auto"), &memory);
+        let harness = Harness::with(
+            ESCALATING.to_vec(),
+            HarnessOptions {
+                windows: Some(windows),
+                ..HarnessOptions::default()
+            },
+        )
+        .await;
+        run_escalating(&harness).await;
+        assert_eq!(harness.models(), vec![STRONG; 5], "{engine:?}: {why}");
+        assert_eq!(
+            command_text(&harness.turn("/cascade").await),
+            format!("Model cascade: off ({why})."),
+            "{engine:?}"
+        );
+    }
+}
+
 fn fallback_notices(messages: &[Message]) -> Vec<String> {
     notices(messages)
         .into_iter()
@@ -850,5 +889,6 @@ both_loops!(
     a_delegate_runs_without_the_cascade,
     replay_serves_recorded_route,
     replay_serves_a_fallback,
+    a_fast_model_with_a_smaller_or_unknown_window_never_runs,
     measured_session_spends_most_tokens_on_the_fast_tier,
 );

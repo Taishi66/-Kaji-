@@ -79,7 +79,12 @@ pub struct CascadeScriptedProvider {
     calls: AtomicUsize,
     pub seen: Arc<Mutex<Vec<Call>>>,
     rejects: Option<Rejection>,
+    windows: Option<Windows>,
 }
+
+/// The context window the provider reports for a model; `None` when it
+/// cannot tell.
+pub type Windows = fn(&str) -> Option<usize>;
 
 /// A model the provider refuses, and the error it answers with. A refused
 /// call is recorded and uses no step of the script.
@@ -92,7 +97,13 @@ impl CascadeScriptedProvider {
             calls: AtomicUsize::new(0),
             seen: Arc::default(),
             rejects: None,
+            windows: None,
         }
+    }
+
+    pub fn with_windows(mut self, windows: Option<Windows>) -> Self {
+        self.windows = windows;
+        self
     }
 
     pub fn rejecting(mut self, rejection: Option<Rejection>) -> Self {
@@ -114,6 +125,14 @@ fn request_tokens(system: &str, messages: &[Message]) -> i32 {
 impl Provider for CascadeScriptedProvider {
     fn get_name(&self) -> &str {
         PROVIDER
+    }
+
+    async fn get_context_limit(&self, model: &ModelConfig) -> Result<usize, ProviderError> {
+        match self.windows {
+            None => Ok(model.context_limit()),
+            Some(windows) => windows(&model.model_name)
+                .ok_or_else(|| ProviderError::ExecutionError("window not known".into())),
+        }
     }
 
     async fn stream(
@@ -197,6 +216,7 @@ pub struct HarnessOptions {
     pub configure: Box<dyn FnOnce(&PermissionManager)>,
     pub agent_config: Box<dyn FnOnce(AgentConfig) -> AgentConfig>,
     pub rejects: Option<Rejection>,
+    pub windows: Option<Windows>,
 }
 
 impl Default for HarnessOptions {
@@ -206,6 +226,7 @@ impl Default for HarnessOptions {
             configure: Box::new(|_| {}),
             agent_config: Box::new(|config| config),
             rejects: None,
+            windows: None,
         }
     }
 }
@@ -241,7 +262,11 @@ impl Harness {
         );
         config.use_login_shell_path = Some(false);
         let agent = Agent::with_config((options.agent_config)(config));
-        let provider = Arc::new(CascadeScriptedProvider::new(steps).rejecting(options.rejects));
+        let provider = Arc::new(
+            CascadeScriptedProvider::new(steps)
+                .rejecting(options.rejects)
+                .with_windows(options.windows),
+        );
         let seen = Arc::clone(&provider.seen);
         agent
             .update_provider(provider, ModelConfig::new(STRONG), &session.id)
