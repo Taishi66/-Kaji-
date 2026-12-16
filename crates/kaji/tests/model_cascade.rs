@@ -1,0 +1,541 @@
+//! The model cascade in both agent loops, through a scripted provider: the
+//! fast tier for routine calls, the session's model once a turn starts
+//! failing, back to the fast tier at the next user message, and a replay
+//! that serves the recorded routes.
+
+kaji_test_support::isolated_home!();
+
+mod cascade_support;
+
+use std::sync::Arc;
+
+use cascade_support::{cascade_env, Harness, HarnessOptions, Step, FAST, STRONG};
+use futures::StreamExt;
+use kaji::agents::cascade::notice_route;
+use kaji::agents::{Agent, AgentConfig, KajiPlatform, SessionConfig};
+use kaji::config::permission::{PermissionLevel, PermissionManager};
+use kaji::config::{KajiMode, ModelLock, ModelRole};
+use kaji::conversation::message::{Message, MessageContent};
+use kaji::replay::cursor::EventCursor;
+use kaji::replay::idgen::SessionIdGen;
+use kaji::replay::mode::ReplayMode;
+use kaji::replay::provider::ReplayProvider;
+use kaji::replay::source::ReplaySource;
+use kaji::session::session_manager::SessionType;
+use kaji_providers::model::ModelConfig;
+use tempfile::TempDir;
+
+const TEAM_FILE: &str = "/etc/kaji/team.yaml";
+
+const ESCALATING: [Step; 5] = [
+    Step::Shell("exit 3"),
+    Step::Shell("exit 4"),
+    Step::Shell("echo ok"),
+    Step::Done,
+    Step::Done,
+];
+
+fn notices(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| notice_route(message).is_some())
+        .flat_map(|message| message.content.iter())
+        .filter_map(|content| match content {
+            MessageContent::SystemNotification(notification) => Some(notification.msg.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn run_escalating(harness: &Harness) -> Vec<String> {
+    let mut seen = notices(&harness.turn("fix the build").await);
+    seen.extend(notices(&harness.turn("now the tests").await));
+    seen
+}
+
+async fn routine_turn_stays_on_fast_tier(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(vec![
+        Step::Shell("echo one"),
+        Step::Shell("echo two"),
+        Step::Shell("echo three"),
+        Step::Done,
+    ])
+    .await;
+    let shown = notices(&harness.turn("list things").await);
+    assert_eq!(harness.models(), vec![FAST; 4], "{engine:?}");
+    assert!(shown.is_empty(), "{engine:?}: no notice without a move up");
+    assert!(
+        !harness
+            .event_kinds()
+            .await
+            .contains(&"model_route".to_string())
+            || harness
+                .llm_requests()
+                .await
+                .iter()
+                .all(|(model, _)| model == FAST),
+        "{engine:?}"
+    );
+}
+
+async fn two_failures_escalate_for_the_rest_of_the_reply(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(ESCALATING.to_vec()).await;
+    let shown = run_escalating(&harness).await;
+    assert_eq!(
+        harness.models(),
+        vec![FAST, FAST, STRONG, STRONG, FAST],
+        "{engine:?}: up after two failures, down at the next user message"
+    );
+    assert_eq!(
+        shown,
+        vec![format!(
+            "Switched to {STRONG} for this turn: 2 tool calls failed in a row."
+        )],
+        "{engine:?}: one notice, at the move up"
+    );
+    assert_eq!(
+        harness.requested_models(&harness.session_id).await,
+        vec![
+            Some(FAST.to_string()),
+            Some(FAST.to_string()),
+            Some(STRONG.to_string()),
+            Some(STRONG.to_string()),
+            Some(FAST.to_string()),
+        ],
+        "{engine:?}: every assistant message names the model asked"
+    );
+    let routes = harness
+        .event_kinds()
+        .await
+        .into_iter()
+        .filter(|kind| kind == "model_route")
+        .count();
+    assert_eq!(routes, 5, "{engine:?}: one model_route per call");
+    let recorded: Vec<_> = harness
+        .llm_requests()
+        .await
+        .into_iter()
+        .map(|(model, _)| model)
+        .collect();
+    assert_eq!(recorded, harness.models(), "{engine:?}");
+
+    assert_eq!(
+        ledger_by_model(&harness).await,
+        vec![(FAST.to_string(), 3), (STRONG.to_string(), 2)],
+        "{engine:?}: usage is booked to the model called, as /cost models reads it"
+    );
+}
+
+/// `/cost models` rows: model and number of ledger entries.
+async fn ledger_by_model(harness: &Harness) -> Vec<(String, i64)> {
+    let report = kaji::metrics::report(
+        &harness.sessions,
+        kaji::metrics::MetricsWindow::Last5h,
+        kaji::metrics::MetricsDimension::Model,
+        chrono::Local::now() + chrono::Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    let mut rows: Vec<_> = report
+        .rows
+        .into_iter()
+        .filter(|row| row.key != "naming")
+        .map(|row| (row.key, row.entries))
+        .collect();
+    rows.sort();
+    rows
+}
+
+async fn repeated_identical_call_escalates(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(vec![
+        Step::Shell("echo same"),
+        Step::Shell("echo same"),
+        Step::Shell("echo same"),
+        Step::Done,
+    ])
+    .await;
+    let shown = notices(&harness.turn("look").await);
+    assert_eq!(
+        harness.models(),
+        vec![FAST, FAST, FAST, STRONG],
+        "{engine:?}"
+    );
+    assert_eq!(
+        shown,
+        vec![format!(
+            "Switched to {STRONG} for this turn: `shell` was called 3 times with the same arguments."
+        )],
+        "{engine:?}"
+    );
+}
+
+async fn both_tiers_send_identical_requests(engine: Option<&str>) {
+    let run = |cascade: Option<&'static str>| async move {
+        let memory = TempDir::new().unwrap();
+        let _env = cascade_env(engine, cascade, &memory);
+        let harness = Harness::new(ESCALATING.to_vec()).await;
+        run_escalating(&harness).await;
+        (harness.models(), harness.requests())
+    };
+    let (on_models, on) = run(Some("auto")).await;
+    let (off_models, off) = run(None).await;
+    assert_ne!(on_models, off_models, "{engine:?}: the models differ");
+    assert_eq!(on.len(), 5, "{engine:?}");
+    for (index, (on, off)) in on.iter().zip(&off).enumerate() {
+        assert_eq!(
+            on, off,
+            "{engine:?}: call {index} is the same request whichever tier sends it"
+        );
+    }
+}
+
+async fn locked_model_disables_cascade_without_locked_fast_model(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let lock = ModelLock::new(None, Some(STRONG), TEAM_FILE);
+    let harness = Harness::with(
+        ESCALATING.to_vec(),
+        HarnessOptions {
+            agent_config: Box::new(move |config| config.with_model_lock(Some(lock))),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let status = command_text(&harness.turn("/cascade").await);
+    assert_eq!(
+        status,
+        format!(
+            "Model cascade: off (your team settings lock the model ({TEAM_FILE}) and lock no KAJI_CASCADE_FAST_MODEL)."
+        ),
+        "{engine:?}"
+    );
+    run_escalating(&harness).await;
+    assert_eq!(harness.models(), vec![STRONG; 5], "{engine:?}");
+
+    for script in failure_scripts() {
+        let lock = ModelLock::new(None, Some(STRONG), TEAM_FILE)
+            .with_locked_role(ModelRole::CascadeFast, FAST);
+        let harness = Harness::with(
+            script.clone(),
+            HarnessOptions {
+                agent_config: Box::new(move |config| config.with_model_lock(Some(lock))),
+                ..HarnessOptions::default()
+            },
+        )
+        .await;
+        harness.turn("work").await;
+        harness.turn("more").await;
+        let models = harness.models();
+        assert!(
+            models.iter().any(|model| model == FAST),
+            "{engine:?}: the locked fast model runs: {script:?}"
+        );
+        assert!(
+            models.iter().all(|model| model == FAST || model == STRONG),
+            "{engine:?}: no third model: {models:?} for {script:?}"
+        );
+    }
+}
+
+/// Failure scripts drawn from a fixed seed: the same draws on every run.
+fn failure_scripts() -> Vec<Vec<Step>> {
+    let mut seed: u64 = 0x5eed_cafe;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    (0..6)
+        .map(|_| {
+            let mut script: Vec<Step> = (0..6)
+                .map(|_| match next() % 4 {
+                    0 => Step::Shell("exit 1"),
+                    1 => Step::Shell("echo same"),
+                    2 => Step::Shell("echo ok"),
+                    _ => Step::Done,
+                })
+                .collect();
+            script.push(Step::Done);
+            script
+        })
+        .collect()
+}
+
+fn command_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .map(Message::as_concat_text)
+        .filter(|text| text.starts_with("Model cascade") || text.contains("cascade is locked"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn cascade_command_switches_the_session(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, None, &memory);
+    let harness = Harness::new(vec![Step::Shell("echo one"), Step::Done, Step::Done]).await;
+    assert_eq!(
+        command_text(&harness.turn("/cascade").await),
+        "Model cascade: off (KAJI_CASCADE is off).",
+        "{engine:?}"
+    );
+    let on = command_text(&harness.turn("/cascade on").await);
+    assert!(
+        on.starts_with(&format!(
+            "Model cascade: on. Routine calls go to {FAST} (fast tier)"
+        )),
+        "{engine:?}: {on}"
+    );
+    harness.turn("go").await;
+    assert_eq!(harness.models(), vec![FAST, FAST], "{engine:?}");
+    assert_eq!(
+        command_text(&harness.turn("/cascade off").await),
+        "Model cascade: off (turned off for this session with /cascade off).",
+        "{engine:?}"
+    );
+    harness.turn("again").await;
+    assert_eq!(harness.models(), vec![FAST, FAST, STRONG], "{engine:?}");
+}
+
+async fn foreign_thinking_is_not_sent_to_other_tier(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(vec![
+        Step::ThinkShell("exit 3"),
+        Step::ThinkShell("exit 4"),
+        Step::ThinkShell("echo ok"),
+        Step::Done,
+    ])
+    .await;
+    harness.turn("fix the build").await;
+    assert_eq!(harness.models(), vec![FAST, FAST, STRONG, STRONG]);
+    let calls = harness.seen.lock().unwrap().clone();
+    let thinking = |messages: &[Message]| -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|content| match content {
+                MessageContent::Thinking(thinking) => Some(thinking.thinking.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        thinking(&calls[1].messages),
+        vec![format!("thinking on {FAST}")],
+        "{engine:?}: the fast tier sees its own reasoning"
+    );
+    assert_eq!(
+        thinking(&calls[3].messages),
+        vec![format!("thinking on {STRONG}")],
+        "{engine:?}: the strong tier never receives the fast tier's reasoning"
+    );
+}
+
+async fn approvals_do_not_depend_on_tier(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::with(
+        vec![
+            Step::Shell("rm keep-a"),
+            Step::Shell("rm keep-b"),
+            Step::Shell("rm keep-c"),
+            Step::Done,
+        ],
+        HarnessOptions {
+            configure: Box::new(|permissions: &PermissionManager| {
+                permissions.update_user_permission("shell(rm *)", PermissionLevel::NeverAllow)
+            }),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for name in ["keep-a", "keep-b", "keep-c"] {
+        std::fs::write(harness.workspace().join(name), "kept").unwrap();
+    }
+    harness.turn("clean up").await;
+    assert_eq!(
+        harness.models(),
+        vec![FAST, FAST, STRONG, STRONG],
+        "{engine:?}"
+    );
+    let texts = harness.tool_texts().await;
+    assert_eq!(texts.len(), 3, "{engine:?}: {texts:?}");
+    assert_eq!(
+        texts[0].replace("keep-a", "X"),
+        texts[2].replace("keep-c", "X"),
+        "{engine:?}: the fast and the strong tier get the same refusal"
+    );
+    for name in ["keep-a", "keep-b", "keep-c"] {
+        assert!(
+            harness.workspace().join(name).exists(),
+            "{engine:?}: {name}"
+        );
+    }
+}
+
+async fn a_delegate_runs_without_the_cascade(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::with(
+        ESCALATING.to_vec(),
+        HarnessOptions {
+            session_type: SessionType::SubAgent,
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    run_escalating(&harness).await;
+    assert_eq!(harness.models(), vec![STRONG; 5], "{engine:?}");
+    assert!(
+        !harness
+            .event_kinds()
+            .await
+            .contains(&"model_route".to_string()),
+        "{engine:?}"
+    );
+}
+
+/// Mounted as `kaji replay` mounts it, with the cascade off and other
+/// thresholds out of reach: only the journal decides the model of a call.
+async fn replay(harness: &Harness, queries: &[&str]) -> String {
+    let cursor = Arc::new(
+        EventCursor::load(&harness.sessions, &harness.session_id)
+            .await
+            .unwrap(),
+    );
+    let mut turns: Vec<i64> = Vec::new();
+    for event in harness
+        .sessions
+        .session_events(&harness.session_id)
+        .await
+        .unwrap()
+    {
+        if event.kind == "llm_request" && !turns.contains(&event.turn_seq) {
+            turns.push(event.turn_seq);
+        }
+    }
+    assert_eq!(turns.len(), queries.len());
+    let session = harness
+        .sessions
+        .create_session(
+            harness.workspace(),
+            format!("replay-of-{}", harness.session_id),
+            SessionType::Hidden,
+            KajiMode::Auto,
+        )
+        .await
+        .unwrap();
+    let provider = ReplayProvider::new(Arc::clone(&cursor), false);
+    let position = provider.position();
+    let mut config = AgentConfig::new(
+        Arc::clone(&harness.sessions),
+        Arc::new(PermissionManager::new(
+            harness.root.path().join("replay-permissions"),
+        )),
+        None,
+        KajiMode::Auto,
+        true,
+        KajiPlatform::KajiCli,
+    );
+    config.use_login_shell_path = Some(false);
+    let mut agent = Agent::with_config(config);
+    agent.set_idgen(Arc::new(SessionIdGen::new(&cursor.log_meta.idgen_seed)));
+    let source = harness
+        .sessions
+        .get_session(&harness.session_id, false)
+        .await
+        .unwrap();
+    agent.set_replay_mode(ReplayMode::for_session(&source));
+    agent.set_replay_source(ReplaySource::new(cursor, Arc::clone(&position)));
+    agent
+        .update_provider(Arc::new(provider), ModelConfig::new(STRONG), &session.id)
+        .await
+        .unwrap();
+    for (turn, query) in turns.into_iter().zip(queries) {
+        position.begin_turn(turn);
+        let stream = agent
+            .reply(
+                Message::user().with_text(*query),
+                SessionConfig {
+                    id: session.id.clone(),
+                    schedule_id: None,
+                    max_turns: Some(20),
+                    retry_config: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::pin!(stream);
+        while let Some(event) = stream.next().await {
+            event.expect("a strict replay serves every call");
+        }
+    }
+    session.id
+}
+
+async fn replay_serves_recorded_route(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let harness = {
+        let _env = cascade_env(engine, Some("auto"), &memory);
+        let harness = Harness::new(ESCALATING.to_vec()).await;
+        run_escalating(&harness).await;
+        harness
+    };
+    let _env = cascade_env(engine, Some("off"), &memory);
+    let replayed = replay(&harness, &["fix the build", "now the tests"]).await;
+    let recorded = harness.requested_models(&harness.session_id).await;
+    assert_eq!(
+        harness.models(),
+        vec![FAST, FAST, STRONG, STRONG, FAST],
+        "{engine:?}: the recording moved up and back down"
+    );
+    assert_eq!(
+        harness.requested_models(&replayed).await,
+        recorded,
+        "{engine:?}: the replay asks the recorded model of every call"
+    );
+    assert_eq!(harness.tool_texts().await.len(), 3, "{engine:?}");
+}
+
+macro_rules! both_loops {
+    ($($scenario:ident),* $(,)?) => {
+        mod legacy {
+            $(
+                #[tokio::test]
+                async fn $scenario() {
+                    super::$scenario(None).await;
+                }
+            )*
+        }
+        mod state_machine {
+            $(
+                #[tokio::test]
+                async fn $scenario() {
+                    super::$scenario(Some("1")).await;
+                }
+            )*
+        }
+    };
+}
+
+both_loops!(
+    routine_turn_stays_on_fast_tier,
+    two_failures_escalate_for_the_rest_of_the_reply,
+    repeated_identical_call_escalates,
+    both_tiers_send_identical_requests,
+    locked_model_disables_cascade_without_locked_fast_model,
+    cascade_command_switches_the_session,
+    foreign_thinking_is_not_sent_to_other_tier,
+    approvals_do_not_depend_on_tier,
+    a_delegate_runs_without_the_cascade,
+    replay_serves_recorded_route,
+);
