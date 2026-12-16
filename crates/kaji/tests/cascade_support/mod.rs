@@ -290,7 +290,7 @@ impl Harness {
             .replace(&root, "<root>")
             .replace(&self.session_id, "<session>");
         let dates = regex::Regex::new(
-            r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([+-]\d{2}:?\d{2}|Z)?)?",
+            r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?( ?([+-]\d{2}:?\d{2}|Z))?)?",
         )
         .unwrap();
         dates.replace_all(&text, "<date>").to_string()
