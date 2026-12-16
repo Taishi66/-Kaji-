@@ -2852,6 +2852,7 @@ mod tests {
             turn_contexts: HashMap::new(),
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::new(),
+            model_routes: Default::default(),
             clock_reads: HashMap::new(),
             condense_turns: std::collections::HashSet::new(),
             condense_summaries: HashMap::new(),

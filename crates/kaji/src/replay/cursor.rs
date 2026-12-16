@@ -90,6 +90,10 @@ pub struct EventCursor {
     /// vivant : le rejeu sert ce message au lieu de la relancer. Vide pour une
     /// session sans `toolshim` — et pour un journal antérieur à ce kind.
     pub toolshim_messages: HashMap<(i64, u32), Message>,
+    /// The model cascade's decision for each call, when the cascade ran.
+    /// Exact key, like `toolshim_messages`: a call without one ran the
+    /// session's model.
+    pub model_routes: HashMap<(i64, u32), crate::agents::cascade::RecordedRoute>,
     pub clock_reads: HashMap<i64, Vec<String>>,
     pub condense_turns: HashSet<i64>,
     /// Le résumé que l'appel LLM de compaction a rendu. Cet appel passe par
@@ -245,6 +249,7 @@ impl EventCursor {
             turn_contexts: HashMap::new(),
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::new(),
+            model_routes: HashMap::new(),
             clock_reads: HashMap::new(),
             condense_turns: HashSet::new(),
             condense_summaries: HashMap::new(),
@@ -375,6 +380,17 @@ impl EventCursor {
                         continue;
                     };
                     cursor.tool_manifests.insert(key, manifest);
+                }
+                "model_route" => {
+                    let (Some(key), Ok(route)) = (
+                        call_key(event, &payload),
+                        serde_json::from_value::<crate::agents::cascade::RecordedRoute>(
+                            payload.clone(),
+                        ),
+                    ) else {
+                        continue;
+                    };
+                    cursor.model_routes.insert(key, route);
                 }
                 "toolshim_message" => {
                     let (Some(key), Some(message)) = (

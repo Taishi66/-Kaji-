@@ -1,4 +1,5 @@
 mod agent;
+pub mod cascade;
 pub mod container;
 pub mod context_report;
 pub mod execute_commands;

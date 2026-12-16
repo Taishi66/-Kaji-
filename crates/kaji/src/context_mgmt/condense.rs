@@ -108,7 +108,7 @@ fn is_exempt_tool(tool_name: &str, exempt: &[String]) -> bool {
 /// turn can carry several of them (compaction status ticking mid-turn on
 /// the state-machine path) — so they must not count as boundaries, or the
 /// freshness window shrinks and the cutoff can land inside the current turn.
-fn is_turn_boundary(message: &Message) -> bool {
+pub(crate) fn is_turn_boundary(message: &Message) -> bool {
     message.role == Role::User
         && !message.is_turn_context()
         && message

@@ -82,6 +82,23 @@ impl RecordSink {
         .await;
     }
 
+    /// The model cascade's decision for a call, written before its
+    /// `llm_request`: the request hash does not cover the model, so a replay
+    /// serves this decision instead of routing again.
+    pub async fn record_model_route(
+        &self,
+        turn_seq: i64,
+        call_idx: u32,
+        route: &crate::agents::cascade::RecordedRoute,
+    ) {
+        let mut payload = serde_json::to_value(route).unwrap_or_else(|_| json!({}));
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("turn_seq".to_string(), json!(turn_seq));
+            object.insert("call_idx".to_string(), json!(call_idx));
+        }
+        self.append(turn_seq, "model_route", payload).await;
+    }
+
     pub async fn record_llm_response(
         &self,
         turn_seq: i64,

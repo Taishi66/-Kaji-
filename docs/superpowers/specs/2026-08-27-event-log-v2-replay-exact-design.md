@@ -48,6 +48,7 @@ aucun changement des kinds v1, aucun nouveau stockage.
 | `memory_block` | bloc mémoire P1 splicé **verbatim** (sortie de `splice_memory_block`) | 1× par tour, avant l'appel LLM |
 | `condense_triggered` | tour, raison, comptage qui a déclenché | quand la compaction se déclenche |
 | `clock_reads` | lectures d'horloge du tour, liste ordonnée **indexée `(turn_seq, idx)`** | 1× par tour (flush au `turn_end`) |
+| `model_route` | **`(turn_seq, call_idx)`**, model cascade decision: tier, model called, the other tier's model, reason, the notice detail. Added 2026-12-16 (spec `2026-12-16-model-cascade-design`): `request_hash` does not cover the model, so a replay serves this row and never routes again; a call without one ran the session's model | before the call's `llm_request`, only when the cascade runs |
 
 **Règle d'extension (contrat, à inscrire au plan et dans AGENTS.md)** : toute nouvelle source
 d'état externe entrant dans le prompt (hints, extensions, futur splice) exige son kind
@@ -148,8 +149,8 @@ explicite.
 ## S5 — Rétention et coût
 
 - **Purge par kind, jamais par âge indistinct** (pre-mortem 7) : seuls les kinds volumineux
-  du replay (`llm_request`, `llm_response`, `tool_result`, `memory_block`, `clock_reads`)
-  sont purgeables. Les kinds v1 (`turn_start/end`, `message`, `usage`, `approval`,
+  du replay (`llm_request`, `llm_response`, `tool_result`, `memory_block`, `clock_reads`,
+  and since 2026-12-16 `model_route`) sont purgeables. Les kinds v1 (`turn_start/end`, `message`, `usage`, `approval`,
   `checkpoint`, `log_meta`) sont **permanents**.
 - Config `replay_retention_days` (défaut **30**) ; purge au boot (même timing que les
   migrations de schéma). Session purgée ⇒ `replayable = false` ; `kaji replay` explique
