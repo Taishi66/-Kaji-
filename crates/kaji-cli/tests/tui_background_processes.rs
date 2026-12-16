@@ -320,7 +320,18 @@ async fn assert_the_developer_sees_and_stops_processes(engine: Option<&str>) {
         tail.contains(" p1 · running · echo ready"),
         "{label}:\n{tail}"
     );
-    assert!(tail.contains("tick 3"), "{label}:\n{tail}");
+    let newest = app
+        .procs
+        .panel
+        .as_ref()
+        .and_then(|panel| panel.tail.as_ref())
+        .and_then(|tail| tail.lines.back())
+        .expect("the tail holds the ticks")
+        .clone();
+    assert!(
+        tail.lines().any(|row| row.contains(&format!("│{newest} "))),
+        "{label}: the newest line, {newest:?}, is on screen:\n{tail}"
+    );
     assert!(tail.contains("x stop · Esc back"), "{label}:\n{tail}");
 
     assert_eq!(
