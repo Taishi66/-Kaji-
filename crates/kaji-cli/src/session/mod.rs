@@ -1625,6 +1625,12 @@ impl CliSession {
                                     }
                                 }
                             } else if !interactive && kaji::agents::cascade::notice_route(&message).is_some() {
+                                if !is_json_mode && !is_stream_json_mode {
+                                    // The notice leaves stdout for stderr, not the line break
+                                    // that separates what comes before it from what follows.
+                                    output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+                                    println!();
+                                }
                                 eprintln!("{}", console::style(format!("cascade: {}", cascade_notice_text(&message))).yellow());
                                 self.messages.push(message.clone());
                                 if is_stream_json_mode {
@@ -2313,7 +2319,7 @@ fn prompt_tool_confirmation(
     }
 }
 
-/// Extract tool confirmation request from a message
+/// The text of a cascade notice.
 fn cascade_notice_text(message: &Message) -> String {
     message
         .content
@@ -2325,6 +2331,7 @@ fn cascade_notice_text(message: &Message) -> String {
         .unwrap_or_default()
 }
 
+/// Extract tool confirmation request from a message
 fn find_tool_confirmation(message: &Message) -> Option<(String, String, Option<String>)> {
     message.content.iter().find_map(|content| {
         if let MessageContent::ActionRequired(action) = content {

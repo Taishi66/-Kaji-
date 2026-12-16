@@ -395,6 +395,20 @@ fn status_read(agent: &Arc<Agent>, session_id: &str) -> StatusRead {
     }))
 }
 
+/// The cascade state the status bar shows from the start: none while
+/// KAJI_CASCADE is unset.
+fn startup_cascade_state(config: &Config) -> Option<&'static str> {
+    use kaji::agents::cascade::{cascade_problem, configured_setting, CascadeSetting};
+    config
+        .get_param::<serde_json::Value>("KAJI_CASCADE")
+        .ok()
+        .filter(|value| !value.is_null())?;
+    match configured_setting(config).0 {
+        CascadeSetting::Auto if cascade_problem(config).is_none() => Some("cascade on"),
+        _ => Some("cascade off"),
+    }
+}
+
 fn apply_status_snapshot(app: &mut App, snapshot: StatusSnapshot) {
     if let Some(model) = snapshot.model {
         app.model = model;
@@ -1318,6 +1332,7 @@ async fn event_loop(
     if let Some(problem) = kaji::agents::cascade::cascade_problem(Config::global()) {
         app.push_system(&problem);
     }
+    app.cascade = startup_cascade_state(Config::global());
     let session_manager = SessionManager::instance();
     let working_dir = session_working_dir(&session_manager, session_id).await;
     app.set_working_dir(working_dir.clone());

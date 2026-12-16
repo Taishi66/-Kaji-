@@ -1040,11 +1040,35 @@ struct ArgCycle {
     selected: Option<usize>,
 }
 
+/// The cascade state a message reports: the answer to `/cascade`, or the
+/// notice of a fast model that fell back.
+fn cascade_state(message: &Message) -> Option<&'static str> {
+    if kaji::agents::cascade::notice_route(message)
+        .is_some_and(|route| route["reason"] == "fast_model_unavailable")
+    {
+        return Some("cascade off");
+    }
+    let text = message.as_concat_text();
+    if text.starts_with("Model cascade: on") {
+        Some("cascade on")
+    } else if text.starts_with("Model cascade: off") {
+        Some("cascade off")
+    } else {
+        None
+    }
+}
+
 pub struct App {
     pub header: String,
     /// Model name shown by the status bar's telemetry — set once at startup by
     /// the event loop, empty everywhere else (tests, `App::new`).
     pub model: String,
+    /// The model that answered last in the running turn: under the model
+    /// cascade, a call may run another model than the session's.
+    pub turn_model: Option<String>,
+    /// The cascade state shown next to the model between turns, once
+    /// KAJI_CASCADE is set or /cascade was used.
+    pub cascade: Option<&'static str>,
     pub input: String,
     /// Position du caret dans `input`, en chars depuis le début. Tout chemin
     /// qui touche `input` la repositionne explicitement — un caret laissé
@@ -1345,6 +1369,8 @@ impl App {
         Self {
             header: String::new(),
             model: String::new(),
+            turn_model: None,
+            cascade: None,
             input: String::new(),
             input_cursor: 0,
             arg_completion: None,
@@ -1806,10 +1832,30 @@ impl App {
     /// here rather than waiting for the next tick.
     pub fn finish_turn(&mut self) {
         self.turn_active = false;
+        self.turn_model = None;
         self.turn_started = None;
         self.provider_stall = None;
         self.forge.finish_inline();
         self.request_git_refresh();
+    }
+
+    /// The model the status bar names: the one that answered last while a
+    /// turn runs, the session's between turns, with the cascade state.
+    pub fn status_model(&self) -> String {
+        if self.turn_active {
+            if let Some(model) = &self.turn_model {
+                return model.clone();
+            }
+        }
+        let model = if self.model.is_empty() {
+            "model ?"
+        } else {
+            &self.model
+        };
+        match self.cascade {
+            Some(state) => format!("{model} · {state}"),
+            None => model.to_string(),
+        }
     }
 
     /// Queues a steering message typed while a turn is running (item 2 ante).
@@ -5090,10 +5136,11 @@ impl App {
     }
 
     fn apply_assistant_message(&mut self, message: &Message) {
-        // Under the model cascade a call may run another model than the
-        // session's: the status bar names the one that answered.
         if let Some(inference) = &message.metadata.inference {
-            self.model.clone_from(&inference.requested_model);
+            self.turn_model = Some(inference.requested_model.clone());
+        }
+        if let Some(state) = cascade_state(message) {
+            self.cascade = Some(state);
         }
         for block in &message.content {
             match block {
@@ -8949,6 +8996,36 @@ mod tests {
         assert!(app.turn_active);
         assert!(app.turn_started.is_some());
         assert_eq!(app.tokens_turn_in, 0);
+    }
+
+    #[test]
+    fn the_status_bar_names_the_answering_model_in_a_turn_and_the_session_model_between() {
+        use kaji::conversation::message::InferenceMetadata;
+        let mut app = App::new(None);
+        app.model = "strong-model".to_string();
+        app.begin_turn();
+        let mut answer = Message::assistant().with_text("trying");
+        answer.metadata.inference = Some(InferenceMetadata {
+            provider: "fixture".into(),
+            requested_model: "fast-model".into(),
+            resolved_model: None,
+        });
+        app.apply_message(&answer);
+        assert_eq!(app.status_model(), "fast-model");
+        app.finish_turn();
+        assert_eq!(app.status_model(), "strong-model");
+        app.apply_message(
+            &Message::assistant()
+                .with_text("Model cascade: on. Routine calls go to fast-model (fast tier).")
+                .with_visibility(true, false),
+        );
+        assert_eq!(app.status_model(), "strong-model · cascade on");
+        app.apply_message(
+            &Message::assistant()
+                .with_text("Model cascade: off (turned off for this session with /cascade off).")
+                .with_visibility(true, false),
+        );
+        assert_eq!(app.status_model(), "strong-model · cascade off");
     }
 
     #[test]

@@ -65,14 +65,7 @@ pub fn render_project(app: &App, width: u16) -> Line<'static> {
 pub fn render_collapsed(app: &App, width: u16) -> Line<'static> {
     let mut spans = bounded_spans(seal_spans(app), usize::from(width));
     let remaining = usize::from(width).saturating_sub(total_width(&spans));
-    let model = gitstatus::truncate_cells(
-        if app.model.is_empty() {
-            "model ?"
-        } else {
-            &app.model
-        },
-        remaining,
-    );
+    let model = gitstatus::truncate_cells(&app.status_model(), remaining);
     spans.push(Span::styled(model, theme::text()));
     Line::from(spans)
 }
@@ -274,11 +267,7 @@ fn joined_width(figures: &[(Figure, &str)]) -> usize {
 pub fn render_telemetry(app: &App, width: u16) -> Line<'static> {
     const MODEL_MIN_CELLS: usize = 8;
     let width = usize::from(width);
-    let model_name = if app.model.is_empty() {
-        "model ?"
-    } else {
-        &app.model
-    };
+    let model_name = app.status_model();
     let figures =
         LiveFigures::from_app(app).fit(width.saturating_sub(
             width.min(MODEL_MIN_CELLS) + gitstatus::display_width(FIGURE_SEPARATOR),
@@ -288,7 +277,7 @@ pub fn render_telemetry(app: &App, width: u16) -> Line<'static> {
         .map(|(_, text)| gitstatus::display_width(text))
         .sum::<usize>()
         + gitstatus::display_width(FIGURE_SEPARATOR) * figures.len();
-    let model = gitstatus::truncate_cells(model_name, width.saturating_sub(figures_width));
+    let model = gitstatus::truncate_cells(&model_name, width.saturating_sub(figures_width));
     let pressure = app
         .context_used
         .zip(app.context_limit)
