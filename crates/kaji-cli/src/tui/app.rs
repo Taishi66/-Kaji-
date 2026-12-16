@@ -1133,6 +1133,9 @@ pub struct App {
     /// `KAJI_ICONS` — env > config, défaut `Text`. Posé par `event_loop` au
     /// démarrage : `App::new` ne lit pas la config.
     pub icons: IconSet,
+    /// `KAJI_GLYPHS=ascii`: every glyph the interface draws is plain ASCII.
+    /// Set by `event_loop` at start, like `icons`.
+    pub ascii_glyphs: bool,
     /// Checkpoint id awaiting y/n confirmation from `/restore <id>` — mirrors
     /// `tool_approval`'s shape (an `Option` carrying the payload the modal
     /// needs, taken by `event_loop` rather than cleared inline in
@@ -1379,6 +1382,7 @@ impl App {
             mode_lock: None,
             seal_unfolded_until: None,
             icons: IconSet::Text,
+            ascii_glyphs: false,
             pending_restore: None,
             pending_restore_files_only: false,
             pending_forge_cancel: None,

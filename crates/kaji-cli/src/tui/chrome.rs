@@ -163,6 +163,90 @@ pub fn clear(frame: &mut Frame, area: Rect) {
     }
 }
 
+/// `KAJI_GLYPHS=ascii` asks for plain ASCII glyphs.
+pub fn ascii_glyphs_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "ascii")
+}
+
+/// The ASCII stand-in for a glyph the interface draws, as wide as the glyph:
+/// two characters for a kanji, one otherwise. `None` for anything else, so
+/// text the user or a tool wrote is left as it is.
+fn ascii_stand_in(symbol: &str) -> Option<&'static str> {
+    let mut chars = symbol.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    Some(match c {
+        '─' | '━' | '═' | '╌' | '┄' | '—' | '–' | '−' | '▀' | '⊘' => "-",
+        '│' | '┃' | '║' | '╎' | '┆' | '▏' | '▎' | '▍' | '▌' | '▋' | '▊' => {
+            "|"
+        }
+        '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '╔' | '╗'
+        | '╚' | '╝' | '✓' | '✚' => "+",
+        '·' | '…' | '○' | '░' => ".",
+        '•' | '●' | '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' => {
+            "*"
+        }
+        '◦' | '◐' | '◓' | '◑' | '◒' => "o",
+        '▸' | '▶' | '›' | '⟩' | '→' | '≥' => ">",
+        '‹' | '←' => "<",
+        '↑' => "^",
+        '↓' | '▼' => "v",
+        '‖' => "=",
+        '✗' => "x",
+        '◔' | '⌕' => "?",
+        '⚠' => "!",
+        '≈' => "~",
+        '␊' => "/",
+        '█' => "#",
+        '鍛' => "ka",
+        '冶' => "ji",
+        '自' => "A ",
+        '承' => "P ",
+        '智' => "S ",
+        '話' => "C ",
+        '樹' => "E ",
+        '巻' => "V ",
+        '在' => "@ ",
+        '列' => "Q ",
+        '工' => "T ",
+        '刻' => "t ",
+        '門' => "G ",
+        '炭' => "# ",
+        '火' => "* ",
+        '思' => "~ ",
+        '炉' => "F ",
+        '遣' => "& ",
+        '画' => "I ",
+        '目' => "go",
+        '標' => "al",
+        '\u{e000}'..='\u{f8ff}' => " ",
+        _ => return None,
+    })
+}
+
+/// Rewrites every glyph of the drawn frame in ASCII, cell for cell, so no
+/// width changes and nothing moves.
+pub fn to_ascii(buffer: &mut ratatui::buffer::Buffer) {
+    let area = buffer.area;
+    for y in area.top()..area.bottom() {
+        let mut x = area.left();
+        while x < area.right() {
+            let symbol = buffer[(x, y)].symbol().to_string();
+            let width = gitstatus::display_width(&symbol).max(1);
+            if let Some(stand_in) = ascii_stand_in(&symbol) {
+                for (offset, c) in stand_in.chars().enumerate() {
+                    let column = x + offset as u16;
+                    if column < area.right() {
+                        buffer[(column, y)].set_char(c);
+                    }
+                }
+            }
+            x += width as u16;
+        }
+    }
+}
+
 /// A rectangle of `width`×`height` centred in `full`, shrunk to fit.
 pub fn centered(full: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(full.width);

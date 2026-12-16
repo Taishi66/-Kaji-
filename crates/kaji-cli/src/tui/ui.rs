@@ -14,6 +14,13 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    draw_screen(frame, app);
+    if app.ascii_glyphs {
+        chrome::to_ascii(frame.buffer_mut());
+    }
+}
+
+fn draw_screen(frame: &mut Frame, app: &App) {
     // Mission control replaces the column layout; the status bar stays under
     // it and the modals stay on top, so an approval is answered from there.
     if app.mission.open {
@@ -5200,6 +5207,55 @@ mod tests {
                     cell_column_of(rows[top], '╮'),
                     "{at}: bottom-right corner under the top-right one\n{screen}"
                 );
+            }
+        }
+    }
+
+    /// `KAJI_GLYPHS=ascii`: the main screen in every mode, mission control,
+    /// `/help`, the process output and every overlay draw nothing but ASCII
+    /// at every supported size.
+    #[test]
+    fn ascii_glyphs_leave_only_ascii_on_screen() {
+        let _theme = theme::test_guard();
+        let mut screens: Vec<(&'static str, OverlaySetup)> = vec![
+            ("main", |_| {}),
+            ("help", |app| app.open_help()),
+            ("mission control", |app| app.open_mission_control()),
+            ("busy turn", |app| {
+                app.model = "local".to_string();
+                app.turn_active = true;
+                app.turn_started = Some(std::time::Instant::now());
+                app.context_used = Some(1000);
+                app.context_limit = Some(1200);
+            }),
+            ("process output", |app| {
+                app.procs.apply_snapshot(sample_processes());
+                app.open_procs();
+                app.on_event(&key(KeyCode::Enter));
+            }),
+        ];
+        screens.extend(
+            overlay_setups()
+                .into_iter()
+                .map(|(name, setup, _)| (name, setup)),
+        );
+        for (width, height) in [(60u16, 20u16), (80, 24), (120, 40)] {
+            for (name, setup) in &screens {
+                for mode in MODES {
+                    let (mut app, _dir) = app_on_a_project("README.md", "x");
+                    app.ascii_glyphs = true;
+                    app.mission.ascii = true;
+                    app.kaji_mode = mode;
+                    setup(&mut app);
+                    let screen = rendered(&app, width, height);
+                    for (y, row) in screen.lines().enumerate() {
+                        let others: String = row.chars().filter(|c| !c.is_ascii()).collect();
+                        assert!(
+                            others.is_empty(),
+                            "{name} {mode:?} {width}x{height}, row {y}: {others:?}\n{screen}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -1323,6 +1323,7 @@ async fn event_loop(
     app.edit_mode = edit_mode;
     let (icons, icons_warning) = startup_icons();
     app.icons = icons;
+    app.ascii_glyphs = chrome::ascii_glyphs_requested(std::env::var_os("KAJI_GLYPHS").as_deref());
     app.suggestions_enabled = Config::global()
         .get_param::<bool>("KAJI_SUGGESTIONS")
         .unwrap_or(false);
