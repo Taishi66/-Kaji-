@@ -963,6 +963,11 @@ impl CliSession {
             }
         };
 
+        if let Some(refusal) = self.model_switch_refusal(target_provider_name, &target_model_name) {
+            output::render_error(&refusal);
+            return Ok(());
+        }
+
         let new_model_config = build_switched_model_config(
             target_provider_name,
             &target_model_name,
@@ -2668,9 +2673,19 @@ async fn get_reasoner(
     use kaji::providers::create;
 
     let config = Config::global();
+    let lock = kaji::config::ModelLock::of(config);
+    let planner_provider = kaji::config::model_lock::role_provider(
+        lock.as_ref(),
+        config.get_param::<String>("KAJI_PLANNER_PROVIDER").ok(),
+    );
+    let planner_model = kaji::config::model_lock::role_model(
+        lock.as_ref(),
+        kaji::config::ModelRole::Planner,
+        config.get_param::<String>("KAJI_PLANNER_MODEL").ok(),
+    );
 
     // Try planner-specific provider first, fall back to default provider
-    let provider = if let Ok(provider) = config.get_param::<String>("KAJI_PLANNER_PROVIDER") {
+    let provider = if let Some(provider) = planner_provider {
         provider
     } else {
         println!("WARNING: KAJI_PLANNER_PROVIDER not found. Using default provider...");
@@ -2680,7 +2695,7 @@ async fn get_reasoner(
     };
 
     // Try planner-specific model first, fall back to default model
-    let model = if let Ok(model) = config.get_param::<String>("KAJI_PLANNER_MODEL") {
+    let model = if let Some(model) = planner_model {
         model
     } else {
         println!("WARNING: KAJI_PLANNER_MODEL not found. Using default model...");

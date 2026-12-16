@@ -158,6 +158,20 @@ impl<T, E: std::fmt::Display> ResultExt<T> for Result<T, E> {
 }
 
 pub(super) const DEFAULT_PROVIDER_ID: &str = "kaji";
+
+/// A refusal by the team's lock on the model is the client's to fix, so it is
+/// an invalid request carrying the lock's own message.
+fn model_locked_error(locked: crate::config::ModelLocked) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data(locked.to_string())
+}
+
+fn provider_switch_error(error: anyhow::Error) -> agent_client_protocol::Error {
+    match error.downcast::<crate::config::ModelLocked>() {
+        Ok(locked) => model_locked_error(locked),
+        Err(error) => agent_client_protocol::Error::internal_error()
+            .data(format!("Failed to recreate provider: {error}")),
+    }
+}
 pub(super) const DEFAULT_PROVIDER_LABEL: &str = "Kaji (Default)";
 const PROVIDER_CONFIG_STATUS_CHECK_CONCURRENCY: usize = 16;
 
@@ -2056,6 +2070,9 @@ impl KajiAcpAgent {
             .await
             .internal_err_ctx("Failed to get provider")?;
         let provider_name = current_provider.get_name().to_string();
+        agent
+            .check_model_switch(&provider_name, model_id)
+            .map_err(model_locked_error)?;
         let current_model_config = agent
             .model_config_for_session(session_id)
             .await
@@ -2072,7 +2089,7 @@ impl KajiAcpAgent {
         agent
             .recreate_provider_for_session(session_id, &provider_name, model_config)
             .await
-            .internal_err_ctx("Failed to recreate provider")?;
+            .map_err(provider_switch_error)?;
         // model_config is already updated on the session by the agent's update_provider call.
         Ok(())
     }
@@ -2218,6 +2235,9 @@ impl KajiAcpAgent {
             current_model
         };
         let model = model_name.unwrap_or(&default_model);
+        agent
+            .check_model_switch(&resolved_provider_name, model)
+            .map_err(model_locked_error)?;
         let model_config =
             crate::model_config::model_config_from_user_config_with_session_settings(
                 &resolved_provider_name,
@@ -2231,7 +2251,7 @@ impl KajiAcpAgent {
         agent
             .recreate_provider_for_session(session_id, &resolved_provider_name, model_config)
             .await
-            .internal_err_ctx("Failed to recreate provider")?;
+            .map_err(provider_switch_error)?;
 
         // provider_name is already updated on the session by the agent's update_provider call.
         Ok(())

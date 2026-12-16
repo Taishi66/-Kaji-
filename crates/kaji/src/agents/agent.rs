@@ -4825,6 +4825,7 @@ impl Agent {
         session_id: &str,
     ) -> Result<()> {
         let provider_name = provider.get_name().to_string();
+        self.check_model_switch(&provider_name, &model_config.model_name)?;
         let session_manager = self.config.session_manager.clone();
         let session_name_update_tx = self.config.session_name_update_tx.clone();
         let session_id_for_title = session_id.to_string();
@@ -4935,6 +4936,7 @@ impl Agent {
         provider_name: &str,
         model_config: kaji_providers::model::ModelConfig,
     ) -> Result<()> {
+        self.check_model_switch(provider_name, &model_config.model_name)?;
         let session = self
             .config
             .session_manager
@@ -5015,6 +5017,23 @@ impl Agent {
                 }
             }
         }
+
+        let (provider_name, model_config) = match crate::model_config::locked_session_choice(
+            self.config.model_lock.as_ref(),
+            &provider_name,
+            &model_config,
+        )? {
+            Some((locked_provider, locked_model_config)) => {
+                tracing::warn!(
+                    session_id = %session.id,
+                    saved_model = %model_config.model_name,
+                    model = %locked_model_config.model_name,
+                    "session resumed on the model the team locks"
+                );
+                (locked_provider, locked_model_config)
+            }
+            None => (provider_name, model_config),
+        };
 
         let extensions =
             EnabledExtensionsState::extensions_or_default(Some(&session.extension_data), config);

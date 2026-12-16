@@ -98,10 +98,12 @@ pub async fn get_fast_model(
     provider_name: &str,
     model_config: &ModelConfig,
 ) -> Result<ModelConfig> {
-    let fast_model_name = match configured_fast_model_name() {
+    let lock = crate::config::ModelLock::of(Config::global());
+    let wanted = match configured_fast_model_name() {
         Some(name) => Some(name),
         None => provider_default_fast_model(provider_name).await,
     };
+    let fast_model_name = fast_model_under_lock(lock.as_ref(), wanted);
 
     match fast_model_name {
         Some(name) if name != model_config.model_name => {

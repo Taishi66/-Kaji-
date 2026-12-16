@@ -1637,15 +1637,33 @@ impl SummonClient {
             crate::model_config::model_config_from_user_config(provider_name, "default")
         })?;
 
-        let override_model = params
-            .model
+        let lock = self
+            .model_lock
             .clone()
-            .or_else(|| recipe.settings.as_ref().and_then(|s| s.kaji_model.clone()))
+            .map(crate::config::ModelLock::for_delegate);
+        if let (Some(lock), Some(model)) = (&lock, &params.model) {
+            lock.check(provider_name, model).map_err(|locked| {
+                anyhow::anyhow!(
+                    "{locked} Call delegate without `model` to run the session's model."
+                )
+            })?;
+        }
+        let configured_model = recipe
+            .settings
+            .as_ref()
+            .and_then(|s| s.kaji_model.clone())
             .or_else(|| {
                 Config::global()
                     .get_param::<String>("KAJI_SUBAGENT_MODEL")
                     .ok()
             });
+        let override_model = params.model.clone().or_else(|| {
+            crate::config::model_lock::role_model(
+                lock.as_ref(),
+                crate::config::ModelRole::Subagent,
+                configured_model,
+            )
+        });
 
         if let Some(model) = override_model {
             if model != model_config.model_name {
@@ -1698,20 +1716,34 @@ impl SummonClient {
         ),
         anyhow::Error,
     > {
-        let provider_name = params
-            .provider
-            .clone()
-            .or_else(|| {
-                recipe
-                    .settings
-                    .as_ref()
-                    .and_then(|s| s.kaji_provider.clone())
-            })
+        let lock = self.model_lock.as_ref();
+        if let (Some(locked), Some(wanted)) = (
+            lock.and_then(|lock| lock.provider.as_ref()),
+            params.provider.as_ref(),
+        ) {
+            if locked != wanted {
+                let refusal = crate::config::ModelLocked::Provider {
+                    provider: locked.clone(),
+                    path: lock.map(|lock| lock.path.clone()).unwrap_or_default(),
+                };
+                anyhow::bail!(
+                    "{refusal} Call delegate without `provider` to run the session's provider."
+                );
+            }
+        }
+        let configured_provider = recipe
+            .settings
+            .as_ref()
+            .and_then(|s| s.kaji_provider.clone())
             .or_else(|| {
                 Config::global()
                     .get_param::<String>("KAJI_SUBAGENT_PROVIDER")
                     .ok()
-            })
+            });
+        let provider_name = params
+            .provider
+            .clone()
+            .or_else(|| crate::config::model_lock::role_provider(lock, configured_provider))
             .or_else(|| session.provider_name.clone())
             .ok_or_else(|| anyhow::anyhow!("No provider configured"))?;
 

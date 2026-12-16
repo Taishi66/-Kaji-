@@ -903,13 +903,13 @@ pub async fn run_model_set_locked<C: Connection>() {
         "Model is locked to {TEST_MODEL} by your team settings (/etc/kaji/team.yaml)."
     ));
 
-    let err = conn.set_model(&session_id, "gpt-4.1").await.unwrap_err();
+    let err = conn.set_model(&session_id, "gpt-4o").await.unwrap_err();
     assert_eq!(
         err.downcast::<agent_client_protocol::Error>().unwrap(),
         expected
     );
     let err = conn
-        .set_config_option(&session_id, "model", "gpt-4.1")
+        .set_config_option(&session_id, "model", "gpt-4o")
         .await
         .unwrap_err();
     assert_eq!(

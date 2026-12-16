@@ -178,7 +178,8 @@ pub fn apply_ops(
 /// outright — over `KAJI_FAST_MODEL` too — so the curator can be pinned to a
 /// model that honours the JSON reply contract. Without it, the fast model.
 pub async fn curator_model(provider_name: &str, model_config: &ModelConfig) -> Result<ModelConfig> {
-    match configured_curator_model_name() {
+    let lock = crate::config::ModelLock::of(Config::global());
+    match curator_model_under_lock(lock.as_ref(), configured_curator_model_name()) {
         Some(name) if name != model_config.model_name => {
             Ok(model_config_from_user_config(provider_name, name)?
                 .with_request_headers(model_config.request_headers.clone()))

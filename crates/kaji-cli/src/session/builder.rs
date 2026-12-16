@@ -240,8 +240,11 @@ fn resolve_provider_and_model(
     config: &Config,
     saved_provider: Option<String>,
     saved_model_config: Option<kaji_providers::model::ModelConfig>,
-    _lock: Option<&kaji::config::ModelLock>,
+    lock: Option<&kaji::config::ModelLock>,
 ) -> Result<ResolvedProviderConfig, kaji::config::ModelLocked> {
+    if let Some(lock) = lock {
+        refuse_locked_flags(lock, session_config)?;
+    }
     let recipe_settings = session_config
         .recipe
         .as_ref()
@@ -269,11 +272,11 @@ fn resolve_provider_and_model(
             process::exit(1);
         });
 
-    let model_config = if session_config.resume
+    let resumed_saved_model = session_config.resume
         && saved_model_config
             .as_ref()
-            .is_some_and(|mc| mc.model_name == model_name)
-    {
+            .is_some_and(|saved| saved.model_name == model_name);
+    let model_config = if resumed_saved_model {
         let mut config = saved_model_config.unwrap();
         config.normalize_effort_suffix();
         if let Some(temp) = recipe_settings.and_then(|s| s.temperature) {
@@ -293,12 +296,63 @@ fn resolve_provider_and_model(
         config
     };
 
+    let locked_choice =
+        kaji::model_config::locked_session_choice(lock, &provider_name, &model_config)
+            .unwrap_or_else(|e| {
+                output::render_error(&format!("Failed to create model configuration: {}", e));
+                process::exit(1);
+            });
+    let Some((locked_provider, locked_model_config)) = locked_choice else {
+        return Ok(ResolvedProviderConfig {
+            provider_name,
+            model_name,
+            model_config,
+            notice: None,
+        });
+    };
+    let refusal = lock
+        .and_then(|lock| lock.check(&provider_name, &model_name).err())
+        .map(|locked| locked.to_string())
+        .unwrap_or_default();
+    let locked_model_name = locked_model_config.model_name.clone();
+    let notice = if resumed_saved_model {
+        format!(
+            "{refusal} This session was saved on {model_name} and continues on {locked_model_name}."
+        )
+    } else {
+        format!("{refusal} The session runs on {locked_model_name}, not {model_name}.")
+    };
     Ok(ResolvedProviderConfig {
-        provider_name,
-        model_name,
-        model_config,
-        notice: None,
+        provider_name: locked_provider,
+        model_name: locked_model_name,
+        model_config: locked_model_config,
+        notice: Some(notice),
     })
+}
+
+/// A `--provider` or `--model` the team locks to another value is refused:
+/// the developer asked for it by name.
+fn refuse_locked_flags(
+    lock: &kaji::config::ModelLock,
+    session_config: &SessionBuilderConfig,
+) -> Result<(), kaji::config::ModelLocked> {
+    if let (Some(locked), Some(wanted)) = (&lock.provider, &session_config.provider) {
+        if locked != wanted {
+            return Err(kaji::config::ModelLocked::Provider {
+                provider: locked.clone(),
+                path: lock.path.clone(),
+            });
+        }
+    }
+    if let (Some(locked), Some(wanted)) = (&lock.model, &session_config.model) {
+        if locked != wanted {
+            return Err(kaji::config::ModelLocked::Model {
+                model: locked.clone(),
+                path: lock.path.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_session_id(

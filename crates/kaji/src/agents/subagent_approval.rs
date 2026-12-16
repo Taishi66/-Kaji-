@@ -278,6 +278,10 @@ pub fn delegate_agent_config_with(
         true,
         crate::agents::KajiPlatform::KajiCli,
     )
+    .with_model_lock(
+        crate::config::ModelLock::of(crate::config::Config::global())
+            .map(crate::config::ModelLock::for_delegate),
+    )
     .with_use_login_shell_path(use_login_shell_path)
 }
 
