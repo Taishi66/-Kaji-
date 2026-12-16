@@ -10,7 +10,7 @@ use std::path::Path;
 use kaji::config::team::TeamConfig;
 use kaji::config::{Config, KajiMode};
 use kaji_cli::commands::configure::check::{
-    ca_item, cascade_item, mode_item, telemetry_item, Status,
+    ca_item, cascade_item, mode_item, side_model_item, telemetry_item, Status,
 };
 use kaji_cli::commands::configure::connectors::{
     self, ConnectorDraft, ConnectorKind, InstanceConfig, TokenChoice, TokenStatus,
@@ -94,7 +94,7 @@ fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
     .unwrap();
     {
         let _env = env_lock::lock_env([("KAJI_CASCADE", Some("on"))]);
-        let item = cascade_item(&config).expect("a cascade line once KAJI_CASCADE is set");
+        let item = cascade_item(&config, None).expect("a cascade line once KAJI_CASCADE is set");
         assert_eq!(item.status, Status::Warn);
         assert_eq!(
             item.detail,
@@ -107,11 +107,86 @@ fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
     }
     {
         let _env = env_lock::lock_env([("KAJI_CASCADE", None::<&str>)]);
-        assert!(cascade_item(&config).is_none());
+        assert!(cascade_item(&config, None).is_none());
     }
     let _env = env_lock::lock_env([("KAJI_CASCADE", Some("auto"))]);
-    let item = cascade_item(&config).unwrap();
+    let item = cascade_item(&config, None).unwrap();
     assert_eq!((item.status, item.detail.as_str()), (Status::Ok, "auto"));
+}
+
+/// What keeps an `auto` cascade off, or makes it fall back at the first
+/// call, is flagged by `kaji doctor` / `kaji configure --check`.
+#[test]
+fn what_keeps_the_cascade_off_is_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+    let flagged = |more: &[(&str, Option<&str>)], listed: Option<&[String]>| {
+        let mut variables = vec![
+            ("KAJI_CASCADE", Some("auto")),
+            ("KAJI_THINKING_EFFORT", None),
+            ("KAJI_CASCADE_FAST_MODEL", Some("small")),
+            ("KAJI_FAST_MODEL", None),
+            ("KAJI_MODEL", Some("large")),
+        ];
+        variables.retain(|(name, _)| more.iter().all(|(other, _)| other != name));
+        variables.extend_from_slice(more);
+        let _env = env_lock::lock_env(variables);
+        let item = cascade_item(&config, listed).unwrap();
+        (item.status, item.detail)
+    };
+    assert_eq!(flagged(&[], None), (Status::Ok, "auto".to_string()));
+    assert_eq!(
+        flagged(&[("KAJI_THINKING_EFFORT", Some("high"))], None),
+        (
+            Status::Warn,
+            "KAJI_CASCADE is auto, but KAJI_THINKING_EFFORT is high: the cascade never switches the model of a session with extended reasoning, so it stays off.".to_string()
+        )
+    );
+    assert_eq!(
+        flagged(&[("KAJI_CASCADE_FAST_MODEL", Some("large"))], None),
+        (
+            Status::Warn,
+            "the fast model large is the session's model: the cascade stays off".to_string()
+        )
+    );
+    let listed = vec!["large".to_string()];
+    assert_eq!(
+        flagged(&[], Some(&listed)),
+        (
+            Status::Warn,
+            "the fast model small is not in the provider's model list: its first call falls back to the session's model and the cascade turns off".to_string()
+        )
+    );
+}
+
+/// A team file that locks the model and no fast model: the side tasks run
+/// on the locked model, and the check says how to make them cheaper.
+#[test]
+fn side_tasks_on_the_locked_model_are_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let team = |content: &str| {
+        Config::new_with_file_secrets(
+            dir.path().join("config.yaml"),
+            dir.path().join("secrets.yaml"),
+        )
+        .unwrap()
+        .with_team(TeamConfig::parse(Path::new("/etc/kaji/team.yaml"), content).unwrap())
+    };
+    let item = side_model_item(&team("locked:\n  KAJI_MODEL: claude-opus-4-1\n")).unwrap();
+    assert_eq!(item.status, Status::Ok);
+    assert_eq!(
+        item.detail,
+        "compaction, session titles and tool labels run on the locked model claude-opus-4-1: lock KAJI_FAST_MODEL in the team file to run them on a cheaper model"
+    );
+    assert!(side_model_item(&team(
+        "locked:\n  KAJI_MODEL: claude-opus-4-1\n  KAJI_FAST_MODEL: claude-haiku-4-5\n"
+    ))
+    .is_none());
+    assert!(side_model_item(&team("locked:\n  KAJI_PROVIDER: anthropic\n")).is_none());
 }
 
 #[test]

@@ -139,8 +139,10 @@ pub struct CheckOptions {
 
 pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
     let mut items = vec![team_item(config), mode_item(config)];
-    items.extend(cascade_item(config));
-    items.extend(provider_items(config, options).await);
+    items.extend(side_model_item(config));
+    let (provider_items, listed) = provider_items(config, options).await;
+    items.extend(cascade_item(config, listed.as_deref()));
+    items.extend(provider_items);
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
     items.push(sandbox_item(config).await);
@@ -197,10 +199,31 @@ pub fn mode_item(config: &Config) -> CheckItem {
     CheckItem::new("mode", "Mode", Status::Ok, detail)
 }
 
+/// With the model locked and no fast model locked, the side tasks run on the
+/// locked model.
+pub fn side_model_item(config: &Config) -> Option<CheckItem> {
+    let lock = kaji::config::ModelLock::of(config)?;
+    let model = lock.model.as_deref()?;
+    if lock.locked_role(kaji::config::ModelRole::Fast).is_some() {
+        return None;
+    }
+    Some(CheckItem::new(
+        "side-model",
+        "Side tasks model",
+        Status::Ok,
+        format!(
+            "compaction, session titles and tool labels run on the locked model {model}: lock KAJI_FAST_MODEL in the team file to run them on a cheaper model"
+        ),
+    ))
+}
+
 /// The model cascade, once KAJI_CASCADE is set: a value that is neither off
-/// nor auto is flagged, the cascade then stays off.
-pub fn cascade_item(config: &Config) -> Option<CheckItem> {
-    use kaji::agents::cascade::{configured_setting, CascadeSetting};
+/// nor auto is flagged, the cascade then stays off. So are a configuration
+/// that keeps it off (extended reasoning, a fast model that is the session's
+/// model) and a fast model the provider does not list, when the provider was
+/// asked for its list.
+pub fn cascade_item(config: &Config, listed: Option<&[String]>) -> Option<CheckItem> {
+    use kaji::agents::cascade::{configured_setting, reasoning_problem, CascadeSetting};
     config
         .get_param::<Value>("KAJI_CASCADE")
         .ok()
@@ -211,6 +234,42 @@ pub fn cascade_item(config: &Config) -> Option<CheckItem> {
             CheckItem::new("cascade", "Model cascade", Status::Warn, problem)
                 .fix("kaji configure set KAJI_CASCADE off (or auto)"),
         );
+    }
+    if let Some(problem) = reasoning_problem(config) {
+        return Some(
+            CheckItem::new("cascade", "Model cascade", Status::Warn, problem)
+                .fix("kaji configure set KAJI_CASCADE off, or unset KAJI_THINKING_EFFORT"),
+        );
+    }
+    let fast = ["KAJI_CASCADE_FAST_MODEL", "KAJI_FAST_MODEL"]
+        .iter()
+        .find_map(|key| config.get_param::<String>(key).ok())
+        .filter(|fast| !fast.trim().is_empty());
+    if let (CascadeSetting::Auto, Some(fast)) = (setting, fast) {
+        if config.get_kaji_model().ok().as_deref() == Some(fast.as_str()) {
+            return Some(
+                CheckItem::new(
+                    "cascade",
+                    "Model cascade",
+                    Status::Warn,
+                    format!("the fast model {fast} is the session's model: the cascade stays off"),
+                )
+                .fix("kaji configure set KAJI_CASCADE_FAST_MODEL <a smaller model>"),
+            );
+        }
+        if listed.is_some_and(|models| !models.iter().any(|model| *model == fast)) {
+            return Some(
+                CheckItem::new(
+                    "cascade",
+                    "Model cascade",
+                    Status::Warn,
+                    format!(
+                        "the fast model {fast} is not in the provider's model list: its first call falls back to the session's model and the cascade turns off"
+                    ),
+                )
+                .fix("kaji configure set KAJI_CASCADE_FAST_MODEL <id>"),
+            );
+        }
     }
     let word = match setting {
         CascadeSetting::Off => "off",
@@ -269,22 +328,32 @@ pub fn provider_not_set_item(team_file_invalid: bool) -> CheckItem {
     }
 }
 
-async fn provider_items(config: &Config, options: CheckOptions) -> Vec<CheckItem> {
+/// The provider's items, and its model list when it was asked for it.
+async fn provider_items(
+    config: &Config,
+    options: CheckOptions,
+) -> (Vec<CheckItem>, Option<Vec<String>>) {
     let Ok(provider) = config.get_kaji_provider() else {
-        return vec![provider_not_set_item(config.team_error().is_some())];
+        return (
+            vec![provider_not_set_item(config.team_error().is_some())],
+            None,
+        );
     };
     let registry = kaji::providers::providers().await;
     let Some((metadata, _)) = registry
         .iter()
         .find(|(metadata, _)| metadata.name == provider)
     else {
-        return vec![CheckItem::new(
-            "provider",
-            "Provider",
-            Status::Fail,
-            format!("{provider} is not a known provider"),
-        )
-        .fix("kaji configure set KAJI_PROVIDER <id>")];
+        return (
+            vec![CheckItem::new(
+                "provider",
+                "Provider",
+                Status::Fail,
+                format!("{provider} is not a known provider"),
+            )
+            .fix("kaji configure set KAJI_PROVIDER <id>")],
+            None,
+        );
     };
     let name = metadata.display_name.clone();
     let model = config.get_kaji_model().ok();
@@ -302,33 +371,37 @@ async fn provider_items(config: &Config, options: CheckOptions) -> Vec<CheckItem
         } else {
             format!("kaji configure set {first} <value>")
         };
-        return vec![
-            CheckItem::new(
-                "provider",
-                "Provider",
-                Status::Fail,
-                format!("{name}: {} not set", missing.join(", ")),
-            )
-            .fix(fix),
-            model_item(&provider, model.as_deref(), None),
-        ];
+        return (
+            vec![
+                CheckItem::new(
+                    "provider",
+                    "Provider",
+                    Status::Fail,
+                    format!("{name}: {} not set", missing.join(", ")),
+                )
+                .fix(fix),
+                model_item(&provider, model.as_deref(), None),
+            ],
+            None,
+        );
     }
     if options.offline {
-        return vec![
-            CheckItem::new(
-                "provider",
-                "Provider",
-                Status::Ok,
-                format!("{name}: settings complete, not contacted (--offline)"),
-            ),
-            model_item(&provider, model.as_deref(), None),
-        ];
+        return (
+            vec![
+                CheckItem::new(
+                    "provider",
+                    "Provider",
+                    Status::Ok,
+                    format!("{name}: settings complete, not contacted (--offline)"),
+                ),
+                model_item(&provider, model.as_deref(), None),
+            ],
+            None,
+        );
     }
     let (item, listed) = contact_provider(&provider, &name, model.as_deref()).await;
-    vec![
-        item,
-        model_item(&provider, model.as_deref(), listed.as_deref()),
-    ]
+    let model_item = model_item(&provider, model.as_deref(), listed.as_deref());
+    (vec![item, model_item], listed)
 }
 
 /// One read-only call: the provider lists its models. A provider that

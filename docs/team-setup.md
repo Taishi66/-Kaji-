@@ -163,6 +163,19 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_TELEMETRY_TEAM` | 1 to 64 letters, digits, `-`, `_` or `.`; added to every exported metric as the label `kaji.team` and to traces and logs as the resource attribute `kaji.team` |
 | `extensions` | per extension: `enabled: true/false`, or a full extension entry without secrets |
 
+A team file that locks `KAJI_MODEL` also bounds the side tasks: compaction,
+summaries of tool calls, session titles and tool call labels then run on the
+locked model, even with the cascade off. To run them on a cheaper model, lock
+`KAJI_FAST_MODEL` too, for example `KAJI_FAST_MODEL: claude-haiku-4-5` next to
+`KAJI_MODEL: claude-sonnet-4-5` under `locked:`. `kaji doctor` and
+`kaji configure --check` show a "Side tasks model" line while it is missing.
+
+With `KAJI_CASCADE: auto`, the cascade stays off for a session with extended
+reasoning (`KAJI_THINKING_EFFORT` other than `off`), and a turn whose model
+wrote reasoning blocks keeps that model. A fast model the provider refuses as
+unknown or not allowed is tried once: that call runs again on the session
+model and the cascade turns off for the rest of the session, with a notice.
+
 A provider that accepts the request but sends nothing back is given up on
 after three attempts: the first, then two retries, each bounded by the
 first-byte timeout, 45 s for Ollama (`OLLAMA_FIRST_BYTE_TIMEOUT`) and 60 s for
