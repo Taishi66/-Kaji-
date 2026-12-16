@@ -2690,16 +2690,7 @@ async fn get_reasoner(
     use kaji::providers::create;
 
     let config = Config::global();
-    let lock = kaji::config::ModelLock::of(config);
-    let planner_provider = kaji::config::model_lock::role_provider(
-        lock.as_ref(),
-        config.get_param::<String>("KAJI_PLANNER_PROVIDER").ok(),
-    );
-    let planner_model = kaji::config::model_lock::role_model(
-        lock.as_ref(),
-        kaji::config::ModelRole::Planner,
-        config.get_param::<String>("KAJI_PLANNER_MODEL").ok(),
-    );
+    let (planner_provider, planner_model) = kaji::config::model_lock::planner_choice(config);
 
     // Try planner-specific provider first, fall back to default provider
     let provider = if let Some(provider) = planner_provider {

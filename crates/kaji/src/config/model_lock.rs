@@ -163,6 +163,33 @@ impl ModelLock {
     }
 }
 
+/// The provider and model `/plan` runs on: `KAJI_PLANNER_PROVIDER` and
+/// `KAJI_PLANNER_MODEL` under the team's lock. A locked model belongs to the
+/// session's provider, so the planner stays on that provider unless the team
+/// file locks a planner model of its own.
+pub fn planner_choice(config: &Config) -> (Option<String>, Option<String>) {
+    let lock = ModelLock::of(config);
+    let model = role_model(
+        lock.as_ref(),
+        ModelRole::Planner,
+        config.get_param::<String>("KAJI_PLANNER_MODEL").ok(),
+    );
+    let provider = match &lock {
+        Some(lock)
+            if lock.provider.is_none()
+                && lock.model.is_some()
+                && lock.locked_role(ModelRole::Planner).is_none() =>
+        {
+            config.get_kaji_provider().ok()
+        }
+        _ => role_provider(
+            lock.as_ref(),
+            config.get_param::<String>("KAJI_PLANNER_PROVIDER").ok(),
+        ),
+    };
+    (provider, model)
+}
+
 /// Switching a session to `provider` / `model` under `lock`.
 pub fn check_switch(
     lock: Option<&ModelLock>,
@@ -230,6 +257,33 @@ mod tests {
                 "defaults:\n  KAJI_MODEL: claude-sonnet-4-5\n"
             )),
             None
+        );
+    }
+
+    #[test]
+    fn the_planner_stays_on_the_provider_of_a_locked_model() {
+        let config = config_with_team("locked:\n  KAJI_MODEL: claude-sonnet-4-5\n");
+        config.set_param("KAJI_PROVIDER", "anthropic").unwrap();
+        config.set_param("KAJI_PLANNER_PROVIDER", "openai").unwrap();
+        config.set_param("KAJI_PLANNER_MODEL", "gpt-4o").unwrap();
+        assert_eq!(
+            planner_choice(&config),
+            (
+                Some("anthropic".to_string()),
+                Some("claude-sonnet-4-5".to_string())
+            ),
+            "the locked model, on the provider it belongs to"
+        );
+
+        let config = config_with_team(
+            "locked:\n  KAJI_MODEL: claude-sonnet-4-5\n  KAJI_PLANNER_MODEL: gpt-4o\n",
+        );
+        config.set_param("KAJI_PROVIDER", "anthropic").unwrap();
+        config.set_param("KAJI_PLANNER_PROVIDER", "openai").unwrap();
+        assert_eq!(
+            planner_choice(&config),
+            (Some("openai".to_string()), Some("gpt-4o".to_string())),
+            "a planner model the team locks runs where the developer asks"
         );
     }
 

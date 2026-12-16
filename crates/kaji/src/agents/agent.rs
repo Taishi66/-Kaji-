@@ -288,6 +288,9 @@ pub struct Agent {
     /// to the parent's current mode when the agent is a delegated one.
     own_kaji_mode: Mutex<KajiMode>,
     pub(crate) cascade_switch: crate::agents::cascade::SessionSwitch,
+    /// Shown at the start of the next reply: the session resumed on another
+    /// model than the one it was saved on.
+    session_notice: std::sync::Mutex<Option<Message>>,
 
     pub extension_manager: Arc<ExtensionManager>,
     pub(super) final_output_tool: Arc<Mutex<Option<FinalOutputTool>>>,
@@ -746,6 +749,7 @@ impl Agent {
             current_kaji_mode: Mutex::new(initial_mode),
             own_kaji_mode: Mutex::new(initial_mode),
             cascade_switch: Default::default(),
+            session_notice: Default::default(),
             extension_manager: Arc::clone(&extension_manager),
             final_output_tool: Arc::new(Mutex::new(None)),
             frontend_extensions: Mutex::new(HashMap::new()),
@@ -3044,7 +3048,11 @@ impl Agent {
             None
         };
 
+        let session_notice = self.session_notice.lock().unwrap().take();
         Ok(Box::pin(async_stream::try_stream! {
+            if let Some(notice) = session_notice {
+                yield AgentEvent::Message(notice);
+            }
             if let Some(turn_seq) = journal_seq {
                 if let Err(error) = session_manager.append_log_meta_if_absent(&session_id).await {
                     warn!(?error, "event log append failed for log_meta");
@@ -5033,6 +5041,11 @@ impl Agent {
     /// Restore the provider from session data or fall back to global config
     /// This is used when resuming a session to restore the provider state
     /// Returns true if the session's provider was replaced with a fallback.
+    /// The notice the next reply opens with, if any.
+    pub fn pending_session_notice(&self) -> Option<Message> {
+        self.session_notice.lock().unwrap().clone()
+    }
+
     pub async fn restore_provider_from_session(&self, session: &Session) -> Result<bool> {
         let config = Config::global();
 
@@ -5079,6 +5092,15 @@ impl Agent {
                     saved_model = %model_config.model_name,
                     model = %locked_model_config.model_name,
                     "session resumed on the model the team locks"
+                );
+                *self.session_notice.lock().unwrap() = Some(
+                    Message::assistant().with_system_notification(
+                        SystemNotificationType::InlineMessage,
+                        format!(
+                            "This session was saved on {provider_name}/{}, which your team settings do not allow: it continues on {locked_provider}/{}.",
+                            model_config.model_name, locked_model_config.model_name
+                        ),
+                    ),
                 );
                 (locked_provider, locked_model_config)
             }

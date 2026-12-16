@@ -125,7 +125,9 @@ pub fn fast_model_under_lock(
 
 /// The provider and model a saved session resumes on under the team's lock:
 /// `None` when the saved choice is allowed, otherwise the locked provider and
-/// model, keeping the session's own settings (thinking effort, budget).
+/// model, keeping the session's own settings (thinking effort, budget). A
+/// saved model never moves to another provider: when only the provider is
+/// locked, the session takes the model a new session would run.
 pub fn locked_session_choice(
     lock: Option<&crate::config::ModelLock>,
     provider_name: &str,
@@ -141,10 +143,11 @@ pub fn locked_session_choice(
         .provider
         .clone()
         .unwrap_or_else(|| provider_name.to_string());
-    let model = lock
-        .model
-        .clone()
-        .unwrap_or_else(|| model_config.model_name.clone());
+    let model = match &lock.model {
+        Some(model) => model.clone(),
+        None if provider != provider_name => Config::global().get_kaji_model()?,
+        None => model_config.model_name.clone(),
+    };
     let locked = model_config_from_user_config_with_session_settings(
         &provider,
         &model,
