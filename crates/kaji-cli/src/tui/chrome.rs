@@ -140,9 +140,27 @@ pub fn titled_block(title: &str, footer: Line<'static>, outer_width: u16) -> Blo
 /// inside.
 pub fn draw_frame(frame: &mut Frame, block: Block<'static>, area: Rect) -> Rect {
     let inner = block.inner(area);
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     frame.render_widget(block, area);
     inner
+}
+
+/// Clears `area`, and a wide glyph just left of it whose second cell `area`
+/// takes: a terminal shows nothing in a cell a wide glyph covers, so the
+/// first column drawn there (a frame's corner) would vanish under it.
+pub fn clear(frame: &mut Frame, area: Rect) {
+    frame.render_widget(Clear, area);
+    let Some(left) = area.x.checked_sub(1) else {
+        return;
+    };
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        if let Some(cell) = buffer.cell_mut((left, y)) {
+            if gitstatus::display_width(cell.symbol()) > 1 {
+                cell.set_symbol(" ");
+            }
+        }
+    }
 }
 
 /// A rectangle of `width`×`height` centred in `full`, shrunk to fit.

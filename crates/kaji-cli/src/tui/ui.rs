@@ -3798,7 +3798,8 @@ mod tests {
 │                                                                          │
 │                                                                          │
 │                                                                          │
-│                                                                          │";
+│                                                                          │
+╰ stop p1? y: stop it · other key: keep it ────────────────────────────────╯";
 
     #[test]
     fn the_process_list_and_tail_at_80_columns() {
@@ -5148,6 +5149,57 @@ mod tests {
                     });
                     assert!(marked, "{at}: ▸ in reverse video\n{content}");
                 }
+            }
+        }
+    }
+
+    const MODES: [kaji::config::KajiMode; 4] = [
+        kaji::config::KajiMode::Auto,
+        kaji::config::KajiMode::Approve,
+        kaji::config::KajiMode::SmartApprove,
+        kaji::config::KajiMode::Chat,
+    ];
+
+    /// The cell `c` sits in, on a row read cell by cell from the terminal
+    /// buffer (one symbol per cell), or `None` when the row does not show it.
+    fn cell_column_of(row: &str, c: char) -> Option<usize> {
+        row.chars().position(|cell| cell == c)
+    }
+
+    /// The `/help` frame overlaps the status bar, whose mode seal is a wide
+    /// kanji: the frame still shows its four corners, aligned, at every
+    /// supported width.
+    #[test]
+    fn the_help_frame_keeps_its_corners_beside_the_wide_mode_seal() {
+        let _theme = theme::test_guard();
+        for (width, height) in [(60u16, 20u16), (80, 24), (120, 40)] {
+            for mode in MODES {
+                let mut app = App::new(None);
+                app.set_working_dir(std::path::PathBuf::from("/p"));
+                app.kaji_mode = mode;
+                app.open_help();
+                let screen = rendered(&app, width, height);
+                let rows: Vec<&str> = screen.lines().collect();
+                let at = format!("{mode:?} {width}x{height}");
+
+                let top = rows
+                    .iter()
+                    .position(|row| row.contains('╭'))
+                    .unwrap_or_else(|| panic!("{at}: top border\n{screen}"));
+                let bottom = rows
+                    .iter()
+                    .rposition(|row| row.contains('╯'))
+                    .unwrap_or_else(|| panic!("{at}: bottom border\n{screen}"));
+                assert_eq!(
+                    cell_column_of(rows[bottom], '╰'),
+                    cell_column_of(rows[top], '╭'),
+                    "{at}: bottom-left corner under the top-left one\n{screen}"
+                );
+                assert_eq!(
+                    cell_column_of(rows[bottom], '╯'),
+                    cell_column_of(rows[top], '╮'),
+                    "{at}: bottom-right corner under the top-right one\n{screen}"
+                );
             }
         }
     }
