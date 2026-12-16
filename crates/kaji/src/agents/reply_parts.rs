@@ -653,17 +653,11 @@ pub(crate) async fn stream_routed_response(
 ) -> Result<MessageStream, ProviderError> {
     let config = model_config.clone();
 
-    let routed_messages;
-    let messages = match route {
-        Some(route) => {
-            let span = tracing::Span::current();
-            span.record("kaji.cascade.tier", route.tier.word());
-            span.record("kaji.cascade.reason", route.reason.as_str());
-            routed_messages = crate::agents::cascade::without_foreign_reasoning(messages, route);
-            routed_messages.as_slice()
-        }
-        None => messages,
-    };
+    if let Some(route) = route {
+        let span = tracing::Span::current();
+        span.record("kaji.cascade.tier", route.tier.word());
+        span.record("kaji.cascade.reason", route.reason.as_str());
+    }
     let (filtered_messages, stats) = provider_view_messages(messages);
     if stats.results_touched > 0 {
         tracing::debug!(

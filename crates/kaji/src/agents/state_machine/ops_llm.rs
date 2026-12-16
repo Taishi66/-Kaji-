@@ -142,6 +142,8 @@ pub struct InferenceRunner<'a> {
     replay_source: Option<ReplaySource>,
     model_lock: Option<crate::config::ModelLock>,
     cascade_switch: crate::agents::cascade::SessionSwitch,
+    /// Resolved at the reply's first call, as the legacy loop does.
+    cascade_policy: tokio::sync::OnceCell<Option<crate::agents::cascade::CascadePolicy>>,
 }
 
 /// The agent-visible conversation as the provider sees it: tool requests left
@@ -208,6 +210,7 @@ impl<'a> InferenceRunner<'a> {
             replay_source: None,
             model_lock: None,
             cascade_switch: Default::default(),
+            cascade_policy: Default::default(),
         }
     }
 
@@ -647,19 +650,24 @@ impl Inference for InferenceRunner<'_> {
             let mut usage_effects: Vec<StateEffect> =
                 turn_context.into_iter().map(StateEffect::from).collect();
 
-            let cascade_policy = crate::agents::cascade::reply_policy(
-                self.provider.as_ref(),
-                &model_config,
-                session,
-                &self.cascade_switch,
-                self.model_lock.as_ref(),
-                self.replay,
-            )
-            .await;
+            let cascade_policy = self
+                .cascade_policy
+                .get_or_init(|| {
+                    crate::agents::cascade::reply_policy(
+                        self.provider.as_ref(),
+                        &model_config,
+                        session,
+                        &self.cascade_switch,
+                        self.model_lock.as_ref(),
+                        self.replay,
+                    )
+                })
+                .await;
             let (record, call_ctx) = next_llm_call(self.turn_recorder().as_ref());
             let routed = crate::agents::cascade::call_route(
                 cascade_policy.as_ref(),
                 self.replay_source.as_ref(),
+                &self.cascade_switch,
                 &model_config,
                 conversation_for_provider.messages(),
             );
@@ -690,6 +698,12 @@ impl Inference for InferenceRunner<'_> {
             let mut stream = match stream {
                 Ok(stream) => stream,
                 Err(err) => {
+                    if let Some(notice) =
+                        crate::agents::cascade::fall_back(&self.cascade_switch, routed.as_ref(), &err)
+                    {
+                        emit.message(notice).await;
+                        return applied(usage_effects);
+                    }
                     usage_effects.extend(self.error_outcome(&err, emit).await);
                     return applied(usage_effects);
                 }
@@ -730,6 +744,16 @@ impl Inference for InferenceRunner<'_> {
                         let (msg_opt, usage_opt) = match result {
                             Ok(chunk) => chunk,
                             Err(err) => {
+                                if accumulator.is_empty() {
+                                    if let Some(notice) = crate::agents::cascade::fall_back(
+                                        &self.cascade_switch,
+                                        routed.as_ref(),
+                                        &err,
+                                    ) {
+                                        emit.message(notice).await;
+                                        return applied(usage_effects);
+                                    }
+                                }
                                 usage_effects.extend(accumulator.into_iter().map(StateEffect::from));
                                 usage_effects.extend(self.error_outcome(&err, emit).await);
                                 return applied(usage_effects);

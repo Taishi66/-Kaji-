@@ -9,7 +9,7 @@ mod cascade_support;
 
 use std::sync::Arc;
 
-use cascade_support::{cascade_env, Harness, HarnessOptions, Step, FAST, STRONG};
+use cascade_support::{cascade_env, cascade_env_with, Harness, HarnessOptions, Step, FAST, STRONG};
 use futures::StreamExt;
 use kaji::agents::cascade::notice_route;
 use kaji::agents::{Agent, AgentConfig, KajiPlatform, SessionConfig};
@@ -22,6 +22,7 @@ use kaji::replay::mode::ReplayMode;
 use kaji::replay::provider::ReplayProvider;
 use kaji::replay::source::ReplaySource;
 use kaji::session::session_manager::SessionType;
+use kaji_providers::errors::ProviderError;
 use kaji_providers::model::ModelConfig;
 use tempfile::TempDir;
 
@@ -304,7 +305,18 @@ async fn cascade_command_switches_the_session(engine: Option<&str>) {
     assert_eq!(harness.models(), vec![FAST, FAST, STRONG], "{engine:?}");
 }
 
-async fn foreign_thinking_is_not_sent_to_other_tier(engine: Option<&str>) {
+fn thinking(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|content| match content {
+            MessageContent::Thinking(thinking) => Some(thinking.thinking.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn a_reasoning_turn_never_switches_model(engine: Option<&str>) {
     let memory = TempDir::new().unwrap();
     let _env = cascade_env(engine, Some("auto"), &memory);
     let harness = Harness::new(vec![
@@ -312,30 +324,222 @@ async fn foreign_thinking_is_not_sent_to_other_tier(engine: Option<&str>) {
         Step::ThinkShell("exit 4"),
         Step::ThinkShell("echo ok"),
         Step::Done,
+        Step::Done,
     ])
     .await;
-    harness.turn("fix the build").await;
-    assert_eq!(harness.models(), vec![FAST, FAST, STRONG, STRONG]);
+    let shown = notices(&harness.turn("fix the build").await);
+    assert_eq!(
+        harness.models(),
+        vec![FAST; 4],
+        "{engine:?}: a turn that holds reasoning blocks stays on its model"
+    );
+    assert!(
+        shown.is_empty(),
+        "{engine:?}: no move up, no notice: {shown:?}"
+    );
     let calls = harness.seen.lock().unwrap().clone();
-    let thinking = |messages: &[Message]| -> Vec<String> {
+    let signatures = |messages: &[Message]| -> Vec<String> {
         messages
             .iter()
             .flat_map(|message| message.content.iter())
             .filter_map(|content| match content {
-                MessageContent::Thinking(thinking) => Some(thinking.thinking.clone()),
+                MessageContent::Thinking(thinking) => Some(thinking.signature.clone()),
                 _ => None,
             })
             .collect()
     };
     assert_eq!(
-        thinking(&calls[1].messages),
-        vec![format!("thinking on {FAST}")],
-        "{engine:?}: the fast tier sees its own reasoning"
+        (thinking(&calls[3].messages), signatures(&calls[3].messages)),
+        (
+            vec![format!("thinking on {FAST}")],
+            vec!["sig-{index}".to_string()]
+        ),
+        "{engine:?}: the reasoning of the turn goes back as the model wrote it"
+    );
+    harness.turn("next").await;
+    assert_eq!(harness.models().last().map(String::as_str), Some(FAST));
+}
+
+async fn extended_reasoning_turns_the_cascade_off(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env_with(
+        engine,
+        Some("auto"),
+        &memory,
+        &[("KAJI_THINKING_EFFORT", Some("high"))],
+    );
+    let harness = Harness::new(ESCALATING.to_vec()).await;
+    run_escalating(&harness).await;
+    assert_eq!(harness.models(), vec![STRONG; 5], "{engine:?}");
+    let status = command_text(&harness.turn("/cascade").await);
+    assert_eq!(
+        status,
+        "Model cascade: off (extended reasoning is on for this session (thinking effort high), and the cascade never switches the model of a reasoning session).",
+        "{engine:?}"
+    );
+}
+
+/// Two failures move the turn up; every call after that, through the
+/// relaunches kaji makes by itself, stays on the session's model.
+fn assert_held(harness: &Harness, engine: Option<&str>, relaunch: &str) {
+    let models = harness.models();
+    assert!(models.len() > 3, "{engine:?} {relaunch}: {models:?}");
+    assert_eq!(&models[..2], &[FAST, FAST], "{engine:?} {relaunch}");
+    assert!(
+        models[2..].iter().all(|model| model == STRONG),
+        "{engine:?} {relaunch}: no move down before the next typed message: {models:?}"
+    );
+}
+
+const FAILING_THEN_DONE: [Step; 3] = [Step::Shell("exit 3"), Step::Shell("exit 4"), Step::Done];
+
+async fn a_goal_relaunch_does_not_move_down(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(FAILING_THEN_DONE.to_vec()).await;
+    harness
+        .agent
+        .set_goal(Some("the build passes".into()))
+        .await;
+    harness.turn("fix the build").await;
+    assert_held(&harness, engine, "goal");
+    harness.agent.set_goal(None).await;
+    harness.turn("next").await;
+    assert_eq!(
+        harness.models().last().map(String::as_str),
+        Some(FAST),
+        "{engine:?}: a typed message moves down"
+    );
+}
+
+async fn a_grind_relaunch_does_not_move_down(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(FAILING_THEN_DONE.to_vec()).await;
+    harness.agent.set_grind(Some("all tests pass".into())).await;
+    harness.turn("fix the build").await;
+    assert_held(&harness, engine, "grind");
+}
+
+async fn a_final_output_relaunch_does_not_move_down(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(vec![
+        Step::Shell("exit 3"),
+        Step::Shell("exit 4"),
+        Step::Done,
+        Step::FinalOutput,
+    ])
+    .await;
+    let response = kaji::recipe::Response {
+        json_schema: Some(serde_json::json!({ "type": "object" })),
+    };
+    let recipe = kaji::recipe::Recipe::builder()
+        .title("Structured")
+        .description("Answers with a final output")
+        .prompt("Fix the build")
+        .response(response.clone())
+        .build()
+        .unwrap();
+    harness
+        .sessions
+        .update(&harness.session_id)
+        .recipe(Some(recipe))
+        .apply()
+        .await
+        .unwrap();
+    harness.agent.add_final_output_tool(response).await;
+    harness.turn("fix the build").await;
+    assert_held(&harness, engine, "final output");
+}
+
+async fn a_compaction_does_not_move_down(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::new(vec![
+        Step::Shell("exit 3"),
+        Step::Shell("exit 4"),
+        Step::Overflow,
+        Step::Shell("echo ok"),
+        Step::Done,
+    ])
+    .await;
+    harness.turn("fix the build").await;
+    assert_held(&harness, engine, "compaction");
+}
+
+fn fallback_notices(messages: &[Message]) -> Vec<String> {
+    notices(messages)
+        .into_iter()
+        .filter(|text| text.starts_with("The fast model"))
+        .collect()
+}
+
+fn missing_model() -> ProviderError {
+    ProviderError::EndpointNotFound(format!("model {FAST} does not exist"))
+}
+
+fn network_down() -> ProviderError {
+    ProviderError::NetworkError("connection reset".into())
+}
+
+async fn an_unknown_fast_model_falls_back_to_the_session_model(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::with(
+        vec![Step::Shell("echo one"), Step::Done, Step::Done],
+        HarnessOptions {
+            rejects: Some((FAST, missing_model)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let mut shown = fallback_notices(&harness.turn("list things").await);
+    shown.extend(fallback_notices(&harness.turn("again").await));
+    assert_eq!(
+        harness.models(),
+        vec![FAST, STRONG, STRONG, STRONG],
+        "{engine:?}: the refused call runs again on the session's model, then no fast call"
     );
     assert_eq!(
-        thinking(&calls[3].messages),
-        vec![format!("thinking on {STRONG}")],
-        "{engine:?}: the strong tier never receives the fast tier's reasoning"
+        shown,
+        vec![format!(
+            "The fast model {FAST} is not available (Endpoint not found (404): model {FAST} does not exist). The call runs again on {STRONG}, and the model cascade is off for the rest of this session."
+        )],
+        "{engine:?}: announced once, with the cause"
+    );
+    let status = command_text(&harness.turn("/cascade").await);
+    assert_eq!(
+        status,
+        format!(
+            "Model cascade: off (the fast model {FAST} failed: Endpoint not found (404): model {FAST} does not exist)."
+        ),
+        "{engine:?}"
+    );
+}
+
+async fn other_fast_model_errors_keep_their_handling(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let _env = cascade_env(engine, Some("auto"), &memory);
+    let harness = Harness::with(
+        vec![Step::Shell("echo one"), Step::Done],
+        HarnessOptions {
+            rejects: Some((FAST, network_down)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let shown = fallback_notices(&harness.turn("list things").await);
+    assert!(shown.is_empty(), "{engine:?}: {shown:?}");
+    assert_eq!(
+        harness.models(),
+        vec![FAST],
+        "{engine:?}: no retry on the session's model"
+    );
+    let status = command_text(&harness.turn("/cascade").await);
+    assert!(
+        status.starts_with("Model cascade: on."),
+        "{engine:?}: {status}"
     );
 }
 
@@ -506,6 +710,31 @@ async fn replay_serves_recorded_route(engine: Option<&str>) {
     assert_eq!(harness.tool_texts().await.len(), 3, "{engine:?}");
 }
 
+async fn replay_serves_a_fallback(engine: Option<&str>) {
+    let memory = TempDir::new().unwrap();
+    let harness = {
+        let _env = cascade_env(engine, Some("auto"), &memory);
+        let harness = Harness::with(
+            vec![Step::Shell("echo one"), Step::Done, Step::Done],
+            HarnessOptions {
+                rejects: Some((FAST, missing_model)),
+                ..HarnessOptions::default()
+            },
+        )
+        .await;
+        harness.turn("list things").await;
+        harness.turn("again").await;
+        harness
+    };
+    let _env = cascade_env(engine, Some("off"), &memory);
+    let replayed = replay(&harness, &["list things", "again"]).await;
+    assert_eq!(
+        harness.requested_models(&replayed).await,
+        harness.requested_models(&harness.session_id).await,
+        "{engine:?}: the replay falls back where the recording did"
+    );
+}
+
 /// Twelve user turns of routine work, one of which hits two failing builds:
 /// tokens per model with the cascade off and on, as `/cost models` reads
 /// them. Run with `--nocapture` to see the table.
@@ -609,9 +838,17 @@ both_loops!(
     both_tiers_send_identical_requests,
     locked_model_disables_cascade_without_locked_fast_model,
     cascade_command_switches_the_session,
-    foreign_thinking_is_not_sent_to_other_tier,
+    a_reasoning_turn_never_switches_model,
+    extended_reasoning_turns_the_cascade_off,
+    a_goal_relaunch_does_not_move_down,
+    a_grind_relaunch_does_not_move_down,
+    a_final_output_relaunch_does_not_move_down,
+    a_compaction_does_not_move_down,
+    an_unknown_fast_model_falls_back_to_the_session_model,
+    other_fast_model_errors_keep_their_handling,
     approvals_do_not_depend_on_tier,
     a_delegate_runs_without_the_cascade,
     replay_serves_recorded_route,
+    replay_serves_a_fallback,
     measured_session_spends_most_tokens_on_the_fast_tier,
 );

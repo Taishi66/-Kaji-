@@ -37,6 +37,10 @@ pub enum Step {
     ThinkShell(&'static str),
     /// A plain answer: ends the turn.
     Done,
+    /// The request does not fit the model's context window.
+    Overflow,
+    /// A call of the recipe's final output tool.
+    FinalOutput,
 }
 
 /// What one model call received.
@@ -74,7 +78,12 @@ pub struct CascadeScriptedProvider {
     steps: Vec<Step>,
     calls: AtomicUsize,
     pub seen: Arc<Mutex<Vec<Call>>>,
+    rejects: Option<Rejection>,
 }
+
+/// A model the provider refuses, and the error it answers with. A refused
+/// call is recorded and uses no step of the script.
+pub type Rejection = (&'static str, fn() -> ProviderError);
 
 impl CascadeScriptedProvider {
     pub fn new(steps: Vec<Step>) -> Self {
@@ -82,7 +91,13 @@ impl CascadeScriptedProvider {
             steps,
             calls: AtomicUsize::new(0),
             seen: Arc::default(),
+            rejects: None,
         }
+    }
+
+    pub fn rejecting(mut self, rejection: Option<Rejection>) -> Self {
+        self.rejects = rejection;
+        self
     }
 }
 
@@ -114,7 +129,6 @@ impl Provider for CascadeScriptedProvider {
                 ProviderUsage::new("naming".into(), Usage::new(Some(1), Some(1), Some(2))),
             ));
         }
-        let index = self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().push(Call {
             model: model.model_name.clone(),
             config: serde_json::to_value(model).unwrap(),
@@ -122,6 +136,12 @@ impl Provider for CascadeScriptedProvider {
             messages: messages.to_vec(),
             tools: tools.to_vec(),
         });
+        if let Some((rejected, error)) = self.rejects {
+            if model.model_name == rejected {
+                return Err(error());
+            }
+        }
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
         let input = request_tokens(system, messages);
         let usage = ProviderUsage::new(
             model.model_name.clone(),
@@ -139,6 +159,16 @@ impl Provider for CascadeScriptedProvider {
             Step::ThinkShell(command) => Message::assistant()
                 .with_thinking(format!("thinking on {}", model.model_name), "sig-{index}")
                 .with_tool_request(format!("call-{index}"), shell(command)),
+            Step::FinalOutput => Message::assistant().with_tool_request(
+                format!("call-{index}"),
+                Ok(CallToolRequestParams::new("recipe__final_output")
+                    .with_arguments(object!({ "result": "done" }))),
+            ),
+            Step::Overflow => {
+                return Err(ProviderError::ContextLengthExceeded(
+                    "prompt is too long".to_string(),
+                ))
+            }
         };
         Ok(stream_from_single_message(message, usage))
     }
@@ -166,6 +196,7 @@ pub struct HarnessOptions {
     pub session_type: SessionType,
     pub configure: Box<dyn FnOnce(&PermissionManager)>,
     pub agent_config: Box<dyn FnOnce(AgentConfig) -> AgentConfig>,
+    pub rejects: Option<Rejection>,
 }
 
 impl Default for HarnessOptions {
@@ -174,6 +205,7 @@ impl Default for HarnessOptions {
             session_type: SessionType::User,
             configure: Box::new(|_| {}),
             agent_config: Box::new(|config| config),
+            rejects: None,
         }
     }
 }
@@ -209,7 +241,7 @@ impl Harness {
         );
         config.use_login_shell_path = Some(false);
         let agent = Agent::with_config((options.agent_config)(config));
-        let provider = Arc::new(CascadeScriptedProvider::new(steps));
+        let provider = Arc::new(CascadeScriptedProvider::new(steps).rejecting(options.rejects));
         let seen = Arc::clone(&provider.seen);
         agent
             .update_provider(provider, ModelConfig::new(STRONG), &session.id)
@@ -374,7 +406,17 @@ pub fn cascade_env<'a>(
     cascade: Option<&'a str>,
     memory: &'a TempDir,
 ) -> env_lock::EnvGuard<'a> {
-    env_lock::lock_env([
+    cascade_env_with(engine, cascade, memory, &[])
+}
+
+/// [`cascade_env`] with more variables set or cleared.
+pub fn cascade_env_with<'a>(
+    engine: Option<&'a str>,
+    cascade: Option<&'a str>,
+    memory: &'a TempDir,
+    more: &[(&'a str, Option<&'a str>)],
+) -> env_lock::EnvGuard<'a> {
+    let mut variables = vec![
         ("KAJI_STATE_MACHINE", engine),
         ("KAJI_CASCADE", cascade),
         ("KAJI_CASCADE_FAST_MODEL", Some(FAST)),
@@ -382,5 +424,9 @@ pub fn cascade_env<'a>(
         ("KAJI_TOOLSHIM", None),
         ("KAJI_MEMORY_DIR", Some(memory.path().to_str().unwrap())),
         ("KAJI_SHELL_SANDBOX", None),
-    ])
+        ("KAJI_THINKING_EFFORT", None),
+    ];
+    variables.retain(|(name, _)| more.iter().all(|(other, _)| other != name));
+    variables.extend_from_slice(more);
+    env_lock::lock_env(variables)
 }

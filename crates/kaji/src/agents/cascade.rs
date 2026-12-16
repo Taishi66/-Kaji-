@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use kaji_providers::errors::ProviderError;
 use kaji_providers::model::ModelConfig;
+use kaji_providers::thinking::ThinkingEffort;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -69,15 +71,48 @@ pub fn setting_problem(value: &str) -> String {
     format!("{CASCADE_KEY} is `{value}`: use off or auto. The model cascade stays off.")
 }
 
-/// The problem with `KAJI_CASCADE`, for `kaji doctor` and
-/// `kaji configure --check`.
+/// The problem with `KAJI_CASCADE`, shown when a session starts.
 pub fn cascade_problem(config: &Config) -> Option<String> {
-    configured_setting(config).1
+    configured_setting(config)
+        .1
+        .or_else(|| reasoning_problem(config))
 }
 
-/// `/cascade on|off` for the session an agent runs, over `KAJI_CASCADE`.
-/// Held by the agent, so it lasts as long as the session is open.
-pub type SessionSwitch = Arc<Mutex<Option<bool>>>;
+/// `KAJI_CASCADE` is auto while extended reasoning is configured: the
+/// cascade then stays off.
+pub fn reasoning_problem(config: &Config) -> Option<String> {
+    if configured_setting(config).0 != CascadeSetting::Auto {
+        return None;
+    }
+    let effort = config
+        .get_kaji_thinking_effort()
+        .filter(|effort| *effort != ThinkingEffort::Off)?;
+    Some(format!(
+        "{CASCADE_KEY} is auto, but KAJI_THINKING_EFFORT is {effort}: the cascade never switches the model of a session with extended reasoning, so it stays off."
+    ))
+}
+
+/// The cascade state of the session an agent runs. Held by the agent, so it
+/// lasts as long as the session is open.
+#[derive(Debug, Default)]
+pub struct SessionCascade {
+    /// `/cascade on|off`, over `KAJI_CASCADE`.
+    switch: Option<bool>,
+    /// Why kaji turned the cascade off for the rest of the session.
+    disabled: Option<String>,
+    /// The turn moved up: it stays on the strong tier until the developer's
+    /// next message.
+    held: bool,
+}
+
+pub type SessionSwitch = Arc<Mutex<SessionCascade>>;
+
+/// A message the developer typed starts a turn on the fast tier again.
+/// The relaunches kaji makes by itself (goal, grind, final output,
+/// compaction) never come through here.
+pub fn start_turn(switch: &SessionSwitch) {
+    switch.lock().unwrap().held = false;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -132,10 +167,31 @@ impl fmt::Display for Escalation {
     }
 }
 
+/// Why a call stays on a tier the turn's own signals would not choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// The turn moved up before a relaunch kaji made by itself.
+    MovedUp,
+    /// The turn holds reasoning a model wrote: no switch within it.
+    Reasoning,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub tier: Tier,
     pub escalation: Option<Escalation>,
+    pub hold: Option<Hold>,
+}
+
+impl Route {
+    pub fn reason(&self) -> &'static str {
+        match (&self.escalation, self.hold) {
+            (Some(escalation), _) => escalation.code(),
+            (None, Some(Hold::MovedUp)) => "held",
+            (None, Some(Hold::Reasoning)) => "reasoning",
+            (None, None) => "routine",
+        }
+    }
 }
 
 fn is_turn_boundary(message: &Message) -> bool {
@@ -150,6 +206,15 @@ pub fn turn_messages(messages: &[Message]) -> &[Message] {
         .rposition(is_turn_boundary)
         .map_or(0, |index| index + 1);
     &messages[start..]
+}
+
+/// The turn starts at a steer: a message the developer typed while the agent
+/// was working.
+fn turn_starts_at_steer(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rposition(is_turn_boundary)
+        .is_some_and(|index| messages[index].metadata.steer)
 }
 
 fn canonical(value: &Value) -> Value {
@@ -226,6 +291,7 @@ pub fn route(messages: &[Message]) -> Route {
     Route {
         tier: Tier::Fast,
         escalation: None,
+        hold: None,
     }
 }
 
@@ -233,7 +299,59 @@ fn escalate(escalation: Escalation) -> Route {
     Route {
         tier: Tier::Strong,
         escalation: Some(escalation),
+        hold: None,
     }
+}
+
+/// The tier of the next model call: [`route`] on the current turn, except
+/// that a turn holding reasoning blocks stays on the tier it runs, and a turn
+/// that moved up before a relaunch (`held`) stays on the strong tier.
+pub fn decide(messages: &[Message], held: bool, fast_model: &str) -> Route {
+    if let Some(tier) = reasoning_tier(turn_messages(messages), fast_model) {
+        return Route {
+            tier,
+            escalation: None,
+            hold: Some(Hold::Reasoning),
+        };
+    }
+    let route = route(messages);
+    if held && route.tier == Tier::Fast {
+        return Route {
+            tier: Tier::Strong,
+            escalation: None,
+            hold: Some(Hold::MovedUp),
+        };
+    }
+    route
+}
+
+/// The tier of the turn's last model call once the turn holds reasoning
+/// blocks. A provider may refuse reasoning another model wrote, and nothing
+/// is dropped to allow a switch. An answer without provenance came from the
+/// session's model.
+fn reasoning_tier(turn: &[Message], fast_model: &str) -> Option<Tier> {
+    let has_reasoning = turn
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .any(|content| {
+            matches!(
+                content,
+                MessageContent::Thinking(_) | MessageContent::RedactedThinking(_)
+            )
+        });
+    if !has_reasoning {
+        return None;
+    }
+    let last = turn
+        .iter()
+        .rev()
+        .find(|message| message.role == rmcp::model::Role::Assistant)?;
+    let on_fast = last
+        .metadata
+        .inference
+        .as_ref()
+        .is_some_and(|inference| inference.requested_model == fast_model);
+    Some(if on_fast { Tier::Fast } else { Tier::Strong })
 }
 
 /// Why the cascade does not run for a session.
@@ -256,6 +374,10 @@ pub enum Inactive {
     },
     FastModelInvalid(String),
     Delegate,
+    /// Extended reasoning is on for the session.
+    Reasoning(String),
+    /// A call to the fast model failed: off for the rest of the session.
+    FastModelFailed(String),
 }
 
 impl fmt::Display for Inactive {
@@ -292,6 +414,11 @@ impl fmt::Display for Inactive {
             Inactive::Delegate => {
                 write!(f, "a delegated agent runs without the cascade")
             }
+            Inactive::Reasoning(why) => write!(
+                f,
+                "extended reasoning is on for this session ({why}), and the cascade never switches the model of a reasoning session"
+            ),
+            Inactive::FastModelFailed(cause) => f.write_str(cause),
         }
     }
 }
@@ -395,6 +522,9 @@ pub async fn resolve(
         (None, Err(value)) => return Err(Inactive::Unreadable(value.clone())),
         _ => {}
     }
+    if let Some(why) = extended_reasoning(session, config) {
+        return Err(Inactive::Reasoning(why));
+    }
     let provider_name = provider.get_name().to_string();
     let fast_model = crate::model_config::get_fast_model(&provider_name, session)
         .await
@@ -444,6 +574,46 @@ pub async fn resolve(
     })
 }
 
+/// What turns extended reasoning on for the calls of `session`, if anything.
+/// The provider then keeps reasoning one model wrote in the conversation.
+pub fn extended_reasoning(session: &ModelConfig, config: &Config) -> Option<String> {
+    if session.request_param::<bool>("enable_thinking") == Some(true) {
+        return Some("enable_thinking".to_string());
+    }
+    if let Some(budget) = session
+        .request_param::<i64>("thinking_budget")
+        .filter(|budget| *budget > 0)
+    {
+        return Some(format!("thinking budget {budget}"));
+    }
+    match session
+        .thinking_effort()
+        .or_else(|| config.get_kaji_thinking_effort())
+    {
+        None | Some(ThinkingEffort::Off) => None,
+        Some(effort) => Some(format!("thinking effort {effort}")),
+    }
+}
+
+/// The cascade of `session` as its state stands, or why it has none.
+async fn session_state(
+    provider: &dyn Provider,
+    session_model: &ModelConfig,
+    session: &crate::session::Session,
+    switch: &SessionSwitch,
+    lock: Option<&ModelLock>,
+) -> Result<CascadePolicy, Inactive> {
+    let (session_override, disabled) = {
+        let state = switch.lock().unwrap();
+        (state.switch, state.disabled.clone())
+    };
+    if let Some(cause) = disabled {
+        return Err(Inactive::FastModelFailed(cause));
+    }
+    let delegate = session.session_type == crate::session::SessionType::SubAgent;
+    resolve(provider, session_model, session_override, lock, delegate).await
+}
+
 /// The cascade a loop runs for a reply of `session`. A replay never resolves
 /// one: it serves the recorded routes. A delegated agent runs without a
 /// cascade in this first slice.
@@ -458,9 +628,7 @@ pub async fn reply_policy(
     if replay {
         return None;
     }
-    let delegate = session.session_type == crate::session::SessionType::SubAgent;
-    let session_override = *switch.lock().unwrap();
-    match resolve(provider, session_model, session_override, lock, delegate).await {
+    match session_state(provider, session_model, session, switch, lock).await {
         Ok(policy) => Some(policy),
         Err(Inactive::Off) => None,
         Err(reason) => {
@@ -470,16 +638,43 @@ pub async fn reply_policy(
     }
 }
 
+/// The messages as the provider receives them: what the agent no longer
+/// sees does not count, whichever view a loop holds.
+pub fn provider_view(messages: &[Message]) -> Vec<Message> {
+    crate::conversation::Conversation::new_unvalidated(messages.iter().cloned())
+        .agent_visible_messages()
+}
+
 /// The route of the call a loop is about to make: the recorded one on a
 /// replay, else the live decision under `policy`.
 pub fn call_route(
     policy: Option<&CascadePolicy>,
     replay: Option<&crate::replay::source::ReplaySource>,
+    switch: &SessionSwitch,
     call_config: &ModelConfig,
     messages: &[Message],
 ) -> Option<RoutedCall> {
-    let recorded = replay.map(crate::replay::source::ReplaySource::model_route);
-    routed_call(policy, recorded, call_config, messages)
+    if let Some(replay) = replay {
+        return routed_call(
+            policy,
+            Some(replay.model_route()),
+            call_config,
+            messages,
+            false,
+        );
+    }
+    let policy = policy?;
+    let view = provider_view(messages);
+    let mut state = switch.lock().unwrap();
+    if state.disabled.is_some() {
+        return None;
+    }
+    if turn_starts_at_steer(&view) {
+        state.held = false;
+    }
+    let call = routed_call(Some(policy), None, call_config, &view, state.held)?;
+    state.held |= call.tier == Tier::Strong;
+    Some(call)
 }
 
 /// One model call under the cascade, live or replayed.
@@ -487,7 +682,7 @@ pub fn call_route(
 pub struct RoutedCall {
     pub tier: Tier,
     pub model_config: ModelConfig,
-    /// The other tier's model: its reasoning blocks are not sent to this one.
+    /// The other tier's model.
     pub other_model: String,
     pub reason: String,
     /// Why the turn moved up, shown to the developer once per turn.
@@ -514,12 +709,13 @@ pub struct RecordedRoute {
 /// The call the loop is about to make, under `policy`. `call_config` is the
 /// session's model as the loop assembled it for this call; the strong tier is
 /// exactly that config. A replay serves the recorded route and never
-/// evaluates [`route`]; a recording without one runs the session's model.
+/// evaluates [`decide`]; a recording without one runs the session's model.
 pub fn routed_call(
     policy: Option<&CascadePolicy>,
     recorded: Option<Option<RecordedRoute>>,
     call_config: &ModelConfig,
     messages: &[Message],
+    held: bool,
 ) -> Option<RoutedCall> {
     if let Some(recorded) = recorded {
         let recorded = recorded?;
@@ -534,7 +730,7 @@ pub fn routed_call(
         });
     }
     let policy = policy?;
-    let route = route(messages);
+    let route = decide(messages, held, &policy.fast.model_name);
     let (model_config, other_model) = match route.tier {
         Tier::Fast => (policy.fast.clone(), call_config.model_name.clone()),
         Tier::Strong => (call_config.clone(), policy.fast.model_name.clone()),
@@ -543,11 +739,7 @@ pub fn routed_call(
         tier: route.tier,
         model_config,
         other_model,
-        reason: route
-            .escalation
-            .as_ref()
-            .map_or("routine", Escalation::code)
-            .to_string(),
+        reason: route.reason().to_string(),
         detail: route.escalation.as_ref().map(Escalation::to_string),
     })
 }
@@ -574,38 +766,12 @@ pub fn inference(provider: &str, call: &RoutedCall) -> InferenceMetadata {
     }
 }
 
-/// The messages as `call` sends them: reasoning blocks another model wrote
-/// are dropped, since a provider may refuse a signature from another model.
-/// Messages without provenance are left as they are.
-pub fn without_foreign_reasoning(messages: &[Message], call: &RoutedCall) -> Vec<Message> {
-    messages
-        .iter()
-        .map(|message| {
-            let foreign = message
-                .metadata
-                .inference
-                .as_ref()
-                .is_some_and(|inference| inference.requested_model == call.other_model);
-            if !foreign {
-                return message.clone();
-            }
-            let mut message = message.clone();
-            message.content.retain(|content| {
-                !matches!(
-                    content,
-                    MessageContent::Thinking(_) | MessageContent::RedactedThinking(_)
-                )
-            });
-            message
-        })
-        .collect()
-}
-
 /// The line shown when a turn moves up, never sent to the model: the
 /// first strong call after a call to the fast tier in this turn.
 pub fn escalation_notice(messages: &[Message], call: &RoutedCall) -> Option<Message> {
     let detail = call.detail.as_ref().filter(|_| call.tier == Tier::Strong)?;
-    let previous = turn_messages(messages)
+    let view = provider_view(messages);
+    let previous = turn_messages(&view)
         .iter()
         .rev()
         .find(|message| message.role == rmcp::model::Role::Assistant)?;
@@ -643,6 +809,56 @@ pub fn notice_route(message: &Message) -> Option<&Value> {
     })
 }
 
+/// A refusal of the model itself: unknown to the provider, or not allowed
+/// for the key. Network, quota and other errors are not.
+pub fn is_model_unavailable(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::EndpointNotFound(_) => true,
+        ProviderError::RequestFailed(message) => {
+            regex::Regex::new(r"(?i)\b4\d{2}\b.*\bmodel|\bmodel.*\b4\d{2}\b")
+                .unwrap()
+                .is_match(message)
+        }
+        ProviderError::Authentication(message) => message
+            .to_lowercase()
+            .replace("models/", "")
+            .contains("model"),
+        _ => false,
+    }
+}
+
+/// A call to the fast tier that failed because its model is not available.
+pub fn falls_back(call: Option<&RoutedCall>, error: &ProviderError) -> bool {
+    call.is_some_and(|call| call.tier == Tier::Fast) && is_model_unavailable(error)
+}
+
+/// The notice when a call to the fast tier fails because its model is not
+/// available: the cascade turns off for the rest of the session and the loop
+/// runs the call again on the session's model. `None` for any other failure,
+/// which keeps its handling.
+pub fn fall_back(
+    switch: &SessionSwitch,
+    call: Option<&RoutedCall>,
+    error: &ProviderError,
+) -> Option<Message> {
+    let call = call.filter(|call| falls_back(Some(call), error))?;
+    let fast = call.model();
+    switch.lock().unwrap().disabled = Some(format!("the fast model {fast} failed: {error}"));
+    Some(Message::assistant().with_system_notification_with_data(
+        crate::conversation::message::SystemNotificationType::InlineMessage,
+        format!(
+            "The fast model {fast} is not available ({error}). The call runs again on {}, and the model cascade is off for the rest of this session.",
+            call.other_model
+        ),
+        serde_json::json!({
+            "kind": MODEL_ROUTE_NOTICE,
+            "tier": Tier::Strong.word(),
+            "model": call.other_model,
+            "reason": "fast_model_unavailable",
+        }),
+    ))
+}
+
 /// `/cascade on` or `/cascade off` for this session; `/cascade` alone changes
 /// nothing. The team's lock on `KAJI_CASCADE` refuses a switch to another
 /// value. The error is the text to show.
@@ -667,7 +883,11 @@ pub fn apply_switch(params: &str, switch: &SessionSwitch) -> Result<(), String> 
             ));
         }
     }
-    *switch.lock().unwrap() = Some(on);
+    let mut state = switch.lock().unwrap();
+    state.switch = Some(on);
+    if on {
+        state.disabled = None;
+    }
     Ok(())
 }
 
@@ -683,9 +903,7 @@ pub async fn run_command(
     if let Err(refusal) = apply_switch(params, switch) {
         return refusal;
     }
-    let delegate = session.session_type == crate::session::SessionType::SubAgent;
-    let session_override = *switch.lock().unwrap();
-    status_text(&resolve(provider, session_model, session_override, lock, delegate).await)
+    status_text(&session_state(provider, session_model, session, switch, lock).await)
 }
 
 pub fn status_text(state: &Result<CascadePolicy, Inactive>) -> String {
@@ -978,6 +1196,7 @@ mod tests {
             Some(Some(recorded.clone())),
             &ModelConfig::new("sonnet"),
             &messages,
+            false,
         )
         .unwrap();
         assert_eq!(RecordedRoute::from(&call), recorded);
@@ -985,7 +1204,8 @@ mod tests {
             Some(&policy()),
             Some(None),
             &ModelConfig::new("sonnet"),
-            &messages
+            &messages,
+            false
         )
         .is_none());
         let live = routed_call(
@@ -993,45 +1213,175 @@ mod tests {
             None,
             &ModelConfig::new("sonnet"),
             &messages,
+            false,
         )
         .unwrap();
         assert_eq!((live.tier, live.model()), (Tier::Fast, "haiku"));
         assert_eq!(live.other_model, "sonnet");
-        assert!(routed_call(None, None, &ModelConfig::new("sonnet"), &messages).is_none());
+        assert!(routed_call(None, None, &ModelConfig::new("sonnet"), &messages, false).is_none());
+    }
+
+    fn asked_of(message: Message, model: &str) -> Message {
+        let mut message = message;
+        message.metadata.inference = Some(InferenceMetadata {
+            provider: "anthropic".into(),
+            requested_model: model.into(),
+            resolved_model: None,
+        });
+        message
     }
 
     #[test]
-    fn reasoning_of_the_other_tier_is_not_sent() {
-        let mut fast = Message::assistant()
-            .with_thinking("fast thoughts", "sig-fast")
-            .with_text("trying");
-        fast.metadata.inference = Some(InferenceMetadata {
-            provider: "anthropic".into(),
-            requested_model: "haiku".into(),
-            resolved_model: None,
-        });
-        let unknown = Message::assistant().with_thinking("old thoughts", "sig-old");
-        let messages = vec![user("go"), fast, unknown];
-        let strong = routed_call(
+    fn a_turn_holding_reasoning_stays_on_its_tier() {
+        let thinking_call = |id: &str, n: u32, model: &str| {
+            let message = call(id, "shell", arguments(n));
+            let mut message = message;
+            message.content.insert(
+                0,
+                Message::assistant()
+                    .with_thinking("thoughts", "sig")
+                    .content
+                    .remove(0),
+            );
+            asked_of(message, model)
+        };
+        let messages = vec![
+            user("go"),
+            thinking_call("a", 1, "haiku"),
+            result("a", false),
+            thinking_call("b", 2, "haiku"),
+            result("b", false),
+        ];
+        assert_eq!(
+            route(&messages).tier,
+            Tier::Strong,
+            "the signals alone move up"
+        );
+        let held = decide(&messages, false, "haiku");
+        assert_eq!(held.tier, Tier::Fast, "reasoning the fast model wrote");
+        assert_eq!(held.reason(), "reasoning");
+        let mut on_strong = messages.clone();
+        on_strong[3] = thinking_call("b", 2, "sonnet");
+        assert_eq!(decide(&on_strong, false, "haiku").tier, Tier::Strong);
+        let mut next = messages;
+        next.push(user("next"));
+        assert_eq!(
+            decide(&next, false, "haiku").tier,
+            Tier::Fast,
+            "a new turn holds no reasoning yet"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_moved_up_stays_up_through_a_relaunch() {
+        let relaunch = Message::user()
+            .with_text("Keep working.")
+            .with_visibility(false, true);
+        let messages = vec![user("go"), relaunch];
+        assert_eq!(decide(&messages, false, "haiku").tier, Tier::Fast);
+        let held = decide(&messages, true, "haiku");
+        assert_eq!(held.tier, Tier::Strong);
+        assert_eq!(held.reason(), "held");
+        assert_eq!(held.escalation, None, "no second notice");
+    }
+
+    #[test]
+    fn a_steer_releases_a_held_turn() {
+        let switch = SessionSwitch::default();
+        let session = ModelConfig::new("sonnet");
+        let failing = vec![
+            user("go"),
+            call("a", "shell", arguments(1)),
+            result("a", false),
+            call("b", "shell", arguments(2)),
+            result("b", false),
+        ];
+        let tier = |messages: &[Message]| {
+            call_route(Some(&policy()), None, &switch, &session, messages).map(|call| call.tier)
+        };
+        assert_eq!(tier(&failing), Some(Tier::Strong));
+        let mut relaunched = failing.clone();
+        relaunched.push(
+            Message::user()
+                .with_text("Continue.")
+                .with_visibility(false, true),
+        );
+        assert_eq!(tier(&relaunched), Some(Tier::Strong), "held");
+        let mut steered = relaunched;
+        steered.push(Message::user().with_text("try another way").with_steer());
+        assert_eq!(tier(&steered), Some(Tier::Fast), "typed by the developer");
+    }
+
+    #[test]
+    fn only_a_missing_or_refused_model_falls_back() {
+        let switch = SessionSwitch::default();
+        let fast = routed_call(
+            Some(&policy()),
             None,
-            Some(Some(RecordedRoute {
-                tier: Tier::Strong,
-                model: "sonnet".into(),
-                other_model: "haiku".into(),
-                reason: "tool_failures".into(),
-                detail: None,
-            })),
             &ModelConfig::new("sonnet"),
-            &messages,
+            &[user("go")],
+            false,
         )
         .unwrap();
-        let sent = without_foreign_reasoning(&messages, &strong);
-        assert!(!sent[1]
-            .content
-            .iter()
-            .any(|content| matches!(content, MessageContent::Thinking(_))));
-        assert_eq!(sent[1].as_concat_text(), "trying");
-        assert_eq!(sent[2], messages[2], "no provenance, left as it is");
+        for error in [
+            ProviderError::NetworkError("reset".into()),
+            ProviderError::RateLimitExceeded {
+                details: "slow down".into(),
+                retry_delay: None,
+            },
+            ProviderError::Authentication("invalid key".into()),
+            ProviderError::ServerError("500".into()),
+        ] {
+            assert!(fall_back(&switch, Some(&fast), &error).is_none(), "{error}");
+        }
+        assert!(switch.lock().unwrap().disabled.is_none());
+        for error in [
+            ProviderError::EndpointNotFound("no such model".into()),
+            ProviderError::RequestFailed("400 Bad Request: model `x` is invalid".into()),
+            ProviderError::Authentication("key has no access to model haiku".into()),
+        ] {
+            assert!(is_model_unavailable(&error), "{error}");
+        }
+        let mut strong = fast.clone();
+        strong.tier = Tier::Strong;
+        let missing = ProviderError::EndpointNotFound("no such model".into());
+        assert!(
+            fall_back(&switch, Some(&strong), &missing).is_none(),
+            "only a fast call falls back"
+        );
+        assert!(fall_back(&switch, Some(&fast), &missing).is_some());
+        assert!(switch.lock().unwrap().disabled.is_some());
+    }
+
+    #[test]
+    fn both_loops_route_on_what_the_provider_receives() {
+        let hidden = |message: Message| message.with_visibility(true, false);
+        let messages = vec![
+            user("fix the build"),
+            call("a", "shell", arguments(1)),
+            hidden(result("a", false)),
+            call("b", "shell", arguments(2)),
+            hidden(result("b", false)),
+        ];
+        let provider_view = crate::conversation::Conversation::new_unvalidated(messages.clone())
+            .agent_visible_messages();
+        let session = ModelConfig::new("sonnet");
+        let tier = |messages: &[Message]| {
+            call_route(
+                Some(&policy()),
+                None,
+                &SessionSwitch::default(),
+                &session,
+                messages,
+            )
+            .map(|call| call.tier)
+        };
+        assert_eq!(
+            tier(&messages),
+            tier(&provider_view),
+            "results the agent no longer sees do not count, whichever view a loop passes"
+        );
+        assert_eq!(tier(&provider_view), Some(Tier::Fast));
     }
 
     #[test]
@@ -1048,6 +1398,7 @@ mod tests {
             None,
             &ModelConfig::new("sonnet"),
             &messages,
+            false,
         )
         .unwrap();
         let mut messages = messages;
@@ -1081,6 +1432,7 @@ mod tests {
             None,
             &ModelConfig::new("sonnet"),
             &messages[..1],
+            false,
         )
         .unwrap();
         assert!(escalation_notice(&messages, &routine).is_none());

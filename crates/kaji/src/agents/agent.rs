@@ -2918,6 +2918,7 @@ impl Agent {
         cancel_token: Option<CancellationToken>,
     ) -> Result<BoxStream<'_, Result<AgentEvent>>> {
         let session_id = session_config.id.clone();
+        crate::agents::cascade::start_turn(&self.cascade_switch);
         let query_preview = truncate_query_preview(&agent_visible_message_text(&user_message), 200);
         let kaji_mode = *self.current_kaji_mode.lock().await;
 
@@ -3745,6 +3746,7 @@ impl Agent {
                 let routed = crate::agents::cascade::call_route(
                     cascade_policy.as_ref(),
                     self.replay_source().as_ref(),
+                    &self.cascade_switch,
                     &model_config,
                     conversation.messages(),
                 );
@@ -3803,6 +3805,7 @@ impl Agent {
                 let mut did_recovery_compact_this_iteration = false;
                 let mut exit_chat = false;
                 let mut provider_errored = false;
+                let mut cascade_fell_back = false;
                 let mut provider_produced_content = false;
                 let mut provider_reached_output_token_limit = false;
                 let mut pending_final_output: Option<String> = None;
@@ -4484,6 +4487,22 @@ impl Agent {
                             exit_chat = true;
                             break;
                         }
+                        Err(ref provider_err)
+                            if !provider_produced_content
+                                && no_tools_called
+                                && crate::agents::cascade::falls_back(routed.as_ref(), provider_err) =>
+                        {
+                            if let Some(notice) = crate::agents::cascade::fall_back(
+                                &self.cascade_switch,
+                                routed.as_ref(),
+                                provider_err,
+                            ) {
+                                yield AgentEvent::Message(notice);
+                            }
+                            cascade_fell_back = true;
+                            retrying_after_empty_turn = true;
+                            break;
+                        }
                         Err(ref provider_err) => {
                             provider_errored = true;
                             #[cfg(feature = "telemetry")]
@@ -4542,7 +4561,7 @@ impl Agent {
                     empty_turn_retries = 0;
                 }
 
-                if no_tools_called && !exit_chat {
+                if no_tools_called && !exit_chat && !cascade_fell_back {
                     // Lock, extract state, drop guard before branching — handle_retry_logic
                     // also locks final_output_tool and tokio::sync::Mutex is not reentrant.
                     let final_output = {
