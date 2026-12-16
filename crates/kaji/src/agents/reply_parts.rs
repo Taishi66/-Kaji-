@@ -600,6 +600,7 @@ pub(crate) async fn stream_response_from_provider(
 }
 
 #[tracing::instrument(
+    name = "stream_response_from_provider",
     skip(
         provider,
         model_config,

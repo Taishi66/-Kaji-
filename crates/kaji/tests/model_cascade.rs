@@ -506,6 +506,81 @@ async fn replay_serves_recorded_route(engine: Option<&str>) {
     assert_eq!(harness.tool_texts().await.len(), 3, "{engine:?}");
 }
 
+/// Twelve user turns of routine work, one of which hits two failing builds:
+/// tokens per model with the cascade off and on, as `/cost models` reads
+/// them. Run with `--nocapture` to see the table.
+async fn measured_session_spends_most_tokens_on_the_fast_tier(engine: Option<&str>) {
+    let mut script = Vec::new();
+    for turn in 0..12 {
+        if turn == 5 {
+            script.extend([
+                Step::Shell("exit 1"),
+                Step::Shell("exit 2"),
+                Step::Shell("echo fixed"),
+                Step::Done,
+            ]);
+        } else {
+            script.extend([Step::Shell("echo step"), Step::Done]);
+        }
+    }
+    let mut tables = Vec::new();
+    for cascade in [None, Some("auto")] {
+        let memory = TempDir::new().unwrap();
+        let _env = cascade_env(engine, cascade, &memory);
+        let harness = Harness::new(script.clone()).await;
+        for turn in 0..12 {
+            harness.turn(&format!("task {turn}")).await;
+        }
+        let report = kaji::metrics::report(
+            &harness.sessions,
+            kaji::metrics::MetricsWindow::Last5h,
+            kaji::metrics::MetricsDimension::Model,
+            chrono::Local::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        let mut rows: Vec<_> = report
+            .rows
+            .into_iter()
+            .filter(|row| row.key != "naming")
+            .map(|row| (row.key, row.entries, row.input_tokens, row.output_tokens))
+            .collect();
+        rows.sort();
+        println!("{engine:?} KAJI_CASCADE={}", cascade.unwrap_or("off"));
+        for (model, calls, input, output) in &rows {
+            println!("  {model:<13} calls {calls:>3}  input {input:>7}  output {output:>5}");
+        }
+        tables.push(rows);
+    }
+    let strong_input = |rows: &[(String, i64, i64, i64)]| {
+        rows.iter()
+            .filter(|row| row.0 == STRONG)
+            .map(|row| row.2)
+            .sum::<i64>()
+    };
+    let calls = |rows: &[(String, i64, i64, i64)], model: &str| {
+        rows.iter()
+            .filter(|row| row.0 == model)
+            .map(|row| row.1)
+            .sum::<i64>()
+    };
+    assert_eq!(
+        calls(&tables[0], STRONG),
+        26,
+        "{engine:?}: off, every call on the session model"
+    );
+    assert_eq!(
+        calls(&tables[1], STRONG),
+        2,
+        "{engine:?}: on, only the failing turn's end"
+    );
+    assert_eq!(calls(&tables[1], FAST), 24, "{engine:?}");
+    assert!(
+        strong_input(&tables[1]) * 5 < strong_input(&tables[0]),
+        "{engine:?}: {tables:?}"
+    );
+}
+
 macro_rules! both_loops {
     ($($scenario:ident),* $(,)?) => {
         mod legacy {
@@ -538,4 +613,5 @@ both_loops!(
     approvals_do_not_depend_on_tier,
     a_delegate_runs_without_the_cascade,
     replay_serves_recorded_route,
+    measured_session_spends_most_tokens_on_the_fast_tier,
 );
