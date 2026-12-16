@@ -178,14 +178,6 @@ instructions: |
   - an invalid spec exits **2** and no session is created
   - an unknown run id exits **1**
 
-  ### Phase 11 — Model cascade command
-  Check `/cascade` only: which model answers a call is covered by the scripted-provider suites
-  (`crates/kaji/tests/model_cascade.rs`), and moving a turn up would spend tokens on purpose:
-  - `/cascade` answers `Model cascade: on.` or `Model cascade: off (<reason>).` and never calls
-    the model
-  - `/cascade off` then `/cascade` answers `off (turned off for this session with /cascade off)`
-  - `/cascade sideways` is refused with the three accepted forms
-
   ### Phase 10 — Web tools, offline
   The `web_search` / `web_fetch` tools reach the network, which no test may depend on. What is
   checked here is what happens **without** it — the two paths that must fail by name rather than
@@ -233,6 +225,14 @@ instructions: |
   it completes sends no model request. Oversized/malformed documents show a refusal
   or truncation notice; the raw user prompt stays visible. Run these checks in
   both agent-engine modes and record them separately from recipe results.
+
+  ### Phase 11 — Model cascade command
+  Check `/cascade` only: which model answers a call is covered by the scripted-provider suites
+  (`crates/kaji/tests/model_cascade.rs`), and moving a turn up would spend tokens on purpose:
+  - `/cascade` answers `Model cascade: on.` or `Model cascade: off (<reason>).` and never calls
+    the model
+  - `/cascade off` then `/cascade` answers `off (turned off for this session with /cascade off)`
+  - `/cascade sideways` is refused with the three accepted forms
 
   ## Success Criteria
   - Phase success: ≥80% tests pass

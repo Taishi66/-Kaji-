@@ -757,8 +757,16 @@ impl From<&RoutedCall> for RecordedRoute {
 }
 
 /// The provenance an assistant message of a routed call carries: the model
-/// it was asked of.
-pub fn inference(provider: &str, call: &RoutedCall) -> InferenceMetadata {
+/// it was asked of. A call to the session's model keeps the provenance the
+/// loop resolved for it (`session`), alias included.
+pub fn inference(
+    provider: &str,
+    call: &RoutedCall,
+    session: Option<&InferenceMetadata>,
+) -> InferenceMetadata {
+    if let Some(session) = session.filter(|session| session.requested_model == call.model()) {
+        return session.clone();
+    }
     InferenceMetadata {
         provider: provider.to_string(),
         requested_model: call.model().to_string(),
@@ -1385,6 +1393,31 @@ mod tests {
     }
 
     #[test]
+    fn a_call_to_the_session_model_keeps_its_resolved_alias() {
+        let resolved = InferenceMetadata {
+            provider: "anthropic".into(),
+            requested_model: "sonnet".into(),
+            resolved_model: Some("sonnet-20250929".into()),
+        };
+        let mut call = routed_call(
+            Some(&policy()),
+            None,
+            &ModelConfig::new("sonnet"),
+            &[user("go")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(inference("anthropic", &call, Some(&resolved)), resolved);
+        call.tier = Tier::Fast;
+        call.model_config = ModelConfig::new("haiku");
+        assert_eq!(
+            inference("anthropic", &call, Some(&resolved)).resolved_model,
+            None,
+            "the alias of the session's model is not the fast model's"
+        );
+    }
+
+    #[test]
     fn the_notice_names_the_model_and_the_reason() {
         let messages = vec![
             user("go"),
@@ -1411,6 +1444,7 @@ mod tests {
                 reason: "routine".into(),
                 detail: None,
             },
+            None,
         ));
         messages[3].metadata.inference = messages[1].metadata.inference.clone();
         let notice = escalation_notice(&messages, &call).unwrap();
@@ -1437,7 +1471,7 @@ mod tests {
         .unwrap();
         assert!(escalation_notice(&messages, &routine).is_none());
         let mut strong_before = messages.clone();
-        strong_before[3].metadata.inference = Some(inference("anthropic", &call));
+        strong_before[3].metadata.inference = Some(inference("anthropic", &call, None));
         assert!(
             escalation_notice(&strong_before, &call).is_none(),
             "shown once, when the turn moves up"

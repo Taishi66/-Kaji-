@@ -3765,7 +3765,9 @@ impl Agent {
                 }
                 let inference = routed
                     .as_ref()
-                    .map(|call| crate::agents::cascade::inference(&provider_name, call))
+                    .map(|call| {
+                        crate::agents::cascade::inference(&provider_name, call, inference.as_ref())
+                    })
                     .or_else(|| inference.clone());
                 let mut stream = crate::agents::reply_parts::stream_routed_response(
                     self.provider().await?,

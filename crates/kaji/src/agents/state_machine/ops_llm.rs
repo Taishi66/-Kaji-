@@ -208,7 +208,7 @@ impl<'a> InferenceRunner<'a> {
             turn_recorder: None,
             replay: false,
             replay_source: None,
-            model_lock: None,
+            model_lock: crate::config::ModelLock::of(crate::config::Config::global()),
             cascade_switch: Default::default(),
             cascade_policy: Default::default(),
         }
@@ -723,7 +723,13 @@ impl Inference for InferenceRunner<'_> {
                 });
             let inference = routed
                 .as_ref()
-                .map(|call| crate::agents::cascade::inference(self.provider.get_name(), call))
+                .map(|call| {
+                    crate::agents::cascade::inference(
+                        self.provider.get_name(),
+                        call,
+                        inference.as_ref(),
+                    )
+                })
                 .or(inference);
 
             let mut accumulator = Conversation::empty();
