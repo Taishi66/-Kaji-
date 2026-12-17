@@ -978,8 +978,8 @@ const WRITE_ALIASES: [&str; 4] = [
 ];
 
 /// The legacy loop dispatches every alias the extension manager resolves; the state
-/// machine inspects every request but only runs listed names, answering any other
-/// spelling as an unknown tool.
+/// machine only runs listed names, answering any other spelling as an unknown tool
+/// before any inspector or approval sees it.
 fn engine_dispatches(engine: Option<&str>, alias: &str, listed: &str) -> bool {
     engine.is_none() || alias == listed
 }
@@ -1024,7 +1024,12 @@ async fn assert_engine_denies_every_dispatched_alias(engine: Option<&str>) {
                 .session_events(&fixture.session.id)
                 .await
                 .unwrap();
-            assert_eq!(recorded_permission_actions(&events), ["\"Deny\""]);
+            let expected: &[&str] = if dispatched { &["\"Deny\""] } else { &[] };
+            assert_eq!(
+                recorded_permission_actions(&events),
+                expected,
+                "{engine:?} {mode:?}: rule {rule:?}, alias {alias:?}"
+            );
         }
     }
     for alias in WRITE_ALIASES {
