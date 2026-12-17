@@ -148,6 +148,7 @@ fn measures_count_turns_calls_failures_and_routes() {
     assert_eq!(measures.turn_detail[2].outcome, "interrupted");
 }
 
+#[allow(clippy::disallowed_methods)] // journal timestamps, outside the prompt
 fn planted_entry(session_id: Option<&str>, category: Category, message: &str) -> Entry {
     Entry {
         ts: Utc::now(),

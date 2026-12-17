@@ -168,6 +168,7 @@ async fn a_replayed_turn_journals_nothing() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // journal timestamps, outside the prompt
 fn the_journal_rotates_and_both_files_are_read_back() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("errors.jsonl");
@@ -206,9 +207,9 @@ fn a_panic_is_journaled_with_its_location_and_without_the_value_it_quotes() {
         }
     }));
     let _ = std::panic::catch_unwind(|| {
-        std::panic::panic_any(format!(
-            "slicing failed inside `SECRET-pelican-90 text` at /home/jdoe/notes.md"
-        ))
+        std::panic::panic_any(
+            "slicing failed inside `SECRET-pelican-90 text` at /home/jdoe/notes.md".to_string(),
+        )
     });
     std::panic::set_hook(previous);
 

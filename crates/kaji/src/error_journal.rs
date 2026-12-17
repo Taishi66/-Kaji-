@@ -437,6 +437,7 @@ pub fn panic(info: &std::panic::PanicHookInfo<'_>) {
     );
 }
 
+#[allow(clippy::disallowed_methods)] // journal timestamps, outside the prompt
 fn record(
     category: Category,
     agent_loop: Option<AgentLoop>,

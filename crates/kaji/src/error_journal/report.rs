@@ -430,6 +430,7 @@ async fn session_measures(sessions: &SessionManager, session_id: &str) -> Result
 
 /// Builds the report. `sessions` is `None` when the session store could not
 /// be opened; the report still holds everything else.
+#[allow(clippy::disallowed_methods)] // journal timestamps, outside the prompt
 pub async fn build(
     config: &Config,
     sessions: Option<&SessionManager>,
@@ -546,7 +547,7 @@ fn thousands(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -898,6 +899,7 @@ pub fn render(report: &Report, redactor: &Redactor) -> Rendered {
 }
 
 /// Where the report goes when `--output` is not given.
+#[allow(clippy::disallowed_methods)] // journal timestamps, outside the prompt
 pub fn default_output() -> PathBuf {
     crate::config::paths::Paths::in_state_dir("reports").join(format!(
         "kaji-report-{}.md",
