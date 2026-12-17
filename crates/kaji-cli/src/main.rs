@@ -51,6 +51,9 @@ fn apply_profile_from_argv() {
 }
 
 async fn run() -> Result<()> {
+    if let Some(usage) = kaji_cli::cli::usage_request_from(std::env::args_os()) {
+        usage.exit();
+    }
     apply_profile_from_argv();
     kaji::telemetry_policy::apply_config(kaji::config::Config::global());
 

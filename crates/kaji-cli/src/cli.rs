@@ -2453,6 +2453,24 @@ fn refuse_broken_team_file() -> Result<()> {
     }
 }
 
+/// The help or version text `args` ask for, which clap prints before
+/// exiting: such a run writes nothing, not even a log file.
+pub fn usage_request_from<I, T>(args: I) -> Option<clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::error::ErrorKind;
+    Cli::try_parse_from(args).err().filter(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp
+                | ErrorKind::DisplayVersion
+                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        )
+    })
+}
+
 async fn handle_default_session() -> Result<()> {
     match first_run_gate(Config::global(), first_run_setup).await? {
         FirstRun::NotNeeded | FirstRun::Continue => {}
@@ -2765,6 +2783,26 @@ pub async fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_and_version_are_told_apart_from_commands() {
+        for args in [
+            &["kaji", "--help"][..],
+            &["kaji", "-h"],
+            &["kaji", "run", "--help"],
+            &["kaji", "--version"],
+            &["kaji", "help"],
+        ] {
+            assert!(usage_request_from(args).is_some(), "{args:?}");
+        }
+        for args in [
+            &["kaji"][..],
+            &["kaji", "run", "-t", "hello"],
+            &["kaji", "--bogus"],
+        ] {
+            assert!(usage_request_from(args).is_none(), "{args:?}");
+        }
+    }
 
     #[test]
     fn completion_command_accepts_nushell_alias() {
