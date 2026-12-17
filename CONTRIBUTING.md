@@ -109,13 +109,14 @@ source ./bin/activate-hermit
 cargo build
 ```
 
-This builds the default features, including `local-inference`, which needs clang's
-headers on Linux: without them it stops at `'stdbool.h' file not found`. On a
-machine without clang, build the terminal without it:
+This builds the default members and features. Embedded local inference
+(`local-inference`, the `kaji-local-inference` crate) is not part of them: it
+compiles llama.cpp and needs clang (on Ubuntu, `sudo apt-get install -y clang`).
+To work on it, opt in explicitly:
 
 ```
-cargo build -p kaji-cli --bin kaji --no-default-features \
-  --features tui,rustls-tls,system-keyring,update,connectors
+cargo build -p kaji-cli --bin kaji --features local-inference
+cargo test -p kaji-local-inference
 ```
 
 The packages each build needs are listed under "Build prerequisites" in

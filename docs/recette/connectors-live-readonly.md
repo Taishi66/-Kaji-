@@ -63,11 +63,10 @@ cargo build --release -p kaji-cli --bin kaji --no-default-features \
 - The `connectors` feature of `kaji-cli` enables `kaji/connectors`
   (`crates/kaji-cli/Cargo.toml`). It is also in the crate's `default` list, so
   `cargo build --release -p kaji-cli --bin kaji` (what `just release-binary`
-  runs) includes it too, but the default list also builds `local-inference`,
-  which fails on a stock Ubuntu 24.04 without clang's headers
-  (`'stdbool.h' file not found`; see "Build prerequisites" in `README.md`).
-  Use the explicit feature list above: it is the one whose connector tests were
-  run on Linux x86_64, and it built on Ubuntu 24.04.5 without clang.
+  and `./install.sh` run) includes it too. The default list no longer contains
+  `local-inference` and builds without clang, but it adds code-mode, AWS
+  providers, Nostr and OpenTelemetry. Use the explicit feature list above: it is
+  the one whose connector tests were run on Linux x86_64.
 - `just release-lean` does not fit this runbook: it leaves `connectors` out and
   writes to `target/lean/kaji`.
 - The binary lands at `~/workspace/kaji/target/release/kaji`.

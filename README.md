@@ -14,20 +14,35 @@ the opt-in native shell sandbox supports Linux and macOS. See the
 
 ## Start
 
-Build from this repository with Rust 1.94.1 or newer:
+Kaji publishes no prebuilt binaries; build it from this repository. On Ubuntu or
+Debian, install the build packages once (the script below never runs `sudo`):
 
 ```bash
-cargo build --profile lean -p kaji-cli --bin kaji \
-  --no-default-features --features tui,rustls-tls,system-keyring,update
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libxcb1-dev curl ca-certificates
 ```
 
-With `just` installed, the same build is available as `just release-lean`.
+On macOS, the script only checks for a C compiler (Xcode command line tools:
+`xcode-select --install`); `install.sh` has not been run on macOS yet.
+Then, from the repository root:
+
+```bash
+./install.sh
+```
+
+`install.sh` checks those packages and prints the missing `apt-get` line if any,
+activates the repository's Hermit environment (it downloads the pinned Rust
+toolchain on first use), runs
+`cargo build --release --locked -p kaji-cli --bin kaji` and installs the binary
+atomically as `~/.local/bin/kaji`; set `KAJI_INSTALL_DIR` to choose another
+directory. It prints `kaji --version` and tells you if the directory is not on
+your `PATH`.
 
 Choose your model provider, then open Kaji in your project directory:
 
 ```bash
-target/lean/kaji configure
-target/lean/kaji
+kaji configure
+kaji
 ```
 
 Once the binary is installed on your PATH, use `kaji` from any project. Interactive
@@ -161,17 +176,19 @@ Thin LTO may increase build time and memory during compilation.
 Build-time macros retain their symbols to avoid a Rust 1.96/macOS 27 dylib loading
 bug; this exemption does not change stripping of the final lean executable.
 
-For all default features, use `just release-binary` or:
+The default build is what `./install.sh` and `just release-binary` run:
 
 ```bash
 cargo build --release -p kaji-cli --bin kaji
 ```
 
-The default features add embedded local inference (`local-inference`), which
-compiles llama.cpp and needs clang on the build machine (see below). To add it to
-a lean build, append `local-inference` to the feature list. Team setups that use
-connectors ([team setup](docs/team-setup.md)) need `connectors` in the list too:
-`--features tui,rustls-tls,system-keyring,update,connectors`.
+Its default features are the API-backed terminal set: `tui`, `rustls-tls`,
+`system-keyring`, `update`, `connectors`, `code-mode`, `aws-providers`, `nostr`
+and `otel`. Embedded local inference (`local-inference`) is opt-in: it compiles
+llama.cpp, whose bindgen step needs clang. Add it with
+`--features local-inference` to the default or lean build. Team setups that use
+connectors ([team setup](docs/team-setup.md)) need `connectors` in a lean list
+too: `--features tui,rustls-tls,system-keyring,update,connectors`.
 
 ### Build prerequisites
 
@@ -180,28 +197,42 @@ connectors ([team setup](docs/team-setup.md)) need `connectors` in the list too:
 packages below are what is established for each build; "not verified" means
 nobody built it that way for this document.
 
+- **Default, Ubuntu 24.04 x86_64** (`./install.sh`): on 2026-12-17, a fresh
+  `ubuntu:24.04` container with only `build-essential pkg-config libssl-dev
+  libdbus-1-dev libxcb1-dev curl git ca-certificates` installed built it (no
+  clang, no system `cmake` or `protoc`; `git` was present but `Cargo.lock` has
+  no git dependencies), installed `~/.local/bin/kaji`, and without network
+  `kaji --version` printed `1.45.0` and `kaji doctor` printed its "not set up
+  yet" report. The binary links only against glibc (`libc`, `libm`, `libgcc_s`).
+- **Default, Ubuntu 22.04 x86_64** (`./install.sh`): the same run with the same
+  packages in a fresh `ubuntu:22.04` container (glibc 2.35) also built,
+  installed and ran `kaji --version` and `kaji doctor` without network.
 - **Lean, Ubuntu 24.04 x86_64** (`just release-lean`, also with `connectors` and
   `otel`): built on Ubuntu 24.04.5 on 2026-12-15 with `build-essential`,
   `libssl-dev`, `libxcb1-dev` and `pkg-config` installed, and without
   `libdbus-1-dev`, `cmake`, `protobuf-compiler` or clang. The CI job
   `terminal-platforms.yml` (`ubuntu-24.04`) installs
   `libdbus-1-dev libxcb1-dev bubblewrap` before the same lean build.
-- **Default, Ubuntu 24.04** (`just release-binary`): bindgen needs libclang and
-  clang's own headers. With only `libclang1-18` installed, the build stops at
-  `ggml.h:211:10: fatal error: 'stdbool.h' file not found`. On Ubuntu 24.04 these
-  headers are in `libclang-common-18-dev`, which `clang` pulls in through
-  `clang-18` (apt metadata). Not verified: that installing `clang` is enough to
-  finish the build. The release container job (`build-cli-linux.yml`, AlmaLinux)
-  installs `clang` and `cmake` for it.
+- **With `local-inference`, Ubuntu 24.04**: without libclang the build stops in
+  `llama-cpp-sys-2` with `Unable to find libclang`; with only `libclang1-18` it
+  stops at `ggml.h:211:10: fatal error: 'stdbool.h' file not found`. The headers
+  are in `libclang-common-18-dev`, which `clang` pulls in.
+  On 2026-12-17, adding `clang` to the default package list in a fresh
+  `ubuntu:24.04` container was enough for
+  `cargo check -p kaji-cli --features local-inference` (build scripts, including
+  llama.cpp, run); a release build with it was not run there.
 - **macOS, lean and default**: CI builds the lean set on `macos-15` and
-  `macos-15-intel` (`terminal-platforms.yml`) and the default set on
-  `macos-latest` and `macos-15-intel` (`bundle-macos.yml`), with no package step.
+  `macos-15-intel` (`terminal-platforms.yml`) and the default set plus
+  `local-inference` on `macos-latest` and `macos-15-intel` (`bundle-macos.yml`),
+  with no package step. Not verified: `./install.sh` on macOS.
   Not verified: which preinstalled runner tools (for example the Xcode command
   line tools) these builds rely on.
 
 The full binary is in `target/release/kaji`. Build variants select optional
 components; they do not change your saved sessions or configuration. A local
-Apple M2 baseline measured about 136 MiB for lean and 266 MiB for full. Idle RAM
+Apple M2 baseline measured about 136 MiB for lean and 266 MiB for full (then the
+default set with `local-inference`; the Linux x86_64 default release binary
+built above is 286 MiB, unstripped). Idle RAM
 was about 44/49 MiB, then 105/110 MiB after the same 32 exchanges. Both started
 in about 87 ms at the median in the repeated warm-start fixture. Local turn latency
 was essentially equal. Speed and RAM matter more than executable size when
