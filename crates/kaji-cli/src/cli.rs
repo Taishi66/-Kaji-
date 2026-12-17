@@ -965,6 +965,30 @@ enum Command {
         output: Option<PathBuf>,
     },
 
+    /// Write a redacted diagnostic report to hand over with a bug report
+    #[command(
+        about = "Write a redacted diagnostic report (errors, measures, doctor)",
+        long_about = "Write one redacted Markdown file describing what went wrong: the \
+                      environment, a configuration summary without secrets, the errors kaji \
+                      journaled (grouped by category), the measures of one session and the \
+                      offline doctor. It holds no prompt, model reply, file content or tool \
+                      argument. Prints the absolute path written."
+    )]
+    Report {
+        /// Session to measure (default: the most recent one)
+        #[arg(long = "session", value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// List the errors of this window only, e.g. 24h, 30m, 7d (default: 24h, or the whole session with --session)
+        #[arg(long, value_name = "DURATION")]
+        last: Option<String>,
+        /// Where to write the Markdown (default: the state directory's reports/)
+        #[arg(short = 'o', long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Also write a JSON twin next to the Markdown
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Manage system prompts and behaviors
     #[command(about = "Run one of the mcp servers bundled with kaji")]
     Mcp {
@@ -1567,6 +1591,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Configure { .. }) => "configure",
         Some(Command::Doctor {}) => "doctor",
         Some(Command::Rage { .. }) => "rage",
+        Some(Command::Report { .. }) => "report",
         Some(Command::Info { .. }) => "info",
         Some(Command::Mcp { .. }) => "mcp",
         Some(Command::Acp { .. }) => "acp",
@@ -2417,10 +2442,13 @@ async fn handle_local_models_command(command: LocalModelsCommand) -> Result<()> 
 /// settings, locks included, silently unapplied: stop instead.
 fn refuse_broken_team_file() -> Result<()> {
     match Config::global().team_error() {
-        Some(error) => anyhow::bail!(
-            "{error}\nkaji does not start with a team file it cannot apply. \
+        Some(error) => {
+            kaji::error_journal::config_error(&format!("team file refused: {error}"));
+            anyhow::bail!(
+                "{error}\nkaji does not start with a team file it cannot apply. \
              Run `kaji configure --check` for details, and fix the file or ask your administrator."
-        ),
+            )
+        }
         None => Ok(()),
     }
 }
@@ -2489,6 +2517,7 @@ pub async fn cli() -> anyhow::Result<()> {
         cli.command,
         Some(Command::Configure { .. })
             | Some(Command::Doctor {})
+            | Some(Command::Report { .. })
             | Some(Command::Info { .. })
             | Some(Command::Completion { .. })
     ) {
@@ -2542,6 +2571,20 @@ pub async fn cli() -> anyhow::Result<()> {
                 None => None,
             };
             crate::commands::session::handle_rage(session_id, output).await
+        }
+        Some(Command::Report {
+            session,
+            last,
+            output,
+            json,
+        }) => {
+            crate::commands::report::handle_report(crate::commands::report::ReportRequest {
+                session_id: session,
+                last,
+                output,
+                json,
+            })
+            .await
         }
         Some(Command::Info { verbose, check }) => handle_info(verbose, check).await,
         Some(Command::Mcp { server }) => handle_mcp_command(server).await,

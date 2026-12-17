@@ -1730,6 +1730,23 @@ async fn event_loop(
                         let report = cost_report(&session_manager, session_id, view).await;
                         app.push_system_lines(report);
                     }
+                    Action::Report => {
+                        let request = crate::commands::report::ReportRequest {
+                            session_id: Some(session_id.to_string()),
+                            ..Default::default()
+                        };
+                        match crate::commands::report::write_report(&request).await {
+                            Ok(paths) => {
+                                for path in paths {
+                                    app.push_system(&format!(
+                                        "diagnostic report written: {}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                            Err(e) => app.push_system(&format!("/report failed: {e}")),
+                        }
+                    }
                     Action::Context => {
                         let report = context_report_lines(agent, &session_manager, session_id).await;
                         app.push_system_lines(report);

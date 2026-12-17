@@ -5,6 +5,7 @@ kaji_test_support::isolated_home!();
 
 use anyhow::Result;
 use kaji_cli::cli::cli;
+use kaji_cli::commands::report::REPORT_HINT;
 
 /// Enable ANSI/VT escape sequence processing on Windows Console Host.
 ///
@@ -73,9 +74,40 @@ async fn run() -> Result<()> {
     result
 }
 
+/// Journals every panic, of the TUI and of the other commands alike (the
+/// TUI's hooks chain onto this one), then points at `kaji report`.
+fn install_journal_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        kaji::error_journal::panic(info);
+        eprintln!("{REPORT_HINT}");
+    }));
+}
+
+/// The subcommand, when it is a plain word: anything else could be text the
+/// user typed.
+fn command_word() -> String {
+    std::env::args()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .filter(|arg| arg.len() <= 24 && arg.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn journal_command_error(error: &anyhow::Error) {
+    let from_provider = error
+        .chain()
+        .any(|cause| cause.is::<kaji_providers::errors::ProviderError>());
+    if !from_provider {
+        kaji::error_journal::command_error(&command_word(), &error.to_string());
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     enable_windows_vt_processing();
+    install_journal_panic_hook();
 
     let handle = std::thread::Builder::new()
         .name("kaji-cli-main".to_string())
@@ -89,7 +121,14 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("Failed to spawn kaji-cli main thread: {}", e))?;
 
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("kaji-cli main thread panicked"))?
+    let Ok(result) = handle.join() else {
+        std::process::exit(101);
+    };
+    if let Err(error) = result {
+        journal_command_error(&error);
+        eprintln!("Error: {error:?}");
+        eprintln!("{REPORT_HINT}");
+        std::process::exit(1);
+    }
+    Ok(())
 }

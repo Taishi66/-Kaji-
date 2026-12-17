@@ -451,6 +451,8 @@ pub enum Action {
     /// n'a plus qu'à interroger le ledger.
     Cost(report::CostView),
     Context,
+    /// `/report` — the event loop writes the diagnostic report of this session.
+    Report,
     Docker(bool),
     Checkpoints,
     /// Parsed `/restore <id>` — carries the checkpoint id, not yet
@@ -877,6 +879,14 @@ pub const COMMANDS: &[Command] = &[
         desc: "ask the model to diagnose kaji; sends it your recent CLI log",
         shortcut: None,
         run: |_| Action::Submit("/doctor".to_string()),
+    },
+    Command {
+        name: "/report",
+        aliases: &[],
+        group: CommandGroup::Settings,
+        desc: "write a redacted diagnostic report to hand over with a bug",
+        shortcut: None,
+        run: |_| Action::Report,
     },
     Command {
         name: "/help",

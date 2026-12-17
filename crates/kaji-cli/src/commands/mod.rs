@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod plugin;
 pub mod recipe;
 pub mod replay;
+pub mod report;
 pub mod review;
 pub mod schedule;
 pub mod session;
