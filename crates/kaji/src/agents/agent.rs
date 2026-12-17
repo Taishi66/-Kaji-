@@ -2007,7 +2007,7 @@ impl Agent {
             } else {
                 tracing::Span::current().record("error.type", "tool_execution_error");
                 if let Some(tool_timer) = tool_timer {
-                    tool_timer.fail("tool_not_available");
+                    tool_timer.fail("internal_error");
                 }
                 (
                     request_id,
@@ -7347,8 +7347,11 @@ echo start >> "$PLUGIN_ROOT/hook.log"
                     let subject = ["tool", "provider"]
                         .iter()
                         .find_map(|key| entry.context.get(*key).and_then(|v| v.as_str()))
-                        .unwrap_or_default()
-                        .to_string();
+                        .unwrap_or_default();
+                    let subject = match entry.context.get("error_class").and_then(|v| v.as_str()) {
+                        Some(class) => format!("{subject} {class}"),
+                        None => subject.to_string(),
+                    };
                     (entry.category.as_str().to_string(), subject)
                 })
                 .collect();
@@ -7398,7 +7401,10 @@ echo start >> "$PLUGIN_ROOT/hook.log"
                     "permission_refusal".to_string(),
                     "blocked__tool".to_string()
                 ),
-                ("tool_failure".to_string(), "missing__tool".to_string()),
+                (
+                    "tool_failure".to_string(),
+                    "missing__tool resource_not_found".to_string(),
+                ),
             ],
             "legacy loop"
         );
