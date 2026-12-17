@@ -36,6 +36,12 @@ impl ProviderStall {
 static BUS: LazyLock<broadcast::Sender<ProviderStall>> = LazyLock::new(|| broadcast::channel(32).0);
 
 fn publish(notice: &StallNotice<'_>) {
+    crate::error_journal::stream_stall(
+        notice.provider,
+        notice.waited,
+        notice.retry,
+        notice.retries,
+    );
     let _ = BUS.send(ProviderStall {
         session_id: crate::session_context::current_session_id(),
         provider: notice.provider.to_string(),
@@ -45,9 +51,14 @@ fn publish(notice: &StallNotice<'_>) {
     });
 }
 
+/// Connects stalled attempts to this bus and to the error journal.
+pub fn install() {
+    kaji_providers::retry::set_stall_observer(publish);
+}
+
 /// Every stalled attempt about to be retried, in this process, from now on.
 pub fn subscribe() -> broadcast::Receiver<ProviderStall> {
-    kaji_providers::retry::set_stall_observer(publish);
+    install();
     BUS.subscribe()
 }
 

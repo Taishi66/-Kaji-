@@ -751,7 +751,7 @@ pub(crate) async fn stream_routed_response(
             record_llm_failure(&record, call_ctx, &enhanced_error).await;
             span.record("error.type", enhanced_error.telemetry_type());
             if let Some(model_call) = model_call.take() {
-                model_call.fail(enhanced_error.telemetry_type());
+                model_call.fail(&enhanced_error);
             }
             // Return a stream that immediately yields the error
             // This allows the error to be caught by existing error handling in agent.rs
@@ -778,7 +778,7 @@ pub(crate) async fn stream_routed_response(
                         record_llm_failure(&record, call_ctx, &error).await;
                         span.record("error.type", error.telemetry_type());
                         if let Some(model_call) = model_call.take() {
-                            model_call.fail(error.telemetry_type());
+                            model_call.fail(&error);
                         }
                         Err(error)?
                     }
@@ -862,7 +862,7 @@ pub(crate) async fn stream_routed_response(
                         record_llm_failure(&record, call_ctx, &error).await;
                         span.record("error.type", error.telemetry_type());
                         if let Some(model_call) = model_call.take() {
-                            model_call.fail(error.telemetry_type());
+                            model_call.fail(&error);
                         }
                         Err(error)?
                     }

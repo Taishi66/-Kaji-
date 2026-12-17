@@ -352,6 +352,7 @@ pub struct ModelCall {
     provider: String,
     request_model: String,
     started: Instant,
+    retries_at_start: u64,
     finished: bool,
 }
 
@@ -362,6 +363,7 @@ impl ModelCall {
             provider: provider.to_string(),
             request_model: request_model.to_string(),
             started: Instant::now(),
+            retries_at_start: crate::error_journal::provider_retries(),
             finished: false,
         }
     }
@@ -394,9 +396,16 @@ impl ModelCall {
         );
     }
 
-    pub fn fail(mut self, error_type: &'static str) {
+    pub fn fail(mut self, error: &kaji_providers::errors::ProviderError) {
         self.finished = true;
-        self.record_error(error_type);
+        crate::error_journal::provider_error(
+            self.agent_loop,
+            &self.provider,
+            &self.request_model,
+            error,
+            crate::error_journal::provider_retries().saturating_sub(self.retries_at_start),
+        );
+        self.record_error(error.telemetry_type());
     }
 
     fn record_error(&self, error_type: &'static str) {
@@ -456,20 +465,32 @@ impl ToolCall {
         }
     }
 
+    /// A call a policy hook refused before it ran.
     pub fn deny(mut self) {
+        crate::error_journal::permission_refusal(Some(self.agent_loop), &self.tool, "hook");
         self.record(ToolOutcome::Denied);
     }
 
-    pub fn fail(mut self) {
+    /// `error_class` names the failure for the error journal.
+    pub fn fail(mut self, error_class: &str) {
+        self.journal_failure(error_class);
         self.record(ToolOutcome::Error);
     }
 
     pub fn finish(self, result: &Result<CallToolResult, ErrorData>) {
-        self.finish_with(result.as_ref().ok());
+        let error_class = match result {
+            Err(error) => Some(mcp_error_class(error)),
+            Ok(_) => None,
+        };
+        self.finish_classified(result.as_ref().ok(), error_class);
     }
 
     /// Records the call as ok when `result` is a result that is not an error.
-    pub fn finish_with(mut self, result: Option<&CallToolResult>) {
+    pub fn finish_with(self, result: Option<&CallToolResult>) {
+        self.finish_classified(result, None);
+    }
+
+    fn finish_classified(mut self, result: Option<&CallToolResult>, error_class: Option<String>) {
         let outcome = if self
             .cancel
             .as_ref()
@@ -482,7 +503,19 @@ impl ToolCall {
                 _ => ToolOutcome::Error,
             }
         };
+        if outcome == ToolOutcome::Error {
+            self.journal_failure(error_class.as_deref().unwrap_or("tool_error"));
+        }
         self.record(outcome);
+    }
+
+    fn journal_failure(&self, error_class: &str) {
+        crate::error_journal::tool_failure(
+            self.agent_loop,
+            &self.tool,
+            error_class,
+            self.started.elapsed(),
+        );
     }
 
     fn record(&mut self, outcome: ToolOutcome) {
@@ -508,6 +541,19 @@ impl Drop for ToolCall {
         if !self.finished {
             self.record(ToolOutcome::Interrupted);
         }
+    }
+}
+
+fn mcp_error_class(error: &ErrorData) -> String {
+    use rmcp::model::ErrorCode;
+    match error.code {
+        ErrorCode::METHOD_NOT_FOUND => "method_not_found".to_string(),
+        ErrorCode::INVALID_PARAMS => "invalid_params".to_string(),
+        ErrorCode::INVALID_REQUEST => "invalid_request".to_string(),
+        ErrorCode::INTERNAL_ERROR => "internal_error".to_string(),
+        ErrorCode::PARSE_ERROR => "parse_error".to_string(),
+        ErrorCode::RESOURCE_NOT_FOUND => "resource_not_found".to_string(),
+        ErrorCode(code) => format!("mcp_error_{code}"),
     }
 }
 
@@ -553,6 +599,7 @@ pub fn record_compaction(agent_loop: AgentLoop, succeeded: bool) {
 }
 
 fn record_provider_retry(provider: &str, error_type: &'static str) {
+    crate::error_journal::note_provider_retry();
     emit(
         &PROVIDER_RETRIES,
         Value::Count(1),
@@ -578,6 +625,7 @@ pub struct SessionLifetime(());
 impl SessionLifetime {
     pub fn open() -> Self {
         kaji_providers::retry::set_retry_observer(record_provider_retry);
+        crate::agents::provider_stall::install();
         emit(&SESSIONS_OPENED, Value::Count(1), Labels::common());
         Self(())
     }

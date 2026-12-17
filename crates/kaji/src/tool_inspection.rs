@@ -252,8 +252,35 @@ impl ToolInspectionManager {
         inspection_results: &[InspectionResult],
     ) -> Option<PermissionCheckResult> {
         self.get_permission_inspector().map(|inspector| {
-            inspector.process_inspection_results(remaining_requests, inspection_results)
+            let result =
+                inspector.process_inspection_results(remaining_requests, inspection_results);
+            journal_refusals(&result.denied, inspection_results);
+            result
         })
+    }
+}
+
+/// Both loops decide permissions here, so a refusal is journaled once and
+/// the same way whatever loop runs the turn.
+fn journal_refusals(denied: &[ToolRequest], inspection_results: &[InspectionResult]) {
+    use crate::agents::platform_extensions::developer::sandbox::inspector::SANDBOX_INSPECTOR;
+    for request in denied {
+        let tool = request
+            .tool_call
+            .as_ref()
+            .map(|call| call.name.to_string())
+            .unwrap_or_default();
+        let refuser = inspection_results
+            .iter()
+            .find(|result| {
+                result.tool_request_id == request.id && result.action == InspectionAction::Deny
+            })
+            .map_or("permission", |result| result.inspector_name.as_str());
+        if refuser == SANDBOX_INSPECTOR {
+            crate::error_journal::sandbox_refusal(None, &tool);
+        } else {
+            crate::error_journal::permission_refusal(None, &tool, refuser);
+        }
     }
 }
 

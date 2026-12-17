@@ -494,6 +494,54 @@ enum JournalStep {
     Next(Box<Option<Result<AgentEvent>>>),
 }
 
+/// The loop `reply_impl` dispatches `user_message` to.
+fn turn_loop(user_message: &Message) -> crate::telemetry_metrics::AgentLoop {
+    if super::state_machine::enabled() || is_bang_command(&agent_visible_message_text(user_message))
+    {
+        crate::telemetry_metrics::AgentLoop::StateMachine
+    } else {
+        crate::telemetry_metrics::AgentLoop::Legacy
+    }
+}
+
+/// Journals a turn that ends cancelled, or whose stream is dropped before
+/// it ends — the envelope of `reply()` sees both for the two loops.
+struct TurnWatch {
+    agent_loop: crate::telemetry_metrics::AgentLoop,
+    session_id: String,
+    cancel: Option<CancellationToken>,
+    ended: bool,
+}
+
+impl TurnWatch {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    fn ended(mut self) {
+        self.ended = true;
+        if self.cancelled() {
+            crate::error_journal::cancelled_turn(self.agent_loop, &self.session_id, "cancelled");
+        }
+    }
+}
+
+impl Drop for TurnWatch {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let reason = if self.cancelled() {
+            "cancelled"
+        } else {
+            "dropped"
+        };
+        crate::error_journal::cancelled_turn(self.agent_loop, &self.session_id, reason);
+    }
+}
+
 /// `payload_json` column for the `turn_end` row of a turn that ended on a
 /// stream error. `kind` is the provider taxonomy when the failure came from
 /// a provider, `"internal"` for everything else (agent/session plumbing).
@@ -1959,7 +2007,7 @@ impl Agent {
             } else {
                 tracing::Span::current().record("error.type", "tool_execution_error");
                 if let Some(tool_timer) = tool_timer {
-                    tool_timer.fail();
+                    tool_timer.fail("tool_not_available");
                 }
                 (
                     request_id,
@@ -2999,9 +3047,20 @@ impl Agent {
         let opening_message_id = user_message.id.clone();
         let opening_message = journal_seq.map(|_| serialize_event_payload(&user_message));
 
+        let agent_loop = turn_loop(&user_message);
+        let turn_cancel = cancel_token.clone();
         let events = self
             .reply_impl(user_message, session_config, cancel_token)
             .await?;
+        let replay = self.is_replay();
+        let events = crate::error_journal::scoped(
+            crate::error_journal::Scope {
+                session_id: Arc::from(session_id.as_str()),
+                agent_loop,
+                replay,
+            },
+            events,
+        );
 
         // This is the single live-event identity boundary. Callers that intentionally stream
         // multiple events for one logical message must assign their shared ID before this point.
@@ -3050,6 +3109,12 @@ impl Agent {
 
         let session_notice = self.session_notice.lock().unwrap().take();
         Ok(Box::pin(async_stream::try_stream! {
+            let mut turn_watch = (!replay).then(|| TurnWatch {
+                agent_loop,
+                session_id: session_id.clone(),
+                cancel: turn_cancel,
+                ended: false,
+            });
             if let Some(notice) = session_notice {
                 yield AgentEvent::Message(notice);
             }
@@ -3137,6 +3202,9 @@ impl Agent {
             }
             if let Some(journal) = journal {
                 journal.close().await;
+            }
+            if let Some(watch) = turn_watch.take() {
+                watch.ended();
             }
             match end {
                 Some(Err(error)) => {
@@ -7226,6 +7294,165 @@ echo start >> "$PLUGIN_ROOT/hook.log"
              KAJI_STATE_MACHINE, since Agent::reply() is the single point where both loops \
              converge before the log wraps the stream"
         );
+        Ok(())
+    }
+
+    /// Asks for a tool that does not exist and for one the user refused for
+    /// good, then answers in text once the results come back.
+    struct FailingToolsProvider {
+        call_count: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::base::Provider for FailingToolsProvider {
+        async fn stream(
+            &self,
+            _model_config: &kaji_providers::model::ModelConfig,
+            _system_prompt: &str,
+            _messages: &[Message],
+            _tools: &[Tool],
+        ) -> Result<MessageStream, ProviderError> {
+            let call = self.call_count.fetch_add(1, Ordering::SeqCst);
+            let message = if call == 0 {
+                Message::assistant()
+                    .with_tool_request(
+                        "call-missing",
+                        Ok(CallToolRequestParams::new("missing__tool")),
+                    )
+                    .with_tool_request(
+                        "call-blocked",
+                        Ok(CallToolRequestParams::new("blocked__tool")),
+                    )
+            } else {
+                Message::assistant().with_text("done")
+            };
+            let usage = ProviderUsage::new("mock-model".to_string(), Usage::default());
+            Ok(stream_from_single_message(message, usage))
+        }
+
+        fn get_name(&self) -> &str {
+            "failing-tools"
+        }
+    }
+
+    fn journaled_failures(session_id: &str) -> Vec<(String, String)> {
+        let mut failures: Vec<(String, String)> =
+            crate::error_journal::read_entries(&crate::error_journal::journal_path())
+                .into_iter()
+                .filter(|entry| entry.session_id.as_deref() == Some(session_id))
+                .map(|entry| {
+                    let subject = ["tool", "provider"]
+                        .iter()
+                        .find_map(|key| entry.context.get(*key).and_then(|v| v.as_str()))
+                        .unwrap_or_default()
+                        .to_string();
+                    (entry.category.as_str().to_string(), subject)
+                })
+                .collect();
+        failures.sort();
+        failures
+    }
+
+    #[tokio::test]
+    async fn both_loops_journal_the_same_failures() -> Result<()> {
+        async fn run_scenario(
+            state_machine: Option<&str>,
+            provider: Arc<dyn crate::providers::base::Provider>,
+        ) -> Result<(Vec<(String, String)>, Vec<String>)> {
+            let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+            let temp_dir = tempfile::tempdir()?;
+            let _journal =
+                crate::error_journal::redirect_for_test(temp_dir.path().join("errors.jsonl"));
+            let hook_manager = crate::hooks::HookManager::from_plugins_for_test(vec![]);
+            let (agent, session_id) =
+                create_test_agent(temp_dir.path().join("data"), hook_manager, provider).await?;
+            agent.config.permission_manager.update_user_permission(
+                "blocked__tool",
+                crate::config::permission::PermissionLevel::NeverAllow,
+            );
+
+            let _ = run_stop_hook_test_turn(&agent, &session_id, "hello").await;
+
+            let loops = crate::error_journal::read_entries(&crate::error_journal::journal_path())
+                .into_iter()
+                .filter(|entry| entry.session_id.as_deref() == Some(session_id.as_str()))
+                .filter_map(|entry| entry.agent_loop)
+                .collect();
+            Ok((journaled_failures(&session_id), loops))
+        }
+
+        let tools = || -> Arc<dyn crate::providers::base::Provider> {
+            Arc::new(FailingToolsProvider {
+                call_count: AtomicUsize::new(0),
+            })
+        };
+        let (legacy, legacy_loops) = run_scenario(None, tools()).await?;
+        let (machine, machine_loops) = run_scenario(Some("1"), tools()).await?;
+        assert_eq!(
+            legacy,
+            vec![
+                (
+                    "permission_refusal".to_string(),
+                    "blocked__tool".to_string()
+                ),
+                ("tool_failure".to_string(), "missing__tool".to_string()),
+            ],
+            "legacy loop"
+        );
+        assert_eq!(machine, legacy, "state machine");
+        assert!(
+            legacy_loops.iter().all(|l| l == "legacy"),
+            "{legacy_loops:?}"
+        );
+        assert!(
+            machine_loops.iter().all(|l| l == "state_machine"),
+            "{machine_loops:?}"
+        );
+
+        let (legacy, _) = run_scenario(None, Arc::new(RateLimitedProvider)).await?;
+        let (machine, _) = run_scenario(Some("1"), Arc::new(RateLimitedProvider)).await?;
+        assert_eq!(
+            legacy,
+            vec![("provider_error".to_string(), "rate-limited".to_string())],
+            "legacy loop"
+        );
+        assert_eq!(machine, legacy, "state machine");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_is_journaled_on_both_loops() -> Result<()> {
+        async fn run_scenario(state_machine: Option<&str>) -> Result<Vec<(String, String)>> {
+            let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+            let temp_dir = tempfile::tempdir()?;
+            let _journal =
+                crate::error_journal::redirect_for_test(temp_dir.path().join("errors.jsonl"));
+            let hook_manager = crate::hooks::HookManager::from_plugins_for_test(vec![]);
+            let provider = Arc::new(CountingTextProvider::new());
+            let (agent, session_id) =
+                create_test_agent(temp_dir.path().join("data"), hook_manager, provider).await?;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let session_config = SessionConfig {
+                id: session_id.clone(),
+                schedule_id: None,
+                max_turns: Some(10),
+                retry_config: None,
+            };
+            let stream = agent
+                .reply(
+                    Message::user().with_text("hello"),
+                    session_config,
+                    Some(cancel),
+                )
+                .await?;
+            let _: Vec<_> = stream.collect().await;
+            Ok(journaled_failures(&session_id))
+        }
+
+        let expected = vec![("cancelled_turn".to_string(), String::new())];
+        assert_eq!(run_scenario(None).await?, expected, "legacy loop");
+        assert_eq!(run_scenario(Some("1")).await?, expected, "state machine");
         Ok(())
     }
 

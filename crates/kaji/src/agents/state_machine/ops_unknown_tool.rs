@@ -50,7 +50,7 @@ impl Operation for UnknownToolOperation {
                     tool_name,
                     None,
                 )
-                .fail();
+                .fail("tool_not_available");
             }
             let (result, unclaimed) = match disposition {
                 ToolDisposition::ParseError(error) => (
