@@ -129,7 +129,12 @@ fn main() -> Result<()> {
     };
     if let Err(error) = result {
         journal_command_error(&error);
-        eprintln!("Error: {error:?}");
+        if error
+            .downcast_ref::<kaji_cli::session::AlreadyShown>()
+            .is_none()
+        {
+            eprintln!("Error: {error:?}");
+        }
         eprintln!("{REPORT_HINT}");
         std::process::exit(1);
     }

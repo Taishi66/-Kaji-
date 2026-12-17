@@ -1719,7 +1719,7 @@ impl CliSession {
         }
 
         if !interactive {
-            headless_response_result(&self.messages)?;
+            headless_response_result(&self.messages, !is_json_mode && !is_stream_json_mode)?;
         }
 
         if is_json_mode {
@@ -2685,11 +2685,28 @@ fn display_log_notification(
     }
 }
 
-fn headless_response_result(messages: &Conversation) -> Result<()> {
+/// A failure the run already printed: `main` exits on it without printing
+/// it a second time.
+#[derive(Debug)]
+pub struct AlreadyShown(pub String);
+
+impl std::fmt::Display for AlreadyShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyShown {}
+
+/// `shown`: the transcript already displayed the error.
+fn headless_response_result(messages: &Conversation, shown: bool) -> Result<()> {
     if let Some(error) = messages
         .last()
         .and_then(|message| message.content.iter().find_map(MessageContent::as_error))
     {
+        if shown {
+            return Err(AlreadyShown(error.message.clone()).into());
+        }
         anyhow::bail!("{}", error.message);
     }
     Ok(())
@@ -3022,10 +3039,27 @@ mod tests {
                 Message::assistant().with_error(kind, "provider failed"),
             ]);
             assert_eq!(
-                headless_response_result(&messages).unwrap_err().to_string(),
+                headless_response_result(&messages, false)
+                    .unwrap_err()
+                    .to_string(),
                 "provider failed"
             );
         }
+    }
+
+    #[test]
+    fn a_final_provider_error_already_on_screen_is_not_printed_again() {
+        use kaji::conversation::message::MessageErrorKind;
+
+        let messages = Conversation::new_unvalidated([
+            Message::user().with_text("say hi"),
+            Message::assistant().with_error(MessageErrorKind::InvalidRequest, "model not found"),
+        ]);
+        let shown = headless_response_result(&messages, true).unwrap_err();
+        assert!(shown.downcast_ref::<AlreadyShown>().is_some());
+        assert_eq!(shown.to_string(), "model not found");
+        let unseen = headless_response_result(&messages, false).unwrap_err();
+        assert!(unseen.downcast_ref::<AlreadyShown>().is_none());
     }
 
     #[test]
@@ -3036,7 +3070,7 @@ mod tests {
             Message::assistant().with_error(MessageErrorKind::Network, "earlier failure"),
             Message::assistant().with_text("checks completed"),
         ]);
-        assert!(headless_response_result(&messages).is_ok());
+        assert!(headless_response_result(&messages, false).is_ok());
     }
 
     #[test]
@@ -3044,7 +3078,7 @@ mod tests {
         let messages = Conversation::new_unvalidated([
             Message::assistant().with_text("Fixed the authentication error.")
         ]);
-        assert!(headless_response_result(&messages).is_ok());
+        assert!(headless_response_result(&messages, false).is_ok());
     }
 
     #[test]
