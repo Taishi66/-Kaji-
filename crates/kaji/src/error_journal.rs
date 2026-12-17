@@ -12,6 +12,7 @@
 //! through [`redact::sanitize`] before they reach the disk.
 
 pub mod redact;
+pub mod report;
 
 use std::fs::OpenOptions;
 use std::io::Write;
