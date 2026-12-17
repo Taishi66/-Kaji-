@@ -425,6 +425,15 @@ fn validate_tui_identifier(identifier: &Option<Identifier>, resume: bool) -> Res
     Ok(())
 }
 
+/// The most recent of `sessions` (listed newest first) that holds a
+/// conversation: opening and quitting kaji leaves nothing worth resuming.
+fn session_to_resume(sessions: &[kaji::session::Session]) -> Option<String> {
+    sessions
+        .iter()
+        .find(|session| session.message_count > 0)
+        .map(|session| session.id.clone())
+}
+
 pub(crate) async fn get_or_create_session_id(
     identifier: Option<Identifier>,
     resume: bool,
@@ -442,9 +451,7 @@ pub(crate) async fn get_or_create_session_id(
             let sessions = session_manager
                 .list_sessions_by_types(&[SessionType::User])
                 .await?;
-            let session_id = sessions
-                .first()
-                .map(|s| s.id.clone())
+            let session_id = session_to_resume(&sessions)
                 .ok_or_else(|| anyhow::anyhow!("No session found to resume"))?;
             return Ok(Some(session_id));
         };
@@ -2783,6 +2790,41 @@ pub async fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resume_skips_sessions_that_never_received_a_message() {
+        use kaji::conversation::message::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionManager::new(dir.path().to_path_buf());
+        let used = sessions
+            .create_session(
+                dir.path().to_path_buf(),
+                "used".to_string(),
+                SessionType::User,
+                KajiMode::Auto,
+            )
+            .await
+            .unwrap();
+        sessions
+            .add_message(&used.id, &Message::user().with_text("hello"))
+            .await
+            .unwrap();
+        sessions
+            .create_session(
+                dir.path().to_path_buf(),
+                "opened and quit".to_string(),
+                SessionType::User,
+                KajiMode::Auto,
+            )
+            .await
+            .unwrap();
+
+        let listed = sessions
+            .list_sessions_by_types(&[SessionType::User])
+            .await
+            .unwrap();
+        assert_eq!(session_to_resume(&listed), Some(used.id));
+    }
 
     #[test]
     fn help_and_version_are_told_apart_from_commands() {
