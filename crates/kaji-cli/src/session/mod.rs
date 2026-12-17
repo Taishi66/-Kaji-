@@ -1508,6 +1508,7 @@ impl CliSession {
         let run_started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
         let mut last_usage: Option<ProviderUsage> = None;
+        let mut run_tokens = RunTokens::default();
 
         use futures::StreamExt;
         loop {
@@ -1658,6 +1659,7 @@ impl CliSession {
                             }
                         }
                         Some(Ok(AgentEvent::Usage(usage))) => {
+                            run_tokens.add(&usage);
                             last_usage = Some(usage);
                         }
                         Some(Ok(AgentEvent::MessageUsage { .. })) => {}
@@ -1764,7 +1766,12 @@ impl CliSession {
         } else {
             println!();
             if self.stats {
-                print_run_stats(run_started, first_token_at, last_usage.as_ref());
+                print_run_stats(
+                    run_started,
+                    first_token_at,
+                    last_usage.as_ref(),
+                    &run_tokens,
+                );
             }
         }
 
@@ -2152,10 +2159,36 @@ fn message_has_text(message: &Message) -> bool {
     )
 }
 
+/// The output tokens of every provider call of one run.
+#[derive(Default)]
+struct RunTokens {
+    output: Option<usize>,
+}
+
+impl RunTokens {
+    fn add(&mut self, usage: &ProviderUsage) {
+        let call = usage
+            .usage
+            .output_tokens
+            .and_then(|tokens| usize::try_from(tokens).ok())
+            .or_else(|| usage.stats.as_ref().and_then(|stats| stats.output_tokens));
+        if let Some(call) = call {
+            self.output = Some(self.output.unwrap_or(0) + call);
+        }
+    }
+
+    fn output(&self) -> Option<usize> {
+        self.output
+    }
+}
+
+/// `usage` is the last provider call's: its rate and timings describe that
+/// call. The output token count is the run's.
 fn print_run_stats(
     run_started: Instant,
     first_token_at: Option<Instant>,
     usage: Option<&ProviderUsage>,
+    run_tokens: &RunTokens,
 ) {
     let elapsed = run_started.elapsed();
     let stats = usage.and_then(|usage| usage.stats.as_ref());
@@ -2211,7 +2244,7 @@ fn print_run_stats(
         Some(rate) => eprintln!("  Tokens/sec: {:.2}", rate),
         None => eprintln!("  Tokens/sec: unavailable"),
     }
-    if let Some(tokens) = output_tokens {
+    if let Some(tokens) = run_tokens.output().or(output_tokens) {
         eprintln!("  Output tokens: {tokens}");
     }
 
@@ -2793,6 +2826,21 @@ fn display_effort(effort: Option<kaji_providers::thinking::ThinkingEffort>) -> S
 mod tests {
     use super::*;
     use kaji::agents::extension::Envs;
+
+    #[test]
+    fn run_output_tokens_add_up_every_provider_call() {
+        let call = |output: i32| {
+            ProviderUsage::new(
+                "model".to_string(),
+                kaji::providers::base::Usage::new(Some(10), Some(output), None),
+            )
+        };
+        let mut tokens = RunTokens::default();
+        tokens.add(&call(5));
+        tokens.add(&call(7));
+        assert_eq!(tokens.output(), Some(12));
+        assert_eq!(RunTokens::default().output(), None);
+    }
 
     /// `/mode` under the team's lock says why and leaves the mode as it is.
     #[tokio::test]
