@@ -186,6 +186,7 @@ impl<S: Stream> Stream for Scoped<S> {
 }
 
 static PROVIDER_RETRIES: AtomicU64 = AtomicU64::new(0);
+static PROVIDER_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Counts one provider retry, process-wide. A model call reads the counter
 /// at its start and at its failure: the difference is its retry count
@@ -262,6 +263,7 @@ pub fn provider_error(
     error: &ProviderError,
     retries: u64,
 ) {
+    PROVIDER_FAILED.store(true, Ordering::Relaxed);
     let kind = error.telemetry_type();
     let status = http_status_of(error);
     let category = if is_stall(error) {
@@ -358,7 +360,13 @@ pub fn config_error(message: &str) {
     record(Category::ConfigError, None, message.to_string(), Map::new());
 }
 
+/// A command that failed after a provider error is explained by that entry;
+/// its own message would repeat the provider's answer, which may quote the
+/// request.
 pub fn command_error(command: &str, message: &str) {
+    if PROVIDER_FAILED.load(Ordering::Relaxed) {
+        return;
+    }
     record(
         Category::CommandError,
         None,

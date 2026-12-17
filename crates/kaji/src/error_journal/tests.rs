@@ -192,3 +192,40 @@ fn the_journal_rotates_and_both_files_are_read_back() {
     append(&rotated_path(&journal), &entry).unwrap();
     assert_eq!(read_entries(&journal).len(), 2);
 }
+
+#[test]
+fn a_panic_is_journaled_with_its_location_and_without_the_value_it_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("errors.jsonl");
+    let _journal = redirect_for_test(journal.clone());
+    let me = std::thread::current().id();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == me {
+            panic(info);
+        }
+    }));
+    let _ = std::panic::catch_unwind(|| {
+        std::panic::panic_any(format!(
+            "slicing failed inside `SECRET-pelican-90 text` at /home/jdoe/notes.md"
+        ))
+    });
+    std::panic::set_hook(previous);
+
+    let entries = read_entries(&journal);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let entry = &entries[0];
+    assert_eq!(entry.category, Category::Panic);
+    assert!(
+        entry.message.contains("slicing failed"),
+        "{}",
+        entry.message
+    );
+    let line = std::fs::read_to_string(&journal).unwrap();
+    assert!(!line.contains("pelican"), "{line}");
+    assert!(!line.contains("/home/jdoe"), "{line}");
+    assert!(entry.context["location"]
+        .as_str()
+        .is_some_and(|location| location.contains("tests.rs")));
+    assert!(entry.context.contains_key("backtrace"));
+}
