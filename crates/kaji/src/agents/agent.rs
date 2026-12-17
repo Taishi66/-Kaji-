@@ -6559,6 +6559,9 @@ echo start >> "$PLUGIN_ROOT/hook.log"
     async fn skipped_user_message_does_not_enter_empty_response_retry_loop() -> Result<()> {
         use rmcp::model::{Annotations, Role, TextContent};
 
+        // Legacy only: under KAJI_STATE_MACHINE=1 the skipped message is
+        // persisted agent-visible, a divergence this test does not cover.
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", None::<&str>)]);
         let env = SessionStartHookTestEnv::new()?;
         let provider = Arc::new(CountingTextProvider::new());
         let hook_manager = env.hook_manager();
