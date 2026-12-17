@@ -3060,6 +3060,7 @@ impl Agent {
 
         let agent_loop = turn_loop(&user_message);
         let turn_cancel = cancel_token.clone();
+        let turn_end_cancel = cancel_token.clone();
         let events = self
             .reply_impl(user_message, session_config, cancel_token)
             .await?;
@@ -3247,8 +3248,16 @@ impl Agent {
                     // stream (crash/kill/cancel) skips this — that absence is exactly
                     // the "turn interrupted" signal `last_turn_is_interrupted` detects.
                     if let Some(turn_seq) = journal_seq {
+                        let payload = if turn_end_cancel
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            r#"{"outcome":"cancelled"}"#
+                        } else {
+                            "{}"
+                        };
                         if let Err(error) = session_manager
-                            .append_event(&session_id, turn_seq, "turn_end", "{}")
+                            .append_event(&session_id, turn_seq, "turn_end", payload)
                             .await
                         {
                             warn!(?error, "event log append failed for turn_end");

@@ -382,3 +382,32 @@ fn a_window_reads_like_24h() {
     assert!(parse_window("h").is_err());
     assert!(parse_window("3y").is_err());
 }
+
+#[test]
+fn a_cancelled_turn_counts_as_interrupted_and_its_cut_tool_call_is_not_a_failure() {
+    let request =
+        Message::assistant().with_tool_request("call-1", Ok(CallToolRequestParams::new("shell")));
+    let response = Message::user().with_tool_response(
+        "call-1",
+        Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            "partial output\n\n{}",
+            crate::agents::INTERRUPTED_RESPONSE
+        ))])),
+    );
+    let events = vec![
+        event(1, 1_000, "turn_start", json!({})),
+        event(1, 1_100, "llm_request", json!({})),
+        message_event(1, &request),
+        message_event(1, &response),
+        event(1, 2_000, "turn_end", json!({ "outcome": "cancelled" })),
+    ];
+
+    let measures = measure_events(&events);
+
+    assert_eq!(measures.turns, 1);
+    assert_eq!(measures.turns_interrupted, 1);
+    assert_eq!(measures.turns_failed, 0);
+    assert_eq!(measures.turn_detail[0].outcome, "interrupted");
+    assert_eq!(measures.tool_calls, 1);
+    assert_eq!(measures.tool_failures, 0);
+}

@@ -359,6 +359,61 @@ async fn live_confirmations_cancel_waiting_in_both_engines() -> Result<()> {
     Ok(())
 }
 
+/// A turn the user cancels ends its log with a `turn_end` that says so: the
+/// report counts it as interrupted, not as a turn that went well.
+#[tokio::test]
+async fn a_cancelled_turn_is_logged_as_cancelled_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let (agent, api, session_id, _root, _calculator) = live_approval_agent().await?;
+        api.on("wait for decision")
+            .calls([("pending", ADD, value(1))]);
+        api.on_system("You are the memory curator").reply("[]");
+        let cancel = CancellationToken::new();
+        let config = SessionConfig {
+            id: session_id.clone(),
+            schedule_id: None,
+            max_turns: Some(2),
+            retry_config: None,
+        };
+        let mut stream = agent
+            .reply(
+                Message::user().with_text("wait for decision"),
+                config,
+                Some(cancel.clone()),
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(10), next_confirmation(&mut stream)).await??;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                event?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        drop(stream);
+
+        let events = agent
+            .config
+            .session_manager
+            .events_for_session(&session_id)
+            .await?;
+        let end = events
+            .iter()
+            .rfind(|event| event.kind == "turn_end")
+            .unwrap_or_else(|| panic!("engine={state_machine:?}: no turn_end"));
+        let payload: serde_json::Value = serde_json::from_str(&end.payload_json)?;
+        assert_eq!(
+            payload["outcome"], "cancelled",
+            "engine={state_machine:?}: {payload}"
+        );
+        let measures = crate::error_journal::report::measure_events(&events);
+        assert_eq!(measures.turns_interrupted, 1, "engine={state_machine:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn live_confirmations_drop_waiting_stream_in_both_engines() -> Result<()> {
     for state_machine in [None, Some("1")] {

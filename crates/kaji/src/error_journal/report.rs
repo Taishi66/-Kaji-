@@ -270,6 +270,15 @@ fn error_summary(entries: &[Entry], scope: String) -> ErrorSummary {
     }
 }
 
+/// A call cut short by a cancelled turn did not fail.
+fn was_interrupted(result: &rmcp::model::CallToolResult) -> bool {
+    result.content.iter().any(|content| {
+        content
+            .as_text()
+            .is_some_and(|text| text.text.ends_with(crate::agents::INTERRUPTED_RESPONSE))
+    })
+}
+
 fn payload(event: &SessionEvent) -> Value {
     serde_json::from_str(&event.payload_json).unwrap_or(Value::Null)
 }
@@ -299,8 +308,12 @@ pub fn measure_events(events: &[SessionEvent]) -> SessionMeasures {
                 turn.wall_ms = starts
                     .get(&event.turn_seq)
                     .map(|start| event.ts_ms.saturating_sub(*start));
-                turn.outcome = match payload(event).get("kind").and_then(Value::as_str) {
+                let payload = payload(event);
+                turn.outcome = match payload.get("kind").and_then(Value::as_str) {
                     Some(kind) => format!("error ({})", tool_label(kind)),
+                    None if payload.get("outcome").and_then(Value::as_str) == Some("cancelled") => {
+                        "interrupted".to_string()
+                    }
                     None => "ok".to_string(),
                 };
             }
@@ -344,7 +357,9 @@ pub fn measure_events(events: &[SessionEvent]) -> SessionMeasures {
                         MessageContent::ToolResponse(response) => {
                             let failed = match &response.tool_result {
                                 Err(_) => true,
-                                Ok(result) => result.is_error == Some(true),
+                                Ok(result) => {
+                                    result.is_error == Some(true) && !was_interrupted(result)
+                                }
                             };
                             if failed {
                                 let name = tool_of_call
