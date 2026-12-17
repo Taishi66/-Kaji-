@@ -288,6 +288,46 @@ pub fn get_tool_owner(tool: &Tool) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Whether a call naming `tool_name` reaches one of the `offered` tools the
+/// way dispatch resolves it: by its exact name, through an extension prefix
+/// of an offered tool, or once a mangled name is recovered.
+pub fn names_an_offered_tool(tool_name: &str, offered: &[&str]) -> bool {
+    offered.contains(&tool_name)
+        || offered.contains(&canonical_tool_name(tool_name).as_str())
+        || tool_name.split_once("__").is_some_and(|(prefix, _)| {
+            let owner = name_to_key(prefix);
+            offered.iter().any(|name| {
+                name.split_once("__")
+                    .is_some_and(|(offered_prefix, _)| name_to_key(offered_prefix) == owner)
+            })
+        })
+        || recover_mangled_tool_name(tool_name, offered.iter().copied()).is_some()
+}
+
+/// How the error journal classifies a call of a tool that is not available.
+pub const UNKNOWN_TOOL_ERROR_CLASS: &str = "unknown_tool";
+
+/// What the model is told when it calls a tool that is not available.
+pub fn unknown_tool_error(tool_name: &str, available: &[&str]) -> ErrorData {
+    ErrorData::new(
+        ErrorCode::RESOURCE_NOT_FOUND,
+        format!(
+            "Tool '{}' not found. Available tools: [{}]",
+            tool_name,
+            available.join(", ")
+        ),
+        None,
+    )
+}
+
+/// Whether `text` is either engine's answer to a call of a tool that is not
+/// available.
+pub fn is_unknown_tool_answer(text: &str) -> bool {
+    text.starts_with("Tool '")
+        && (text.contains("' not found. Available tools: [")
+            || text.ends_with("' is not available."))
+}
+
 fn recover_mangled_tool_name<'a>(
     emitted: &str,
     tool_names: impl Iterator<Item = &'a str>,
@@ -1962,20 +2002,8 @@ impl ExtensionManager {
             break;
         }
 
-        let available = tools
-            .iter()
-            .map(|t| t.name.as_ref())
-            .collect::<Vec<&str>>()
-            .join(", ");
-
-        Err(ErrorData::new(
-            ErrorCode::RESOURCE_NOT_FOUND,
-            format!(
-                "Tool '{}' not found. Available tools: [{}]",
-                tool_name, available
-            ),
-            None,
-        ))
+        let available = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<&str>>();
+        Err(unknown_tool_error(tool_name, &available))
     }
 
     pub async fn dispatch_tool_call(

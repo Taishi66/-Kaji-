@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::agent_reply::live_approval_agent;
@@ -146,5 +147,59 @@ async fn a_never_allow_rule_is_told_as_a_policy_block_in_both_engines() -> Resul
         answers[0], answers[1],
         "both engines tell the model the same"
     );
+    Ok(())
+}
+
+/// A call to a tool nobody offers is answered "not found" before any
+/// approval is asked, so no grant can ever be saved for it.
+#[tokio::test]
+async fn an_unknown_tool_is_rejected_before_approval_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let journal_dir = tempfile::tempdir()?;
+        let _journal =
+            crate::error_journal::redirect_for_test(journal_dir.path().join("errors.jsonl"));
+        let (agent, api, session_id, _root, _calculator) = live_approval_agent().await?;
+        api.on("read the file")
+            .unadvertised_call("read", json!({"path": "notes.txt"}));
+        api.on("Tool 'read' not found").reply("no such tool");
+        api.on("Tool 'read' is not available").reply("no such tool");
+        api.on_system("You are the memory curator").reply("[]");
+
+        let turn = run_turn(&agent, &session_id, "read the file").await?;
+
+        let engine = format!("engine={state_machine:?}");
+        assert!(
+            !turn.asked_approval,
+            "{engine}: approval asked for an unknown tool"
+        );
+        let [answer] = turn.tool_responses.as_slice() else {
+            panic!("{engine}: {:?}", turn.tool_responses);
+        };
+        // Each engine keeps the answer it already gave an unknown tool.
+        if state_machine.is_none() {
+            assert!(
+                answer.starts_with("Tool 'read' not found. Available tools: ["),
+                "{engine}: {answer}"
+            );
+            assert!(answer.contains(ADD), "{engine}: {answer}");
+        } else {
+            assert_eq!(answer, "Tool 'read' is not available.", "{engine}");
+        }
+        let failure = turn
+            .journal
+            .iter()
+            .find(|entry| entry.category == Category::ToolFailure)
+            .unwrap_or_else(|| panic!("{engine}: {:?}", turn.journal));
+        assert_eq!(
+            context(failure, "error_class"),
+            Some("unknown_tool"),
+            "{engine}"
+        );
+        assert!(
+            agent.config.permission_manager.get_user_grants().is_empty(),
+            "{engine}"
+        );
+    }
     Ok(())
 }

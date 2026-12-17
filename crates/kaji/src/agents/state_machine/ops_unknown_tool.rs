@@ -50,7 +50,7 @@ impl Operation for UnknownToolOperation {
                     tool_name,
                     None,
                 )
-                .fail("resource_not_found");
+                .fail(crate::agents::extension_manager::UNKNOWN_TOOL_ERROR_CLASS);
             }
             let (result, unclaimed) = match disposition {
                 ToolDisposition::ParseError(error) => (

@@ -21,7 +21,8 @@ use super::tool_execution::{
 use crate::action_required_manager::ElicitationOutcome;
 use crate::agents::extension::{ExtensionConfig, ExtensionResult, ToolInfo};
 use crate::agents::extension_manager::{
-    get_parameter_names, ExtensionManager, ExtensionManagerCapabilities,
+    get_parameter_names, names_an_offered_tool, unknown_tool_error, ExtensionManager,
+    ExtensionManagerCapabilities, UNKNOWN_TOOL_ERROR_CLASS,
 };
 use crate::agents::final_output_tool::{FINAL_OUTPUT_CONTINUATION_MESSAGE, FINAL_OUTPUT_TOOL_NAME};
 use crate::agents::platform_extensions::developer::sandbox::inspector::{
@@ -2609,6 +2610,7 @@ impl Agent {
             ),
             Arc::new(
                 ToolApprovalOperation::new(&self.current_kaji_mode, &self.tool_inspection_manager)
+                    .with_extension_manager(self.extension_manager.clone())
                     .with_confirmation_router(&self.tool_confirmation_router)
                     .with_turn_recorder(self.turn_recorder())
                     .with_replay_source(self.replay_source()),
@@ -4089,6 +4091,37 @@ impl Agent {
                                         }
                                     }
                                 } else {
+                                    // A tool the model was not offered is answered before any
+                                    // inspector runs: nobody is asked to approve it, and no
+                                    // grant can be saved for it.
+                                    let offered: Vec<&str> = tools
+                                        .iter()
+                                        .chain(toolshim_tools.iter())
+                                        .map(|tool| tool.name.as_ref())
+                                        .collect();
+                                    let (unknown_requests, remaining_requests): (Vec<ToolRequest>, Vec<ToolRequest>) =
+                                        remaining_requests.iter().cloned().partition(|request| {
+                                            request.tool_call.as_ref().is_ok_and(|call| {
+                                                !names_an_offered_tool(&call.name, &offered)
+                                            })
+                                        });
+                                    for request in &unknown_requests {
+                                        let Ok(call) = &request.tool_call else { continue };
+                                        crate::telemetry_metrics::ToolCall::start(
+                                            crate::telemetry_metrics::AgentLoop::Legacy,
+                                            &call.name,
+                                            None,
+                                        )
+                                        .fail(UNKNOWN_TOOL_ERROR_CLASS);
+                                        if let Some(response) = request_to_response_map.get_mut(&request.id) {
+                                            response.add_tool_response_with_metadata(
+                                                request.id.clone(),
+                                                Err(unknown_tool_error(&call.name, &offered)),
+                                                request.metadata.as_ref(),
+                                            );
+                                        }
+                                    }
+
                                     // Run all tool inspectors
                                     let inspection_results = self.tool_inspection_manager
                                         .inspect_tools_for_turn(
@@ -7381,6 +7414,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
             let hook_manager = crate::hooks::HookManager::from_plugins_for_test(vec![]);
             let (agent, session_id) =
                 create_test_agent(temp_dir.path().join("data"), hook_manager, provider).await?;
+            crate::agents::offered_tools_fixture::offer_tools(&agent, "blocked", &["tool"]).await;
             agent.config.permission_manager.update_user_permission(
                 "blocked__tool",
                 crate::config::permission::PermissionLevel::NeverAllow,
@@ -7412,7 +7446,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
                 ),
                 (
                     "tool_failure".to_string(),
-                    "missing__tool resource_not_found".to_string(),
+                    "missing__tool unknown_tool".to_string(),
                 ),
             ],
             "legacy loop"

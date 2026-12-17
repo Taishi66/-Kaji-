@@ -132,10 +132,10 @@ impl TestPipeline {
                 tool_call_cutoff,
                 true,
             )),
-            Arc::new(ToolApprovalOperation::new(
-                &self.kaji_mode,
-                &self.tool_inspection_manager,
-            )),
+            Arc::new(
+                ToolApprovalOperation::new(&self.kaji_mode, &self.tool_inspection_manager)
+                    .with_extension_manager(self.extension_manager.clone()),
+            ),
             Arc::new(DoctorOperation),
             Arc::new(ProjectOperation),
             Arc::new(SkillOperation),

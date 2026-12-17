@@ -6,11 +6,15 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use rmcp::model::JsonObject;
 
+use crate::agents::extension_manager::ExtensionManager;
+use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
 use crate::agents::platform_extensions::developer::sandbox::inspector::sandbox_refusal_of;
 use crate::agents::state_machine::operation::{
     applied, messages_since_kickoff, not_applicable, Emitter, Operation, OperationResult,
     StateEffect,
 };
+use crate::agents::state_machine::ops_skills::LOAD_SKILL_TOOL_NAME;
+use crate::agents::state_machine::ops_toolcalling::executable_tool_names;
 use crate::agents::tool_confirmation_router::ToolConfirmationRouter;
 use crate::config::KajiMode;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent, ToolRequest};
@@ -39,6 +43,7 @@ pub struct ToolApprovalOperation<'a> {
     replay_source: Option<crate::replay::source::ReplaySource>,
     turn_recorder: Option<std::sync::Arc<crate::replay::record::TurnRecorder>>,
     confirmation_router: Option<&'a ToolConfirmationRouter>,
+    extension_manager: Option<std::sync::Arc<ExtensionManager>>,
 }
 
 impl<'a> ToolApprovalOperation<'a> {
@@ -52,7 +57,46 @@ impl<'a> ToolApprovalOperation<'a> {
             replay_source: None,
             turn_recorder: None,
             confirmation_router: None,
+            extension_manager: None,
         }
+    }
+
+    /// Lets the operation tell which requests name a tool that no operation
+    /// runs: those are left to [`super::UnknownToolOperation`], never put
+    /// to the user for approval.
+    pub fn with_extension_manager(
+        mut self,
+        extension_manager: std::sync::Arc<ExtensionManager>,
+    ) -> Self {
+        self.extension_manager = Some(extension_manager);
+        self
+    }
+
+    async fn requests_for_known_tools(
+        &self,
+        session: &Session,
+        requests: Vec<ToolRequest>,
+    ) -> Vec<ToolRequest> {
+        let Some(extension_manager) = &self.extension_manager else {
+            return requests;
+        };
+        if requests.is_empty() {
+            return requests;
+        }
+        let executable =
+            executable_tool_names(extension_manager, self.replay_source.as_ref(), &session.id)
+                .await;
+        requests
+            .into_iter()
+            .filter(|request| {
+                request.tool_call.as_ref().is_ok_and(|call| {
+                    let name = call.name.as_ref();
+                    executable.contains(name)
+                        || name == LOAD_SKILL_TOOL_NAME
+                        || name == FINAL_OUTPUT_TOOL_NAME
+                })
+            })
+            .collect()
     }
 
     /// Standalone machines consume persisted responses; live Agent clients
@@ -125,7 +169,9 @@ impl Operation for ToolApprovalOperation<'_> {
 
         let record_decisions = self.replay_source.is_none();
         let mut allowed = 0;
-        let pending_requests = state.pending_requests();
+        let pending_requests = self
+            .requests_for_known_tools(session, state.pending_requests())
+            .await;
         if !pending_requests.is_empty() {
             let inspection_results = self
                 .tool_inspection_manager

@@ -9,6 +9,8 @@ pub mod extension_manager;
 pub mod final_output_tool;
 mod gen_ai_telemetry;
 mod large_response_handler;
+#[cfg(test)]
+pub(crate) mod offered_tools_fixture;
 pub mod live_turn;
 pub mod mcp_client;
 pub mod moim;

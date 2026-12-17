@@ -440,6 +440,7 @@ mod tests {
             .await
             .unwrap();
 
+        crate::agents::offered_tools_fixture::offer_tools(&agent, "developer", &["shell"]).await;
         let tool_call =
             CallToolRequestParams::new("shell").with_arguments(object!({ "command": command }));
         let provider = Arc::new(ScriptedProvider::new(vec![

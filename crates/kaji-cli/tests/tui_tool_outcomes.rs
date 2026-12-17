@@ -289,3 +289,28 @@ fn a_call_blocked_by_a_permission_rule_names_the_rule_not_a_denial() {
     let line = forge_line_after(blocked());
     assert!(line.contains("blocked by a permission rule"), "{line}");
 }
+
+#[test]
+fn a_call_to_a_tool_that_does_not_exist_says_unknown_tool() {
+    let legacy = kaji::agents::extension_manager::unknown_tool_error("shell", &["calculator__add"]);
+    let mut app = App::new(None);
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("shell"))),
+    ));
+    app.apply_agent_event(&AgentEvent::Message(
+        Message::user().with_tool_response("t1", Err(legacy)),
+    ));
+    let line = app
+        .chat
+        .iter()
+        .map(|line| line.text.clone())
+        .find(|text| text.contains("shell"))
+        .unwrap();
+    assert!(line.contains("unknown tool"), "{line}");
+
+    let machine = CallToolResult::error(vec![ContentBlock::text("Tool 'shell' is not available.")]);
+    let line = line_after(machine.clone());
+    assert!(line.contains("unknown tool"), "{line}");
+    let line = forge_line_after(machine);
+    assert!(line.contains("unknown tool"), "{line}");
+}

@@ -7,6 +7,7 @@ use crate::tui::report;
 use crate::tui::theme::SpanRole;
 use crate::tui::ui::sanitize_for_display;
 use crate::tui::{diff, forge, gitstatus, missioncontrol, procs, theme};
+use kaji::agents::extension_manager::is_unknown_tool_answer;
 use kaji::agents::platform_extensions::developer::sandbox::{
     CANNOT_START as SANDBOX_CANNOT_START, REFUSAL_PREFIX as SANDBOX_REFUSAL,
 };
@@ -5275,6 +5276,7 @@ impl App {
                                 ToolOutcome::Blocked(headline) => {
                                     format!("✗ {name} · not run: {headline}")
                                 }
+                                ToolOutcome::Unknown => format!("✗ {name} · unknown tool"),
                             };
                             self.chat[idx].tool = None;
                         }
@@ -5446,6 +5448,8 @@ enum ToolOutcome {
     Interrupted,
     /// Refused by a permission rule; carries the line naming the rule.
     Blocked(String),
+    /// Names a tool the model was not offered.
+    Unknown,
 }
 
 fn refused_marker(cannot_start: bool) -> String {
@@ -5469,6 +5473,7 @@ impl ToolOutcome {
     fn of(result: &Result<CallToolResult, rmcp::model::ErrorData>) -> Self {
         let result = match result {
             Ok(result) => result,
+            Err(error) if is_unknown_tool_answer(&error.message) => return Self::Unknown,
             Err(error) => return refusal_of(&error.message).unwrap_or(Self::Failed),
         };
         if result.is_error != Some(true) {
@@ -5477,6 +5482,8 @@ impl ToolOutcome {
         let texts = || result.content.iter().filter_map(|c| c.as_text());
         if texts().any(|text| text.text.starts_with(DECLINED_RESPONSE)) {
             Self::Denied
+        } else if texts().any(|text| is_unknown_tool_answer(&text.text)) {
+            Self::Unknown
         } else if let Some(headline) = texts().find_map(|text| policy_refusal_headline(&text.text))
         {
             Self::Blocked(headline.to_string())
@@ -5548,6 +5555,7 @@ pub fn forge_thread(id: &str, conversation: &Conversation, tokens: i64) -> Forge
                         ToolOutcome::Blocked(_) => {
                             format!("✗ {name} (blocked by a permission rule)")
                         }
+                        ToolOutcome::Unknown => format!("✗ {name} (unknown tool)"),
                     };
                 }
                 _ => {}

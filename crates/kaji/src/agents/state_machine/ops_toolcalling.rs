@@ -599,6 +599,31 @@ impl<'a> ToolExecutionOperation<'a> {
     }
 }
 
+/// The tools this operation executes. Un tour rejoué n'a aucune extension
+/// chargée : les outils que le modèle pouvait appeler viennent du manifeste
+/// du journal, sans quoi tout appel enregistré passerait pour un outil
+/// inconnu.
+pub(super) async fn executable_tool_names(
+    extension_manager: &ExtensionManager,
+    replay_source: Option<&ReplaySource>,
+    session_id: &str,
+) -> HashSet<String> {
+    match replay_source.and_then(ReplaySource::tool_manifest) {
+        Some(manifest) => manifest
+            .tools
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect(),
+        None => extension_manager
+            .get_prefixed_tools_excluding(session_id, crate::skills::EXTENSION_NAME)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect(),
+    }
+}
+
 pub(super) fn pending_tool_requests(messages: &[Message]) -> Vec<(ToolRequest, ToolDisposition)> {
     let mut answered = HashSet::new();
     let mut approval_requests = HashSet::new();
@@ -792,28 +817,12 @@ impl Operation for ToolExecutionOperation<'_> {
             return not_applicable();
         }
 
-        // Un tour rejoué n'a aucune extension chargée : les outils que le
-        // modèle pouvait appeler viennent du manifeste du journal, sans quoi
-        // tout appel enregistré passerait pour un outil inconnu.
-        let known_tools: HashSet<_> = match self
-            .replay_source
-            .as_ref()
-            .and_then(ReplaySource::tool_manifest)
-        {
-            Some(manifest) => manifest
-                .tools
-                .into_iter()
-                .map(|tool| tool.name.to_string())
-                .collect(),
-            None => self
-                .extension_manager
-                .get_prefixed_tools_excluding(&session.id, crate::skills::EXTENSION_NAME)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|tool| tool.name.to_string())
-                .collect(),
-        };
+        let known_tools = executable_tool_names(
+            &self.extension_manager,
+            self.replay_source.as_ref(),
+            &session.id,
+        )
+        .await;
         pending.retain(|(request, _)| {
             request
                 .tool_call
