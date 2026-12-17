@@ -329,6 +329,26 @@ impl Agent {
         Ok(Some(user_only_assistant_text(text)))
     }
 
+    /// Whether the cascade a run asked for is on, and where its calls go.
+    pub async fn cascade_notice(&self, session_id: &str) -> Option<String> {
+        let provider = self.provider().await.ok()?;
+        let model_config = self.model_config_for_session(session_id).await.ok()?;
+        let session = self
+            .config
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .ok()?;
+        crate::agents::cascade::session_notice(
+            provider.as_ref(),
+            &model_config,
+            &session,
+            &self.cascade_switch,
+            self.config.model_lock.as_ref(),
+        )
+        .await
+    }
+
     async fn handle_status_command(&self, session_id: &str) -> Result<Option<Message>> {
         let provider = self.provider().await?;
         let model_config = self.model_config_for_session(session_id).await?;

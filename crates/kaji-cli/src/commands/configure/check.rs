@@ -141,7 +141,15 @@ pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
     let mut items = vec![team_item(config), mode_item(config)];
     items.extend(side_model_item(config));
     let (provider_items, listed) = provider_items(config, options).await;
-    items.extend(cascade_item(config, listed.as_deref()));
+    let provider_fast_model = match config.get_kaji_provider() {
+        Ok(provider) => kaji::model_config::provider_default_fast_model(&provider).await,
+        Err(_) => None,
+    };
+    items.extend(cascade_item(
+        config,
+        listed.as_deref(),
+        provider_fast_model.as_deref(),
+    ));
     items.extend(provider_items);
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
@@ -222,7 +230,13 @@ pub fn side_model_item(config: &Config) -> Option<CheckItem> {
 /// that keeps it off (extended reasoning, a fast model that is the session's
 /// model) and a fast model the provider does not list, when the provider was
 /// asked for its list.
-pub fn cascade_item(config: &Config, listed: Option<&[String]>) -> Option<CheckItem> {
+/// `provider_fast_model` is the provider's own fast model, the last fallback
+/// of the cascade's fast tier.
+pub fn cascade_item(
+    config: &Config,
+    listed: Option<&[String]>,
+    provider_fast_model: Option<&str>,
+) -> Option<CheckItem> {
     use kaji::agents::cascade::{configured_setting, reasoning_problem, CascadeSetting};
     config
         .get_param::<Value>("KAJI_CASCADE")
@@ -244,7 +258,19 @@ pub fn cascade_item(config: &Config, listed: Option<&[String]>) -> Option<CheckI
     let fast = ["KAJI_CASCADE_FAST_MODEL", "KAJI_FAST_MODEL"]
         .iter()
         .find_map(|key| config.get_param::<String>(key).ok())
-        .filter(|fast| !fast.trim().is_empty());
+        .filter(|fast| !fast.trim().is_empty())
+        .or_else(|| provider_fast_model.map(str::to_string));
+    if setting == CascadeSetting::Auto && fast.is_none() && !config.is_locked(&["KAJI_MODEL"]) {
+        return Some(
+            CheckItem::new(
+                "cascade",
+                "Model cascade",
+                Status::Warn,
+                "KAJI_CASCADE is auto, but there is no fast model: the cascade stays off",
+            )
+            .fix("kaji configure set KAJI_CASCADE_FAST_MODEL <a smaller model of your provider>"),
+        );
+    }
     if let (CascadeSetting::Auto, Some(fast)) = (setting, fast) {
         if config.get_kaji_model().ok().as_deref() == Some(fast.as_str()) {
             return Some(

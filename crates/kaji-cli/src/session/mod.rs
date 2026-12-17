@@ -1388,6 +1388,9 @@ impl CliSession {
 
     /// Process a single message and exit
     pub async fn headless(&mut self, prompt: String) -> Result<()> {
+        if let Some(notice) = self.agent.cascade_notice(&self.session_id).await {
+            eprintln!("{}", console::style(format!("cascade: {notice}")).yellow());
+        }
         let message = Message::user().with_text(&prompt);
         let result = self
             .process_message(message, CancellationToken::default(), false)

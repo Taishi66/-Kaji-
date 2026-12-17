@@ -94,7 +94,8 @@ fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
     .unwrap();
     {
         let _env = env_lock::lock_env([("KAJI_CASCADE", Some("on"))]);
-        let item = cascade_item(&config, None).expect("a cascade line once KAJI_CASCADE is set");
+        let item =
+            cascade_item(&config, None, None).expect("a cascade line once KAJI_CASCADE is set");
         assert_eq!(item.status, Status::Warn);
         assert_eq!(
             item.detail,
@@ -107,10 +108,15 @@ fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
     }
     {
         let _env = env_lock::lock_env([("KAJI_CASCADE", None::<&str>)]);
-        assert!(cascade_item(&config, None).is_none());
+        assert!(cascade_item(&config, None, None).is_none());
     }
-    let _env = env_lock::lock_env([("KAJI_CASCADE", Some("auto"))]);
-    let item = cascade_item(&config, None).unwrap();
+    let _env = env_lock::lock_env([
+        ("KAJI_CASCADE", Some("auto")),
+        ("KAJI_CASCADE_FAST_MODEL", Some("small")),
+        ("KAJI_FAST_MODEL", None),
+        ("KAJI_MODEL", Some("large")),
+    ]);
+    let item = cascade_item(&config, None, None).unwrap();
     assert_eq!((item.status, item.detail.as_str()), (Status::Ok, "auto"));
 }
 
@@ -124,20 +130,42 @@ fn what_keeps_the_cascade_off_is_flagged() {
         dir.path().join("secrets.yaml"),
     )
     .unwrap();
+    let flagged_with =
+        |more: &[(&str, Option<&str>)], listed: Option<&[String]>, provider_fast: Option<&str>| {
+            let mut variables = vec![
+                ("KAJI_CASCADE", Some("auto")),
+                ("KAJI_THINKING_EFFORT", None),
+                ("KAJI_CASCADE_FAST_MODEL", Some("small")),
+                ("KAJI_FAST_MODEL", None),
+                ("KAJI_MODEL", Some("large")),
+            ];
+            variables.retain(|(name, _)| more.iter().all(|(other, _)| other != name));
+            variables.extend_from_slice(more);
+            let _env = env_lock::lock_env(variables);
+            let item = cascade_item(&config, listed, provider_fast).unwrap();
+            (item.status, item.detail, item.fix)
+        };
     let flagged = |more: &[(&str, Option<&str>)], listed: Option<&[String]>| {
-        let mut variables = vec![
-            ("KAJI_CASCADE", Some("auto")),
-            ("KAJI_THINKING_EFFORT", None),
-            ("KAJI_CASCADE_FAST_MODEL", Some("small")),
-            ("KAJI_FAST_MODEL", None),
-            ("KAJI_MODEL", Some("large")),
-        ];
-        variables.retain(|(name, _)| more.iter().all(|(other, _)| other != name));
-        variables.extend_from_slice(more);
-        let _env = env_lock::lock_env(variables);
-        let item = cascade_item(&config, listed).unwrap();
-        (item.status, item.detail)
+        let (status, detail, _) = flagged_with(more, listed, None);
+        (status, detail)
     };
+    let no_fast_model = [("KAJI_CASCADE_FAST_MODEL", None), ("KAJI_FAST_MODEL", None)];
+    assert_eq!(
+        flagged_with(&no_fast_model, None, None),
+        (
+            Status::Warn,
+            "KAJI_CASCADE is auto, but there is no fast model: the cascade stays off".to_string(),
+            Some(
+                "kaji configure set KAJI_CASCADE_FAST_MODEL <a smaller model of your provider>"
+                    .to_string()
+            )
+        )
+    );
+    assert_eq!(
+        flagged_with(&no_fast_model, None, Some("provider-small")).0,
+        Status::Ok,
+        "the provider's own fast model is enough"
+    );
     assert_eq!(flagged(&[], None), (Status::Ok, "auto".to_string()));
     assert_eq!(
         flagged(&[("KAJI_THINKING_EFFORT", Some("high"))], None),

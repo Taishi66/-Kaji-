@@ -224,7 +224,8 @@ pub async fn complete_with_model(
     }
 }
 
-async fn provider_default_fast_model(provider_name: &str) -> Option<String> {
+/// The provider's own fast model, used when none is configured.
+pub async fn provider_default_fast_model(provider_name: &str) -> Option<String> {
     if provider_name == kaji_providers::openai::OPEN_AI_PROVIDER_NAME {
         return crate::providers::openai_def::live_fast_model();
     }

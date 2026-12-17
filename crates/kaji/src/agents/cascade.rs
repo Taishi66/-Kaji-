@@ -914,6 +914,30 @@ pub async fn run_command(
     status_text(&session_state(provider, session_model, session, switch, lock).await)
 }
 
+/// One line for a run that asked for the cascade: where its calls go, or
+/// why it does not run. Nothing when the cascade is simply off.
+pub fn requested_notice(state: &Result<CascadePolicy, Inactive>) -> Option<String> {
+    match state {
+        Ok(policy) => Some(format!(
+            "on: routine calls go to {} (fast tier); {} stays the ceiling",
+            policy.fast.model_name, policy.strong.model_name
+        )),
+        Err(Inactive::Off) => None,
+        Err(reason) => Some(format!("requested, but off: {reason}")),
+    }
+}
+
+/// [`requested_notice`] for the session as it stands.
+pub async fn session_notice(
+    provider: &dyn Provider,
+    session_model: &ModelConfig,
+    session: &crate::session::Session,
+    switch: &SessionSwitch,
+    lock: Option<&ModelLock>,
+) -> Option<String> {
+    requested_notice(&session_state(provider, session_model, session, switch, lock).await)
+}
+
 pub fn status_text(state: &Result<CascadePolicy, Inactive>) -> String {
     match state {
         Ok(policy) => format!(
@@ -927,6 +951,25 @@ pub fn status_text(state: &Result<CascadePolicy, Inactive>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_requested_cascade_says_whether_it_runs_and_where_calls_go() {
+        assert_eq!(requested_notice(&Err(Inactive::Off)), None);
+        assert_eq!(
+            requested_notice(&Err(Inactive::NoFastModel)).as_deref(),
+            Some(
+                "requested, but off: no fast model: set KAJI_CASCADE_FAST_MODEL or KAJI_FAST_MODEL"
+            )
+        );
+        let policy = CascadePolicy {
+            fast: ModelConfig::new("small"),
+            strong: ModelConfig::new("large"),
+        };
+        assert_eq!(
+            requested_notice(&Ok(policy)).as_deref(),
+            Some("on: routine calls go to small (fast tier); large stays the ceiling")
+        );
+    }
     use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ErrorData};
     use rmcp::object;
 
