@@ -534,7 +534,7 @@ where
     Fut: Future<Output = anyhow::Result<SetupEnd>>,
 {
     let missing = required_personal_items(config).await;
-    let first_run = !config.exists() && !team_ready(config, &missing);
+    let first_run = !config.exists() && !ready_without_file(config, &missing);
     if !first_run && missing.is_empty() {
         return Ok(FirstRun::NotNeeded);
     }
@@ -547,12 +547,13 @@ where
     })
 }
 
-/// The team file and the developer's secrets already give everything, so
-/// the first start needs no screen: nothing required is missing and no
-/// connector the team set is waiting for its token.
-fn team_ready(config: &Config, missing: &[PersonalItem]) -> bool {
+/// The environment, or the team file with the developer's secrets, already
+/// gives everything, so the first start needs no screen. With a team file,
+/// nothing required may be missing and no connector the team set may be
+/// waiting for its token.
+fn ready_without_file(config: &Config, missing: &[PersonalItem]) -> bool {
     let Some(team) = config.team() else {
-        return false;
+        return setup_complete(config);
     };
     setup_complete(config)
         && missing.is_empty()
