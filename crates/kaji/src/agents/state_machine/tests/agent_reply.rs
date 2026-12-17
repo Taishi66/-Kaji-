@@ -67,7 +67,7 @@ pub(super) async fn agent_with_dummy_api(
     Ok((agent, api, session.id, temp_dir))
 }
 
-async fn live_approval_agent() -> Result<(
+pub(super) async fn live_approval_agent() -> Result<(
     Agent,
     Arc<DummyApi>,
     String,

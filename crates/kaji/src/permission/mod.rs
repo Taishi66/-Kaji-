@@ -3,6 +3,7 @@ pub mod grants;
 pub mod permission_inspector;
 pub mod permission_judge;
 pub mod permission_store;
+pub mod policy_refusal;
 
 pub use kaji_providers::permission::{Permission, PermissionConfirmation};
 pub mod permission_confirmation {

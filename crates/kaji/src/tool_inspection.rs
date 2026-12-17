@@ -264,6 +264,7 @@ impl ToolInspectionManager {
 /// the same way whatever loop runs the turn.
 fn journal_refusals(denied: &[ToolRequest], inspection_results: &[InspectionResult]) {
     use crate::agents::platform_extensions::developer::sandbox::inspector::SANDBOX_INSPECTOR;
+    use crate::permission::policy_refusal::policy_refusal_of;
     for request in denied {
         let tool = request
             .tool_call
@@ -278,8 +279,15 @@ fn journal_refusals(denied: &[ToolRequest], inspection_results: &[InspectionResu
             .map_or("permission", |result| result.inspector_name.as_str());
         if refuser == SANDBOX_INSPECTOR {
             crate::error_journal::sandbox_refusal(None, &tool);
+        } else if let Some(refusal) = policy_refusal_of(&request.id, inspection_results) {
+            crate::error_journal::permission_refusal(
+                None,
+                &tool,
+                refusal.kind.as_str(),
+                refusal.pattern.as_deref(),
+            );
         } else {
-            crate::error_journal::permission_refusal(None, &tool, refuser);
+            crate::error_journal::permission_refusal(None, &tool, refuser, None);
         }
     }
 }

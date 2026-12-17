@@ -467,7 +467,7 @@ impl ToolCall {
 
     /// A call a policy hook refused before it ran.
     pub fn deny(mut self) {
-        crate::error_journal::permission_refusal(Some(self.agent_loop), &self.tool, "hook");
+        crate::error_journal::permission_refusal(Some(self.agent_loop), &self.tool, "hook", None);
         self.record(ToolOutcome::Denied);
     }
 

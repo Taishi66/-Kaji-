@@ -16,6 +16,7 @@ use crate::config::KajiMode;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent, ToolRequest};
 use crate::conversation::Conversation;
 use crate::permission::grant_decision::apply_grant_decision;
+use crate::permission::policy_refusal::policy_refusal_of;
 use crate::permission::Permission;
 use crate::session::Session;
 use crate::tool_inspection::{
@@ -26,6 +27,8 @@ use tokio::sync::Mutex;
 pub const TOOL_EXECUTABLE_KEY: &str = "kaji.executable";
 /// The workspace sandbox's refusal of a request, returned as its result.
 pub const TOOL_SANDBOX_REFUSAL_KEY: &str = "kaji.sandbox_refusal";
+/// A permission rule's refusal of a request, returned as its result.
+pub const TOOL_POLICY_REFUSAL_KEY: &str = "kaji.policy_refusal";
 /// What a denial tells the model besides the refusal, such as the user's
 /// reason; returned with the declined call's result.
 pub const TOOL_DENIAL_NOTE_KEY: &str = "kaji.denial_note";
@@ -165,16 +168,26 @@ impl Operation for ToolApprovalOperation<'_> {
             }
 
             for request in permission_check_result.denied {
-                effects.push(match sandbox_refusal_of(&request.id, &inspection_results) {
-                    Some(refusal) => StateEffect::PatchToolRequestMeta {
-                        tool_call_id: request.id.clone(),
-                        patch: serde_json::json!({
-                            TOOL_EXECUTABLE_KEY: false,
-                            TOOL_SANDBOX_REFUSAL_KEY: refusal,
-                        }),
+                let policy = policy_refusal_of(&request.id, &inspection_results);
+                effects.push(
+                    match (sandbox_refusal_of(&request.id, &inspection_results), policy) {
+                        (Some(refusal), _) => StateEffect::PatchToolRequestMeta {
+                            tool_call_id: request.id.clone(),
+                            patch: serde_json::json!({
+                                TOOL_EXECUTABLE_KEY: false,
+                                TOOL_SANDBOX_REFUSAL_KEY: refusal,
+                            }),
+                        },
+                        (None, Some(policy)) => StateEffect::PatchToolRequestMeta {
+                            tool_call_id: request.id.clone(),
+                            patch: serde_json::json!({
+                                TOOL_EXECUTABLE_KEY: false,
+                                TOOL_POLICY_REFUSAL_KEY: policy.model_text(),
+                            }),
+                        },
+                        (None, None) => mark_executable(&request.id, false),
                     },
-                    None => mark_executable(&request.id, false),
-                });
+                );
             }
 
             for request in permission_check_result.needs_approval {
@@ -386,6 +399,15 @@ pub fn request_sandbox_refusal(request: &ToolRequest) -> Option<String> {
         .tool_meta
         .as_ref()
         .and_then(|meta| meta.get(TOOL_SANDBOX_REFUSAL_KEY))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+}
+
+pub fn request_policy_refusal(request: &ToolRequest) -> Option<String> {
+    request
+        .tool_meta
+        .as_ref()
+        .and_then(|meta| meta.get(TOOL_POLICY_REFUSAL_KEY))
         .and_then(|value| value.as_str())
         .map(str::to_string)
 }

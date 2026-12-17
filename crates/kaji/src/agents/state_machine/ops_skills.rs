@@ -349,7 +349,7 @@ impl Operation for SkillOperation {
                 ToolDisposition::Decline => {
                     CallToolResult::error(vec![ContentBlock::text(DECLINED_RESPONSE)])
                 }
-                ToolDisposition::Refuse(refusal) => {
+                ToolDisposition::Refuse(refusal) | ToolDisposition::Blocked(refusal) => {
                     CallToolResult::error(vec![ContentBlock::text(refusal)])
                 }
                 ToolDisposition::ParseError(error) => {

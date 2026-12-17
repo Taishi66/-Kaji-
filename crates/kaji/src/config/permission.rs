@@ -3,6 +3,7 @@ use crate::config::paths::Paths;
 use crate::permission::grants::{
     call_allowed_by_any, call_denied_by_any, evaluates_argument, is_path_tool, GrantRule, Spec,
 };
+use crate::permission::policy_refusal::{PolicyRefusal, RuleKind};
 use rmcp::model::{JsonObject, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -290,6 +291,45 @@ impl PermissionManager {
     ) -> bool {
         let rules = self.denial_rules();
         call_denied_by_any(&rules, tool_name, arguments, working_dir)
+    }
+
+    /// The rule that refuses this call, as [`Self::is_call_denied`] decides it:
+    /// the user's `never_allow` entries first, then the team's.
+    pub fn denying_rule(
+        &self,
+        tool_name: &str,
+        arguments: Option<&JsonObject>,
+        working_dir: Option<&Path>,
+    ) -> Option<PolicyRefusal> {
+        let team: Vec<GrantRule> = self
+            .team_never_allow
+            .iter()
+            .map(|rule| GrantRule::parse(rule))
+            .collect();
+        [
+            (
+                RuleKind::NeverAllow,
+                self.rules_of(|config| &config.never_allow),
+            ),
+            (RuleKind::TeamLock, team),
+        ]
+        .into_iter()
+        .find_map(|(kind, rules)| {
+            call_denied_by_any(&rules, tool_name, arguments, working_dir).then(|| {
+                let pattern = rules
+                    .iter()
+                    .find(|rule| {
+                        call_denied_by_any(
+                            std::slice::from_ref(*rule),
+                            tool_name,
+                            arguments,
+                            working_dir,
+                        )
+                    })
+                    .map(ToString::to_string);
+                PolicyRefusal { kind, pattern }
+            })
+        })
     }
 
     /// The `never_allow` entries naming an argument their tool does not expose: each

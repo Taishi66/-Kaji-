@@ -160,7 +160,7 @@ async fn a_replayed_turn_journals_nothing() {
     let stream = scoped(
         scope,
         futures::stream::once(async {
-            permission_refusal(None, "developer__shell", "user");
+            permission_refusal(None, "developer__shell", "user", None);
         }),
     );
     futures::StreamExt::collect::<Vec<_>>(stream).await;

@@ -547,8 +547,27 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
     }
 }
 
+/// A refusal the model is told about in a result the transcript otherwise
+/// hides: the user must see it too.
+fn refusal_notice(
+    result: &Result<rmcp::model::CallToolResult, rmcp::model::ErrorData>,
+) -> Option<String> {
+    let result = result.as_ref().ok()?;
+    result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text())
+        .find_map(|text| kaji::permission::policy_refusal::policy_refusal_headline(&text.text))
+        .map(str::to_string)
+}
+
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
     let config = Config::global();
+
+    if let Some(notice) = refusal_notice(&resp.tool_result) {
+        println!("    {}", style(format!("✗ {notice}")).red());
+        return;
+    }
 
     match &resp.tool_result {
         Ok(result) => {
@@ -1621,6 +1640,31 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::env;
+
+    #[test]
+    fn a_call_blocked_by_a_permission_rule_gets_a_visible_line() {
+        use kaji::permission::policy_refusal::{PolicyRefusal, RuleKind};
+        let text = PolicyRefusal {
+            kind: RuleKind::NeverAllow,
+            pattern: Some("shell(git commit *)".to_string()),
+        }
+        .model_text();
+        let blocked: Result<rmcp::model::CallToolResult, rmcp::model::ErrorData> =
+            Ok(rmcp::model::CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text(text),
+            ]));
+        assert_eq!(
+            refusal_notice(&blocked).as_deref(),
+            Some(
+                "Blocked by a permission rule (never_allow `shell(git commit *)` in permission.yaml)"
+            )
+        );
+        let failed: Result<rmcp::model::CallToolResult, rmcp::model::ErrorData> =
+            Ok(rmcp::model::CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text("boom"),
+            ]));
+        assert_eq!(refusal_notice(&failed), None);
+    }
 
     #[test]
     fn recent_lines_accumulate_across_updates() {

@@ -307,17 +307,28 @@ pub fn tool_failure(agent_loop: AgentLoop, tool: &str, error_class: &str, durati
     );
 }
 
-/// `rule_kind` names what refused the call (`hook`, `user`, the inspector),
-/// never its arguments.
-pub fn permission_refusal(agent_loop: Option<AgentLoop>, tool: &str, rule_kind: &str) {
+/// `rule_kind` names what refused the call (`hook`, `never_allow`,
+/// `team_lock`, the inspector), never its arguments; `rule` is the matching
+/// permission rule as the user or the team wrote it.
+pub fn permission_refusal(
+    agent_loop: Option<AgentLoop>,
+    tool: &str,
+    rule_kind: &str,
+    rule: Option<&str>,
+) {
     let tool = tool_label(tool);
+    let message = match rule {
+        Some(rule) => format!("{tool} refused by {rule_kind} rule {rule}"),
+        None => format!("{tool} refused by {rule_kind}"),
+    };
     record(
         Category::PermissionRefusal,
         agent_loop,
-        format!("{tool} refused by {rule_kind}"),
+        message,
         context([
             ("tool", Value::from(tool.as_str())),
             ("rule_kind", Value::from(rule_kind)),
+            ("rule", rule.map(Value::from).unwrap_or(Value::Null)),
         ]),
     );
 }

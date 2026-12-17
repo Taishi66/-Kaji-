@@ -14,7 +14,7 @@ use crate::agents::state_machine::operation::{
     OperationResult, SlashCommand, StateEffect,
 };
 use crate::agents::state_machine::ops_tool_approval::{
-    request_denial_note, request_executable, request_sandbox_refusal,
+    request_denial_note, request_executable, request_policy_refusal, request_sandbox_refusal,
 };
 use crate::agents::tool_execution::{
     declined_response, interrupted_tool_result, tool_results_cut_off, tool_stream, ToolCallResult,
@@ -638,6 +638,9 @@ pub(super) fn pending_tool_requests(messages: &[Message]) -> Vec<(ToolRequest, T
                     if let Some(refusal) = request_sandbox_refusal(req) {
                         return Some((req.clone(), ToolDisposition::Refuse(refusal)));
                     }
+                    if let Some(refusal) = request_policy_refusal(req) {
+                        return Some((req.clone(), ToolDisposition::Blocked(refusal)));
+                    }
                     match request_executable(req).unwrap_or(true) {
                         true => Some((req.clone(), ToolDisposition::Execute)),
                         false => {
@@ -663,6 +666,8 @@ pub(super) enum ToolDisposition {
     Decline,
     /// Refused by the workspace sandbox before anyone was asked to approve it.
     Refuse(String),
+    /// Refused by a permission rule; carries what the model is told.
+    Blocked(String),
     ParseError(String),
 }
 
@@ -941,6 +946,9 @@ impl Operation for ToolExecutionOperation<'_> {
                 ToolDisposition::Decline => Ok(CallToolResult::error(vec![ContentBlock::text(
                     declined_response(request_denial_note(request).as_deref()),
                 )])),
+                ToolDisposition::Blocked(refusal) => {
+                    Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]))
+                }
                 ToolDisposition::Refuse(refusal) => Err(rmcp::model::ErrorData::new(
                     rmcp::model::ErrorCode::INVALID_REQUEST,
                     refusal.clone(),

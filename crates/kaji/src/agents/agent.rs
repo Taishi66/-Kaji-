@@ -1668,7 +1668,16 @@ impl Agent {
                         None,
                     )),
                     None => Ok(CallToolResult::error(vec![
-                        rmcp::model::ContentBlock::text(DECLINED_RESPONSE),
+                        rmcp::model::ContentBlock::text(
+                            crate::permission::policy_refusal::policy_refusal_of(
+                                &request.id,
+                                inspection_results,
+                            )
+                            .map_or_else(
+                                || DECLINED_RESPONSE.to_string(),
+                                |refusal| refusal.model_text(),
+                            ),
+                        ),
                     ])),
                 };
                 response.add_tool_response_with_metadata(

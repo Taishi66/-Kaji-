@@ -19,6 +19,7 @@ use kaji::conversation::message::{
 };
 use kaji::conversation::Conversation;
 use kaji::permission::grants::{derive_grant_spec, is_shell_tool};
+use kaji::permission::policy_refusal::policy_refusal_headline;
 use kaji::permission::Permission;
 use kaji::providers::base::ProviderUsage;
 use kaji_core::goal::{self, GoalOutcome, GoalPhase, GoalState, GoalStep, Verdict};
@@ -5271,6 +5272,9 @@ impl App {
                                 ToolOutcome::Interrupted => {
                                     format!("✗ {name} (interrupted after {elapsed:.1}s)")
                                 }
+                                ToolOutcome::Blocked(headline) => {
+                                    format!("✗ {name} · not run: {headline}")
+                                }
                             };
                             self.chat[idx].tool = None;
                         }
@@ -5440,6 +5444,8 @@ enum ToolOutcome {
         cannot_start: bool,
     },
     Interrupted,
+    /// Refused by a permission rule; carries the line naming the rule.
+    Blocked(String),
 }
 
 fn refused_marker(cannot_start: bool) -> String {
@@ -5471,6 +5477,9 @@ impl ToolOutcome {
         let texts = || result.content.iter().filter_map(|c| c.as_text());
         if texts().any(|text| text.text.starts_with(DECLINED_RESPONSE)) {
             Self::Denied
+        } else if let Some(headline) = texts().find_map(|text| policy_refusal_headline(&text.text))
+        {
+            Self::Blocked(headline.to_string())
         } else if let Some(refused) = texts().find_map(|text| refusal_of(&text.text)) {
             refused
         } else if texts().any(|text| text.text.ends_with(INTERRUPTED_RESPONSE)) {
@@ -5536,6 +5545,9 @@ pub fn forge_thread(id: &str, conversation: &Conversation, tokens: i64) -> Forge
                             format!("✗ {name} ({})", refused_marker(cannot_start))
                         }
                         ToolOutcome::Interrupted => format!("✗ {name} (interrupted)"),
+                        ToolOutcome::Blocked(_) => {
+                            format!("✗ {name} (blocked by a permission rule)")
+                        }
                     };
                 }
                 _ => {}

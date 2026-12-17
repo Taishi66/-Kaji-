@@ -19,6 +19,7 @@ mod hooks_lifecycle;
 mod memory_lifecycle;
 mod mode_lock;
 mod pipeline;
+mod policy_and_unknown_tools;
 mod prompt_skill_lifecycle;
 mod provider_lifecycle;
 mod recipe_scheduling_lifecycle;

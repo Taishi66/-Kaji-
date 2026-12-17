@@ -61,6 +61,7 @@ impl Operation for UnknownToolOperation {
                 ),
                 ToolDisposition::Execute
                 | ToolDisposition::Decline
+                | ToolDisposition::Blocked(_)
                 | ToolDisposition::Refuse(_) => request
                     .tool_call
                     .as_ref()

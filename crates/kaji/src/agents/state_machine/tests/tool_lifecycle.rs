@@ -211,7 +211,11 @@ async fn approvals_and_per_tool_permissions() -> Result<()> {
     // « allowed » précède « blocked » dans la réponse du modèle : un refus ne
     // remonte plus en tête du message parce qu'il est connu sans exécution.
     result.assert_message(-3, ToolResponse, "result: 4");
-    result.assert_message(-2, ToolResponse, DECLINED_RESPONSE);
+    result.assert_message(
+        -2,
+        ToolResponse,
+        "Blocked by a permission rule (never_allow",
+    );
     result.assert_message(-1, Agent, "permissions applied");
     assert_eq!(pipeline.calculator_total(), 4);
 

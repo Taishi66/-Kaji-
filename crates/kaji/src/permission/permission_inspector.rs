@@ -6,6 +6,7 @@ use crate::config::{KajiMode, PermissionManager};
 use crate::conversation::message::{Message, ToolRequest};
 use crate::permission::grants::{call_allowed_by_any, GrantRule, Spec};
 use crate::permission::permission_judge::{detect_read_only_requests, PermissionCheckResult};
+use crate::permission::policy_refusal::{PolicyRefusal, RuleKind};
 use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -233,25 +234,36 @@ impl ToolInspector for PermissionInspector {
                 .ok()
                 .map(|session| session.working_dir);
             let manager = Arc::clone(permission_manager);
-            let fallback: HashSet<_> = path_requests.iter().map(|(id, _)| id.clone()).collect();
+            let fallback: HashMap<_, _> = path_requests
+                .iter()
+                .map(|(id, _)| {
+                    (
+                        id.clone(),
+                        PolicyRefusal {
+                            kind: RuleKind::NeverAllow,
+                            pattern: None,
+                        },
+                    )
+                })
+                .collect();
             tokio::task::spawn_blocking(move || {
                 path_requests
                     .into_iter()
                     .filter_map(|(id, call)| {
                         manager
-                            .is_call_denied(
+                            .denying_rule(
                                 &call.name,
                                 call.arguments.as_ref(),
                                 working_dir.as_deref(),
                             )
-                            .then_some(id)
+                            .map(|refusal| (id, refusal))
                     })
-                    .collect::<HashSet<_>>()
+                    .collect::<HashMap<_, _>>()
             })
             .await
             .unwrap_or(fallback)
         } else {
-            HashSet::new()
+            HashMap::new()
         };
 
         for request in tool_requests {
@@ -259,10 +271,16 @@ impl ToolInspector for PermissionInspector {
                 let tool_name = &tool_call.name;
                 let arguments = tool_call.arguments.as_ref();
 
-                let denied = path_denials.contains(&request.id)
-                    || ((!checked_paths.contains(&request.id)
-                        || !permission_manager.has_path_denials(tool_name))
-                        && permission_manager.is_call_denied(tool_name, arguments, None));
+                let refusal = match path_denials.get(&request.id) {
+                    Some(refusal) => Some(refusal.clone()),
+                    None if !checked_paths.contains(&request.id)
+                        || !permission_manager.has_path_denials(tool_name) =>
+                    {
+                        permission_manager.denying_rule(tool_name, arguments, None)
+                    }
+                    None => None,
+                };
+                let denied = refusal.is_some();
                 // A connector write is confirmed by a person in every mode,
                 // grants and the SmartApprove judge included; where nobody can
                 // answer (sub-agent, scheduled, hidden), it is refused.
@@ -351,7 +369,10 @@ impl ToolInspector for PermissionInspector {
                             "User permission allows this tool".to_string()
                         }
                     }
-                    InspectionAction::Deny => "User permission denies this tool".to_string(),
+                    InspectionAction::Deny => refusal.as_ref().map_or_else(
+                        || "User permission denies this tool".to_string(),
+                        PolicyRefusal::reason,
+                    ),
                     InspectionAction::RequireApproval(_) => {
                         if tool_name == MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE {
                             "Extension management requires user approval".to_string()

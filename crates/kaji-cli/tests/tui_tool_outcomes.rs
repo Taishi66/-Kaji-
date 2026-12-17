@@ -269,3 +269,23 @@ fn a_shell_call_the_sandbox_cannot_run_says_why_in_the_transcript() {
         assert!(!lines.iter().any(|line| line.contains("allowed")), "{lines:?}");
     }
 }
+
+#[test]
+fn a_call_blocked_by_a_permission_rule_names_the_rule_not_a_denial() {
+    use kaji::permission::policy_refusal::{PolicyRefusal, RuleKind};
+    let blocked = || {
+        CallToolResult::error(vec![ContentBlock::text(
+            PolicyRefusal {
+                kind: RuleKind::NeverAllow,
+                pattern: Some("shell(git commit *)".to_string()),
+            }
+            .model_text(),
+        )])
+    };
+    let line = line_after(blocked());
+    assert!(!line.contains('✓'), "{line}");
+    assert!(line.contains("permission rule"), "{line}");
+    assert!(line.contains("never_allow `shell(git commit *)`"), "{line}");
+    let line = forge_line_after(blocked());
+    assert!(line.contains("blocked by a permission rule"), "{line}");
+}
