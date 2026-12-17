@@ -622,12 +622,22 @@ fn print_tool_output_line(line: &str) {
     println!("    {}", style(sanitize_terminal_line(line)).dim());
 }
 
+/// Piped output keeps the tool's text as is, on lines of its own: what the
+/// model writes next starts on a new line.
+fn piped_tool_output(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.ends_with('\n') {
+        text.into()
+    } else {
+        format!("{text}\n").into()
+    }
+}
+
 fn print_tool_output(text: &str) {
     if text.is_empty() {
         return;
     }
     if !std::io::stdout().is_terminal() {
-        print!("{}", text);
+        print!("{}", piped_tool_output(text));
         return;
     }
     let max_lines = if get_show_full_tool_output() {
@@ -1664,6 +1674,12 @@ mod tests {
                 rmcp::model::ContentBlock::text("boom"),
             ]));
         assert_eq!(refusal_notice(&failed), None);
+    }
+
+    #[test]
+    fn piped_tool_output_ends_its_line() {
+        assert_eq!(piped_tool_output("(no output)"), "(no output)\n");
+        assert_eq!(piped_tool_output("line\n"), "line\n");
     }
 
     #[test]
