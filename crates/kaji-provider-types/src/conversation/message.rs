@@ -1218,6 +1218,8 @@ impl Message {
             .with_metadata(MessageMetadata::user_only())
     }
 
+    /// An unknown model, a refused key or a request the provider rejects as
+    /// malformed fails the same way on retry.
     pub fn from_provider_error(err: &crate::errors::ProviderError) -> Self {
         use crate::errors::ProviderError;
         let detail = match err {
@@ -1238,6 +1240,7 @@ impl Message {
                      is likely to be refused again."
                 )
             }
+            _ if !worth_retrying(err) => err.to_string(),
             _ => format!(
                 "{err}\n\nPlease retry if you think this is a transient or recoverable error."
             ),
@@ -1326,6 +1329,34 @@ pub struct TokenState {
     pub accumulated_cost: Option<f64>,
 }
 
+/// Whether resending the same request may succeed: not when the provider
+/// answered with a client error other than a timeout or a rate limit.
+fn worth_retrying(err: &crate::errors::ProviderError) -> bool {
+    use crate::errors::ProviderError;
+    match err {
+        ProviderError::EndpointNotFound(_)
+        | ProviderError::Authentication(_)
+        | ProviderError::NotConfigured
+        | ProviderError::NotImplemented(_)
+        | ProviderError::UsageError(_) => false,
+        ProviderError::RequestFailed(message) => !has_client_error_status(message),
+        _ => true,
+    }
+}
+
+fn has_client_error_status(message: &str) -> bool {
+    static STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = STATUS.get_or_init(|| {
+        regex::Regex::new(r"(?i)\((4\d\d)\)|\b(?:status(?: code)?:?|http)\s*(4\d\d)\b")
+            .expect("static status pattern")
+    });
+    pattern
+        .captures_iter(message)
+        .filter_map(|captures| captures.get(1).or_else(|| captures.get(2)))
+        .filter_map(|status| status.as_str().parse::<u16>().ok())
+        .any(|status| status != 408 && status != 429)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::conversation::message::{
@@ -1338,6 +1369,37 @@ mod tests {
     use rmcp::model::{CallToolRequestParams, ContentBlock, PromptMessage, ResourceContents, Role};
     use rmcp::object;
     use serde_json::Value;
+
+    #[test]
+    fn an_error_a_retry_cannot_fix_does_not_suggest_one() {
+        use crate::errors::ProviderError;
+        let text = |error: ProviderError| {
+            Message::from_provider_error(&error)
+                .content
+                .iter()
+                .find_map(|content| content.as_error())
+                .map(|error| error.message.clone())
+                .unwrap_or_default()
+        };
+        for error in [
+            ProviderError::RequestFailed(
+                "Resource not found (404) at http://host/v1/chat/completions: model 'x' not found"
+                    .to_string(),
+            ),
+            ProviderError::EndpointNotFound("no such endpoint".to_string()),
+            ProviderError::Authentication("bad key".to_string()),
+            ProviderError::RequestFailed("Bad request (400): unknown field".to_string()),
+        ] {
+            let shown = text(error);
+            assert!(!shown.is_empty());
+            assert!(!shown.contains("Please retry"), "{shown}");
+        }
+        assert!(text(ProviderError::ServerError("overloaded".to_string())).contains("Please retry"));
+        assert!(text(ProviderError::RequestFailed(
+            "connection reset by https://host:443/v1".to_string()
+        ))
+        .contains("Please retry"));
+    }
 
     #[test]
     fn test_sanitize_with_text() {
