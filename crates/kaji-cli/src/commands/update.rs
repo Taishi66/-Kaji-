@@ -432,7 +432,7 @@ fn extract_tar_bz2(data: &[u8], dest: &Path) -> Result<()> {
 ///   2. Directly at the top level
 ///   3. In some other single subdirectory
 fn find_binary(extract_dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    // 1. Check kaji-package subdir (matches download_cli.sh / download_cli.ps1)
+    // 1. Check kaji-package subdir (Windows release archives)
     let package_dir = extract_dir.join("kaji-package");
     if package_dir.is_dir() {
         let p = package_dir.join(binary_name);

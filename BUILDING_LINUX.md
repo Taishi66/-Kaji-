@@ -34,14 +34,7 @@ sudo zypper install dpkg fakeroot gcc gcc-c++ make vulkan-headers vulkan-loader 
 
 **Android / Termux:**
 
-The `download_cli.sh` installer detects Termux and automatically selects the
-musl portable build (`KAJI_LINUX_VARIANT=musl`). To install:
-
-```bash
-curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash
-```
-
-To build from source in Termux:
+Kaji publishes no prebuilt binaries. To build from source in Termux:
 
 ```bash
 pkg install rust cmake protobuf clang build-essential
