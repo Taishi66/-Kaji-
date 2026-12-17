@@ -261,9 +261,17 @@ impl ConnectorHttp {
         let mut response = request
             .send()
             .await
-            .map_err(|error| self.transport_error(url, &error))?;
+            .map_err(|error| self.transport_error(method, url, &error))?;
         let status = response.status();
         let headers = response.headers().clone();
+        if status.is_client_error() || status.is_server_error() || status.is_redirection() {
+            crate::error_journal::connector_error(
+                self.label,
+                method,
+                Some(status.as_u16()),
+                "http",
+            );
+        }
 
         if status.is_redirection() {
             let target = headers
@@ -282,7 +290,7 @@ impl ConnectorHttp {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| self.transport_error(url, &error))?
+            .map_err(|error| self.transport_error(method, url, &error))?
         {
             if body.len() + chunk.len() > MAX_BODY_BYTES {
                 bail!(
@@ -369,7 +377,15 @@ impl ConnectorHttp {
         )
     }
 
-    fn transport_error(&self, url: &Url, error: &reqwest::Error) -> anyhow::Error {
+    fn transport_error(&self, method: &str, url: &Url, error: &reqwest::Error) -> anyhow::Error {
+        let failure = if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "connect"
+        } else {
+            "transport"
+        };
+        crate::error_journal::connector_error(self.label, method, None, failure);
         let host = url.host_str().unwrap_or("");
         if error.is_timeout() {
             anyhow!(
@@ -591,6 +607,40 @@ mod tests {
         assert!(parse_base_url("gitlab", "http://127.0.0.1:8080").is_ok());
         assert!(parse_base_url("gitlab", "http://git.test").is_err());
         assert!(parse_base_url("gitlab", "https://user:pw@git.test").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_answer_is_journaled_as_its_kind_never_its_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("errors.jsonl");
+        let _journal = crate::error_journal::redirect_for_test(journal.clone());
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let http = http(&server.uri());
+        let url = http.url(&["api", "v4", "projects"], &[]).unwrap();
+
+        let reply = http
+            .get_any(url, &Auth::Bearer("glpat-0123456789ab".to_owned()))
+            .await
+            .unwrap();
+
+        assert_eq!(reply.status, 503);
+        let entries = crate::error_journal::read_entries(&journal);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.category,
+            crate::error_journal::Category::ConnectorError
+        );
+        assert_eq!(entry.context["connector"], "<gitlab>");
+        assert_eq!(entry.context["http_status"], 503);
+        let line = std::fs::read_to_string(&journal).unwrap();
+        assert!(!line.contains("127.0.0.1"), "{line}");
+        assert!(!line.contains("glpat-"), "{line}");
+        assert!(!line.contains("api/v4"), "{line}");
     }
 
     #[test]
