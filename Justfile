@@ -14,7 +14,8 @@ check-everything:
     @echo ""
     @echo "✅ All style checks passed!"
 
-# Default release command
+# Default features: API-backed terminal, no clang needed. Add
+# `--features local-inference` for embedded llama.cpp (needs clang).
 release-binary:
     @echo "Building release version..."
     cargo build --release -p kaji-cli --bin kaji
@@ -234,7 +235,7 @@ record-mcp-tests: build-test-tools
 # survives rebuilds (ad-hoc signing changes the cdhash on every build and
 # re-triggers the password prompt).
 install codesign_id="Apple Development: Jean-Paul Lamy (MLLVU787AX)":
-    cargo build --release -p kaji-cli --bin kaji
+    cargo build --release -p kaji-cli --bin kaji --features local-inference
     rm -f ~/.local/bin/kaji
     cp target/release/kaji ~/.local/bin/kaji
     codesign --force -s "{{codesign_id}}" ~/.local/bin/kaji

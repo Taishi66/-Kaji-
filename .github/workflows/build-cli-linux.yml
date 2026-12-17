@@ -124,7 +124,7 @@ jobs:
           echo "Rust toolchain info:"
           rustup show
 
-          FEATURE_ARGS=()
+          FEATURE_ARGS=(--features local-inference)
           if [ "${{ matrix.variant }}" = "vulkan" ]; then
             FEATURE_ARGS=(--features vulkan)
           fi
@@ -156,7 +156,7 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal \
             --component rustc,cargo --target "$TARGET"
           rustup show
-          cargo build --release --target "$TARGET" -p kaji-cli --bin kaji
+          cargo build --release --target "$TARGET" -p kaji-cli --bin kaji --features local-inference
 
       - name: Package CLI
         run: |

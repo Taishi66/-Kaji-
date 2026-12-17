@@ -85,9 +85,10 @@ winapi = { workspace = true, features = [
 libc = "0.2.186"
 
 [features]
+# local-inference compiles llama.cpp, which needs clang; it stays opt-in so the
+# default build works with the packages listed in README.md.
 default = [
     "code-mode",
-    "local-inference",
     "tui",
     "aws-providers",
     "nostr",

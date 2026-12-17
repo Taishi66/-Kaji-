@@ -110,7 +110,7 @@ jobs:
         run: |
           source ./bin/activate-hermit
           rustup target add "$TARGET"
-          cargo build --release -p kaji-cli --bin kaji --target "$TARGET"
+          cargo build --release -p kaji-cli --bin kaji --features local-inference --target "$TARGET"
 
       - name: Prepare binary artifact
         env:

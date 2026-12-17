@@ -4,6 +4,25 @@ members = [
     # Mainly for cargo-machete to not error out during inspection.
     "vendor/v8",
 ]
+# kaji-local-inference compiles llama.cpp, which needs clang. Leaving it out of
+# the default members lets a plain `cargo build` or `cargo test` at the root work
+# without clang; `--workspace` or `-p kaji-local-inference` still includes it.
+default-members = [
+    "crates/kaji",
+    "crates/kaji-acp-macros",
+    "crates/kaji-cli",
+    "crates/kaji-core",
+    "crates/kaji-download-manager",
+    "crates/kaji-exec",
+    "crates/kaji-mcp",
+    "crates/kaji-provider-types",
+    "crates/kaji-providers",
+    "crates/kaji-sdk",
+    "crates/kaji-sdk-types",
+    "crates/kaji-test",
+    "crates/kaji-test-support",
+    "vendor/v8",
+]
 resolver = "2"
 
 [workspace.package]

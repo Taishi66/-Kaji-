@@ -68,8 +68,8 @@ jobs:
         run: |
           gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
           export CARGO_INCREMENTAL=0
-          cargo test -- --skip scenario_tests::scenarios::tests
-          cargo test --jobs 1 scenario_tests::scenarios::tests
+          cargo test --workspace --features kaji-cli/local-inference -- --skip scenario_tests::scenarios::tests
+          cargo test --workspace --features kaji-cli/local-inference --jobs 1 scenario_tests::scenarios::tests
         working-directory: crates
         env:
           RUST_MIN_STACK: 8388608
@@ -166,7 +166,7 @@ jobs:
           sudo apt install -y libdbus-1-dev libxcb1-dev
 
       - name: Check with MSRV toolchain
-        run: cargo check --workspace --locked --all-targets
+        run: cargo check --workspace --locked --all-targets --features kaji-cli/local-inference
         env:
           CARGO_INCREMENTAL: "0"
 
@@ -187,7 +187,7 @@ jobs:
           # play nicely with hermit-managed rust
           hermit uninstall rustup
           export CARGO_INCREMENTAL=0
-          cargo clippy --workspace --all-targets --exclude v8 -- -D warnings
+          cargo clippy --workspace --all-targets --exclude v8 --features kaji-cli/local-inference -- -D warnings
 
   schema-check:
     name: Check Generated Schemas are Up-to-Date
