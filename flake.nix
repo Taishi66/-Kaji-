@@ -120,7 +120,7 @@
             rustfmt
             libxcb
             dbus
-            yarn # 'just' install-deps
+            yarn
           ]);
           
           shellHook = ''

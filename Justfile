@@ -39,11 +39,6 @@ release-intel:
     @echo "Building release version for Intel Mac..."
     cargo build --release --target x86_64-apple-darwin
 
-# Run Docusaurus server for documentation
-run-docs:
-    @echo "Running docs server..."
-    cd documentation && yarn && yarn start
-
 # Run server
 run-server:
     @echo "Running external ACP backend..."
@@ -86,10 +81,6 @@ generate-manpages:
     @echo "Generating manpages..."
     cargo run -p kaji-cli --bin generate_manpages
     @echo "Manpages generated at target/man/"
-
-# Install all dependencies (run once after fresh clone)
-install-deps:
-    cd documentation && yarn
 
 ensure-release-branch:
     #!/usr/bin/env bash
@@ -231,10 +222,12 @@ record-mcp-tests: build-test-tools
   git add crates/kaji/tests/mcp_replays/
 
 # Build, install (unlink first — macOS SIGKILLs overwritten live binaries) and
-# codesign ~/.local/bin/kaji with a stable identity so the Keychain ACL
-# survives rebuilds (ad-hoc signing changes the cdhash on every build and
-# re-triggers the password prompt).
-install codesign_id="Apple Development: Jean-Paul Lamy (MLLVU787AX)":
+# codesign ~/.local/bin/kaji. Defaults to ad-hoc signing (`-`), which works for
+# anyone but changes the cdhash on every build, so macOS asks again for the
+# Keychain password after each rebuild. Pass a stable signing identity from
+# your own keychain (`just install "<identity>"`) to keep the Keychain ACL
+# across rebuilds.
+install codesign_id="-":
     cargo build --release -p kaji-cli --bin kaji --features local-inference
     rm -f ~/.local/bin/kaji
     cp target/release/kaji ~/.local/bin/kaji
