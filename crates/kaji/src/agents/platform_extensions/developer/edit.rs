@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 const NO_MATCH_PREVIEW_LINES: usize = 20;
 const MAX_SYMLINK_HOPS: usize = 40;
+const UNCHANGED_EDIT: &str = "The file was not changed: `before` and `after` are identical. Read the file again to see its current content, then retry with the text you actually want to change.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReadParams {
@@ -261,12 +262,15 @@ fn resolve_write_target(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn string_replace(content: &str, before: &str, after: &str) -> Result<String, String> {
+    if before == after {
+        return Err(UNCHANGED_EDIT.to_string());
+    }
     let matches: Vec<_> = content.match_indices(before).collect();
 
     match matches.len() {
         0 => {
             let suggestion = find_similar_context(content, before);
-            let mut msg = "No match found for the specified text.".to_string();
+            let mut msg = "No match found for `before`; the file was not changed. Read the file again and copy the exact text before retrying.".to_string();
             if let Some(hint) = suggestion {
                 msg.push_str(&format!("\n\nDid you mean:\n```\n{}\n```", hint));
             }
@@ -538,6 +542,55 @@ mod tests {
         assert!(text.contains("No match found"));
         assert!(text.contains("File preview:"));
         assert!(text.contains("some content"));
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_is_reported_as_an_error() {
+        let dir = setup();
+        let path = dir.path().join("stats.py");
+        let original = "def mean(values):\n    return total / (len(values) + 1)\n";
+        fs::write(&path, original).unwrap();
+        let modified_before = fs::metadata(&path).unwrap().modified().unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "    return total / (len(values) + 1)".to_string(),
+            after: "    return total / (len(values) + 1)".to_string(),
+        });
+
+        assert!(result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("not changed"), "{text}");
+        assert!(text.contains("identical"), "{text}");
+        assert!(text.contains("Read the file again"), "{text}");
+        assert!(!text.contains("Edited"), "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            modified_before
+        );
+        assert_eq!(directory_entries(dir.path()), vec!["stats.py".to_string()]);
+    }
+
+    #[test]
+    fn a_missing_before_says_the_file_was_not_changed() {
+        let dir = setup();
+        let path = dir.path().join("edit.txt");
+        fs::write(&path, "some content").unwrap();
+
+        let result = EditTools::new().file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "absent".to_string(),
+            after: "replacement".to_string(),
+        });
+
+        assert!(result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("not changed"), "{text}");
+        assert!(text.contains("Read the file again"), "{text}");
+        assert!(text.lines().count() < 10, "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "some content");
     }
 
     #[test]
