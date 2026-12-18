@@ -125,7 +125,7 @@ pub(crate) fn openai_dialect_violations(request: &Value, extra_parts: &[&str]) -
     let messages = array(&request["messages"]);
     let mut violations = Vec::new();
     let mut open_calls: HashSet<String> = HashSet::new();
-    let mut check_id = |index: usize, id: &str, violations: &mut Vec<String>| {
+    let check_id = |index: usize, id: &str, violations: &mut Vec<String>| {
         if id.is_empty() || id.chars().count() > OPENAI_TOOL_ID_MAX_LEN {
             violations.push(format!("message {index}: tool call id {id:?}"));
         }
