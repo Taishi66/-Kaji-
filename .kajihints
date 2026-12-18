@@ -1,10 +1,4 @@
-NOTE: this file describes an older goose-era topology (kaji-bench, kaji-server,
-kajid, ui/desktop) that no longer matches this workspace — see AGENT-GUIDE.md.
-The Electron desktop app (`ui/desktop`) has been removed; the desktop target is
-Tauri v2 on ACP, not yet implemented. Kept for historical reference; do not
-rely on it for the current crate map (use `crates/` directly).
-
-This is a rust project with crates in the crates dir:
+This is a rust project with crates in the crates dir (see AGENTS.md for the full list):
 kaji: the main code for kaji, contains all the core logic
 kaji-cli: the command line interface, use kaji crate
 kaji-mcp: the mcp servers that ship with kaji. the developer sub system is of special interest

@@ -10,6 +10,4 @@
 >
 > In some circumstances, kaji may follow commands found embedded in content even if those commands conflict with the task given to kaji. We suggest taking the precautions above to limit risks from prompt injection. By taking these steps, you can reduce the potential security risks associated with developer agents and better protect your systems and users.
 >
-> AAIF (Agentic AI Foundation) recognizes the important contributions our open source community makes. Part of keeping kaji and its users safe is by making sure that we find and fix any security issues found in our open source projects. If you find a security vulnerability, we encourage you to privately report it in the repository’s Security tab -> Report a vulnerability.
->
-> Please see [privately reporting a security vulnerability](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability#privately-reporting-a-security-vulnerability) for more information. For assistance or escalation, please contact the [AAIF Open Source Governance Committee](mailto:open-source-governance@block.xyz)
+> To report a security vulnerability, do not open a public issue. Private vulnerability reporting is not currently enabled on the GitHub repository, so there is no private reporting channel yet.

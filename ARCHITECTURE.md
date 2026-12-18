@@ -65,7 +65,7 @@ l'atteignent par deux chemins distincts :
   panneau SPEC pilotant une passe SDD (gate humaine, exécution, validation
   de verdict `VERDICT: VALIDE`/`DRIFT`, verrouillage anti-drift), état pur
   porté par `kaji_core::sdd`. L'ancien script JS externe
-  (`ui/text/dist/tui.js` / `npx @aaif/kaji`) n'est plus invoqué ; le module
+  (`ui/text/dist/tui.js` / `npx @aaif/goose`) n'est plus invoqué ; le module
   `ui/text` reste marqué **déprécié** par son propre README. `kaji` sans
   sous-commande lance la TUI quand stdin/stdout sont des TTY (fallback
   session CLI sinon).

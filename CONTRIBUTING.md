@@ -167,8 +167,8 @@ cargo run --package kaji-cli --bin kaji -- serve --platform desktop --enable-sch
 ```
 
 Any ACP client (HTTP/WebSocket on `http://127.0.0.1:3000`, or `kaji acp` over stdio) can connect
-to this backend for breakpoints and stepping through the backend code — see
-[Agent Client Protocol clients](documentation/docs/guides/acp-clients.md).
+to this backend for breakpoints and stepping through the backend code — see the
+[Agent Client Protocol site](https://agentclientprotocol.com/).
 
 ## Creating a branch
 
@@ -177,7 +177,7 @@ kaji is maintained directly from this repository. To make changes:
 1. Clone the repository and create a branch:
 
 ```
-git clone https://github.com/Taishi66/-Kaji-.git
+git clone https://github.com/Taishi66/-Kaji-.git kaji
 cd kaji
 git checkout -b my-feature-branch
 ```
@@ -226,7 +226,7 @@ export KAJI_PATH_ROOT="/tmp/kaji-test"
 KAJI_PATH_ROOT="/tmp/kaji-dev" cargo run -p kaji-cli -- session
 ```
 
-This creates isolated `config/`, `data/`, and `state/` directories under the specified path, preventing your test sessions from affecting your main kaji installation. See the [environment variables guide](./documentation/docs/guides/environment-variables.md#development--testing) for more details.
+This creates isolated `config/`, `data/`, and `state/` directories under the specified path, preventing your test sessions from affecting your main kaji installation.
 
 ## Enable traces in kaji with [locally hosted Langfuse](https://langfuse.com/docs/deployment/self-host)
 

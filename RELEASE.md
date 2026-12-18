@@ -13,9 +13,8 @@ These are typically done once per week. The process has two automated phases:
 2. **Release branch + PR** — When the version bump PR merges, automation creates a `release/<version>` branch from `main` and opens a release PR with a QA checklist.
 
 From there:
-- Test locally if you can (`just run-ui`)
+- Test locally if you can: build the release branch with `./install.sh`
 - Cherry-pick any last-minute fixes into the release branch if needed
-- Download and test the .zip from the release PR
 - When ready, follow the instructions on the release PR to tag and release
 
 To trigger the release, find [the corresponding PR](https://github.com/Taishi66/-Kaji-/pulls?q=is%3Apr+%22chore%28release%29%22+author%3Aapp%2Fgithub-actions+) and follow the instructions in the PR description.
