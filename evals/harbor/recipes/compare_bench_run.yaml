@@ -1,8 +1,6 @@
 version: 1.0.0
 title: compare harbor benchmark runs
 description: find tasks where one run succeeded but another failed, and fan out per-task analysis
-author:
-  contact: douwe@block.xyz
 
 parameters:
   - key: target

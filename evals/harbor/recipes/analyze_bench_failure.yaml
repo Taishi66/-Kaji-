@@ -1,8 +1,6 @@
 version: 1.0.0
 title: analyze a single harbor benchmark failure
 description: compare one task across two runs, theorize why the target failed, propose what could change
-author:
-  contact: douwe@block.xyz
 
 parameters:
   - key: target
