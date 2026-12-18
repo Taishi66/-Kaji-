@@ -295,9 +295,20 @@ pub async fn check_if_compaction_needed(
         .await
         .unwrap_or_else(|_| model_config.context_limit());
 
+    if threshold <= 0.0 || threshold >= 1.0 {
+        // Auto-compact is disabled.
+        return Ok(false);
+    }
+
     let (current_tokens, _token_source) = match session.usage.total_tokens {
         Some(tokens) => (tokens as usize, "session metadata"),
         None => {
+            let upper_bound = crate::token_counter::chat_tokens_upper_bound(
+                messages.iter().filter(|m| m.is_agent_visible()),
+            );
+            if upper_bound as f64 / context_limit as f64 <= threshold {
+                return Ok(false);
+            }
             let token_counter = create_token_counter()
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
@@ -314,12 +325,7 @@ pub async fn check_if_compaction_needed(
 
     let usage_ratio = current_tokens as f64 / context_limit as f64;
 
-    let needs_compaction = if threshold <= 0.0 || threshold >= 1.0 {
-        false // Auto-compact is disabled.
-    } else {
-        usage_ratio > threshold
-    };
-    Ok(needs_compaction)
+    Ok(usage_ratio > threshold)
 }
 
 fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Message> {

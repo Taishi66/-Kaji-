@@ -1,5 +1,6 @@
 use lru::LruCache;
 use rmcp::model::Tool;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use tiktoken_rs::CoreBPE;
@@ -101,21 +102,9 @@ impl TokenCounter {
                 continue;
             }
             num_tokens += tokens_per_message;
-            for content in &message.content {
-                if let Some(content_text) = content.as_text() {
-                    num_tokens += self.count_tokens(content_text);
-                } else if let Some(tool_request) = content.as_tool_request() {
-                    if let Ok(tool_call) = tool_request.tool_call.as_ref() {
-                        let text = format!(
-                            "{}:{}:{:?}",
-                            tool_request.id, tool_call.name, tool_call.arguments
-                        );
-                        num_tokens += self.count_tokens(&text);
-                    }
-                } else if let Some(tool_response_text) = content.as_tool_response_text() {
-                    num_tokens += self.count_tokens(&tool_response_text);
-                }
-            }
+            num_tokens += counted_texts(message)
+                .map(|text| self.count_tokens(&text))
+                .sum::<usize>();
         }
 
         if !tools.is_empty() {
@@ -157,6 +146,37 @@ impl TokenCounter {
             .expect("token cache mutex poisoned")
             .len()
     }
+}
+
+/// The text of each block [`TokenCounter::count_chat_tokens`] counts.
+fn counted_texts(message: &Message) -> impl Iterator<Item = Cow<'_, str>> {
+    message.content.iter().filter_map(|content| {
+        if let Some(text) = content.as_text() {
+            Some(Cow::Borrowed(text))
+        } else if let Some(tool_request) = content.as_tool_request() {
+            let tool_call = tool_request.tool_call.as_ref().ok()?;
+            Some(Cow::Owned(format!(
+                "{}:{}:{:?}",
+                tool_request.id, tool_call.name, tool_call.arguments
+            )))
+        } else {
+            content.as_tool_response_text().map(Cow::Owned)
+        }
+    })
+}
+
+/// Never less than `count_chat_tokens("", messages, &[])`, and computed
+/// without the tokenizer, whose first build takes a quarter of a second and
+/// tens of megabytes: a BPE token always covers at least one byte, so a text
+/// never has more tokens than bytes.
+pub fn chat_tokens_upper_bound<'a>(messages: impl IntoIterator<Item = &'a Message>) -> usize {
+    const MESSAGE_AND_PRIMER_TOKENS: usize = 7;
+    messages
+        .into_iter()
+        .map(|message| {
+            MESSAGE_AND_PRIMER_TOKENS + counted_texts(message).map(|text| text.len()).sum::<usize>()
+        })
+        .sum()
 }
 
 /// Synchronous token estimate using the same tokenizer and encoding call as
@@ -369,5 +389,42 @@ mod tests {
 
         assert!(counter.cache_size() > 0);
         assert!(counter.cache_size() <= MAX_TOKEN_CACHE_SIZE);
+    }
+
+    #[tokio::test]
+    async fn the_upper_bound_never_falls_below_the_count() {
+        let counter = create_token_counter().await.unwrap();
+        let messages = vec![
+            Message::user().with_text("Hello, how are you?"),
+            Message::user().with_text("日本語のテキスト 🎉 and émojis"),
+            Message::assistant().with_tool_request(
+                "call_1",
+                Ok(
+                    rmcp::model::CallToolRequestParams::new("developer__shell").with_arguments(
+                        serde_json::json!({"command": "ls -la"})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    ),
+                ),
+            ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("total 0\n-rw-r--r-- a.txt"),
+                ])),
+            ),
+            Message::user(),
+        ];
+        for message in &messages {
+            let one = std::slice::from_ref(message);
+            assert!(
+                chat_tokens_upper_bound(one) >= counter.count_chat_tokens("", one, &[]),
+                "{message:?}"
+            );
+        }
+        assert!(
+            chat_tokens_upper_bound(&messages) >= counter.count_chat_tokens("", &messages, &[])
+        );
     }
 }
