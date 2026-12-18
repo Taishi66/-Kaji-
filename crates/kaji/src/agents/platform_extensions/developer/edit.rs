@@ -157,19 +157,22 @@ impl Default for EditTools {
 }
 
 /// Writes through a sibling temporary file renamed over the target, so an
-/// interrupted write never leaves a truncated file behind.
+/// interrupted write never leaves a truncated file behind. Where a rename
+/// would lose something a direct write keeps (no room for a temporary file in
+/// the directory, a file owned by someone else or hard-linked elsewhere, a
+/// target that cannot be renamed over), the file is written in place instead.
 fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
     let target = resolve_write_target(path)?;
     let parent = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let existing_permissions = match fs::metadata(&target) {
-        Ok(metadata) => Some(metadata.permissions()),
+    let existing = match fs::metadata(&target) {
+        Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    if existing_permissions.is_some() {
+    if existing.is_some() {
         // A rename would bypass the file's own write permission: a read-only
         // file must still be refused, as with a direct write.
         fs::OpenOptions::new().write(true).open(&target)?;
@@ -180,26 +183,57 @@ fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if existing_permissions.is_none() {
+        if existing.is_none() {
             // Same mode as fs::write for a new file: 0o666 filtered by the umask.
             builder.permissions(fs::Permissions::from_mode(0o666));
         }
     }
-    let mut temporary = builder.tempfile_in(parent)?;
+    let Ok(mut temporary) = builder.tempfile_in(parent) else {
+        return fs::write(&target, content);
+    };
 
-    #[cfg(unix)]
-    {
-        if let Some(permissions) = existing_permissions {
-            temporary.as_file().set_permissions(permissions)?;
+    if let Some(metadata) = &existing {
+        if !rename_keeps_identity(metadata, &temporary.as_file().metadata()?) {
+            drop(temporary);
+            return fs::write(&target, content);
         }
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?;
     }
-    #[cfg(not(unix))]
-    let _ = existing_permissions;
 
     temporary.write_all(content)?;
     temporary.as_file().sync_all()?;
-    temporary.persist(&target).map_err(|error| error.error)?;
-    Ok(())
+    match temporary.persist(&target) {
+        Ok(_) => Ok(()),
+        Err(error) if renaming_over_is_impossible(&error.error) => {
+            drop(error.file);
+            fs::write(&target, content)
+        }
+        Err(error) => Err(error.error),
+    }
+}
+
+/// A rename replaces the inode: its owner and group become those of the
+/// temporary file, and other hard links keep the old content.
+#[cfg(unix)]
+fn rename_keeps_identity(existing: &fs::Metadata, temporary: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    existing.nlink() <= 1 && existing.uid() == temporary.uid() && existing.gid() == temporary.gid()
+}
+
+#[cfg(not(unix))]
+fn rename_keeps_identity(_existing: &fs::Metadata, _temporary: &fs::Metadata) -> bool {
+    true
+}
+
+/// A file bind-mounted on its own (containers) cannot be renamed over: the
+/// rename fails with EBUSY, or EXDEV when the mount crosses file systems.
+fn renaming_over_is_impossible(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ResourceBusy | io::ErrorKind::CrossesDevices
+    )
 }
 
 /// Follows symlinks without requiring the final target to exist, so writing
@@ -685,7 +719,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_failed_write_keeps_original_content() {
+    fn test_writable_file_in_read_only_directory_is_written_in_place() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = setup();
@@ -702,19 +736,112 @@ mod tests {
         });
         let edit = tools.file_edit(FileEditParams {
             path: path.to_string_lossy().to_string(),
-            before: "original".to_string(),
-            after: "replacement".to_string(),
+            before: "replacement".to_string(),
+            after: "edited".to_string(),
         });
 
         let content = fs::read_to_string(&path).unwrap();
         let entries = directory_entries(&locked);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
+        assert!(!write.is_error.unwrap_or(false), "{}", extract_text(&write));
+        assert!(!edit.is_error.unwrap_or(false), "{}", extract_text(&edit));
+        assert_eq!(content, "edited");
+        assert_eq!(entries, vec!["file.txt".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_file_in_read_only_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = setup();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: locked.join("new.txt").to_string_lossy().to_string(),
+            content: "content".to_string(),
+        });
+
+        let entries = directory_entries(&locked);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
         assert!(write.is_error.unwrap_or(false));
         assert!(extract_text(&write).starts_with("Failed to write"));
-        assert!(edit.is_error.unwrap_or(false));
-        assert_eq!(content, "original");
-        assert_eq!(entries, vec!["file.txt".to_string()]);
+        assert!(entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_hard_linked_file_is_written_in_place() {
+        let dir = setup();
+        let path = dir.path().join("file.txt");
+        let other = dir.path().join("other-name.txt");
+        fs::write(&path, "original").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        let tools = EditTools::new();
+
+        let edit = tools.file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "original".to_string(),
+            after: "edited".to_string(),
+        });
+
+        assert!(!edit.is_error.unwrap_or(false));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "edited");
+        assert_eq!(
+            directory_entries(dir.path()),
+            vec!["file.txt".to_string(), "other-name.txt".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_through_dangling_symlink_creates_its_target() {
+        let dir = setup();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink("missing.txt", &link).unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: link.to_string_lossy().to_string(),
+            content: "created".to_string(),
+        });
+
+        assert!(!write.is_error.unwrap_or(false), "{}", extract_text(&write));
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("missing.txt")).unwrap(),
+            "created"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_through_symlink_loop_is_refused() {
+        let dir = setup();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::os::unix::fs::symlink("second", &first).unwrap();
+        std::os::unix::fs::symlink("first", &second).unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: first.to_string_lossy().to_string(),
+            content: "content".to_string(),
+        });
+
+        assert!(write.is_error.unwrap_or(false));
+        assert_eq!(
+            directory_entries(dir.path()),
+            vec!["first".to_string(), "second".to_string()]
+        );
     }
 
     #[test]
