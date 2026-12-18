@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::conversation::message::{Message, MessageContentBlock, ProviderMetadata};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const THOUGHT_SIGNATURE_KEY: &str = "thoughtSignature";
 const SYNTHETIC_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
@@ -101,6 +101,17 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
         })
         .collect();
 
+    let unparseable_calls: HashSet<&str> = filtered
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            MessageContentBlock::ToolRequest(request) if request.tool_call.is_err() => {
+                Some(request.id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
     let active_loop_start_idx = filtered
         .iter()
         .enumerate()
@@ -167,6 +178,25 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
                             parts.push(json!({"text":format!("Error: {}", e)}));
                         }
                     },
+                    // Gemini refuses a function response that answers no function
+                    // call; the result of a call that went out as text (it could not
+                    // be parsed) goes out as text too.
+                    MessageContentBlock::ToolResponse(response)
+                        if unparseable_calls.contains(response.id.as_str()) =>
+                    {
+                        let text = match &response.tool_result {
+                            Ok(result) => result
+                                .content
+                                .iter()
+                                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            Err(e) => format!("Error: {}", e),
+                        };
+                        if !text.is_empty() {
+                            parts.push(json!({ "text": text }));
+                        }
+                    }
                     MessageContentBlock::ToolResponse(response) => match &response.tool_result {
                         Ok(result) => {
                             let mut tool_content = Vec::new();

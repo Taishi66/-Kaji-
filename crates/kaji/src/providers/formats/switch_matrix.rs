@@ -560,8 +560,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         && family.provider != target.provider()
         && scenario != EmptyAssistant;
     let responses_empty_id = target == Target::OpenAiResponses && scenario == EmptyId;
-    let google_unparseable = matches!(target, Target::Google | Target::VertexGoogle)
-        && matches!(scenario, UnparseableCall | UnparseableBesideValidCall);
     #[cfg(feature = "aws-providers")]
     let bedrock_ids = target == Target::Bedrock
         && (matches!(scenario, PunctuatedIds | EmptyId | LongId)
