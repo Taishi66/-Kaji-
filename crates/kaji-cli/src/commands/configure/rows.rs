@@ -364,6 +364,11 @@ impl ProviderInfo {
     }
 }
 
+/// A provider served from this machine.
+pub fn is_local_provider(id: &str) -> bool {
+    LOCAL_PROVIDERS.contains(&id)
+}
+
 pub fn provider_kind(
     id: &str,
     provider_type: ProviderType,

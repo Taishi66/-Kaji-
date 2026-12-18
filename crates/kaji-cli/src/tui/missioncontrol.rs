@@ -11,6 +11,7 @@ mod view;
 
 pub use view::{draw, footer_text, render, screen_lines, summary_text};
 
+use crate::session::waiting::waiting_text;
 use crate::tui::app::{App, ForgeThread, ToolApprovalRequest};
 use crate::tui::forge::{ForgeStatus, ForgeTask};
 use crate::tui::ui::sanitize_for_display;
@@ -627,7 +628,10 @@ fn main_row(
         .as_ref()
         .filter(|_| app.turn_active || app.turn_pending)
     {
-        (State::Running, format!("{} · Esc cancels", stall.status()))
+        (
+            State::Running,
+            format!("{} · Esc cancels", waiting_text(stall)),
+        )
     } else if app.turn_active || app.turn_pending {
         match app.current_tool() {
             Some(tool) => (State::Running, format!("tool: {}", one_line(tool))),

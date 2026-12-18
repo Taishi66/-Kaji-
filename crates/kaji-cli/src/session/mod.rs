@@ -11,6 +11,7 @@ pub mod slash_line;
 pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;
+pub mod waiting;
 
 use crate::session::task_execution_display::{
     format_task_execution_notification, TASK_EXECUTION_NOTIFICATION_TYPE,
@@ -1398,7 +1399,7 @@ impl CliSession {
         let _stall_printer = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut last = String::new();
             while let Ok(stall) = stalls.recv().await {
-                let status = stall.status();
+                let status = waiting::waiting_text(&stall);
                 if status != last {
                     eprintln!("kaji: {status} (Ctrl+C cancels)");
                     last = status;

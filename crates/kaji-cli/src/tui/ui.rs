@@ -1,3 +1,4 @@
+use crate::session::waiting::waiting_text;
 use crate::tui::app::{self, App, ChatLine, Focus, Modal, RoledLine, Sender};
 use crate::tui::chatcache::AgentRender;
 use crate::tui::explorer::ExplorerState;
@@ -504,7 +505,7 @@ fn loader_line(app: &App) -> Option<Line<'static>> {
         Some(stall) => format!(
             "{} 思 {} · Esc cancels",
             theme::enso_frame(elapsed),
-            stall.status()
+            waiting_text(stall)
         ),
         None => format!(
             "{} 思 thinking · {}s",
@@ -607,35 +608,47 @@ fn line_wrapped_rows(line: &Line, width: u16) -> usize {
         .line_count(width)
 }
 
+/// The composer's title during a turn. `Esc cancels` always shows: the
+/// waiting text is what gets cut when the width runs out.
+fn turn_title(elapsed: u64, waiting: Option<&str>, room: usize) -> String {
+    let head = format!(" {} {elapsed}s", theme::ELAPSED_GLYPH);
+    let tail = " — Esc cancels ";
+    let separator = " — ";
+    let fixed = gitstatus::display_width(&head)
+        + gitstatus::display_width(separator)
+        + gitstatus::display_width(tail);
+    match waiting.map(|text| gitstatus::truncate_cells(text, room.saturating_sub(fixed))) {
+        Some(text) if !text.is_empty() => format!("{head}{separator}{text}{tail}"),
+        _ => format!("{head}{tail}"),
+    }
+}
+
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
+    let queued = (app.steer_len() > 0).then(|| {
+        format!(
+            " {} {} queued — Ctrl+S ",
+            theme::STEER_GLYPH,
+            app.steer_len()
+        )
+    });
+    let queued_width = queued.as_deref().map_or(0, gitstatus::display_width);
     let (title, title_style) = if app.turn_active {
         let elapsed = app.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let stalled = app
-            .provider_stall
-            .as_ref()
-            .map(|stall| format!(" — {}", stall.status()))
-            .unwrap_or_default();
+        let waiting = app.provider_stall.as_ref().map(waiting_text);
         (
-            format!(
-                " {} {elapsed}s{stalled} — Esc cancels ",
-                theme::ELAPSED_GLYPH
+            turn_title(
+                elapsed,
+                waiting.as_deref(),
+                usize::from(area.width).saturating_sub(queued_width),
             ),
             theme::accent(),
         )
     } else {
         (" message ".to_string(), theme::title())
     };
-    let (title, title_style) = if app.steer_len() > 0 {
-        (
-            format!(
-                "{title} {} {} queued — Ctrl+S ",
-                theme::STEER_GLYPH,
-                app.steer_len()
-            ),
-            theme::accent(),
-        )
-    } else {
-        (title, title_style)
+    let (title, title_style) = match queued {
+        Some(queued) => (format!("{title}{queued}"), theme::accent()),
+        None => (title, title_style),
     };
     let block = Block::default()
         .borders(Borders::TOP)
@@ -5444,6 +5457,73 @@ mod tests {
         let screen = rendered(&app, 80, 12);
         assert!(screen.contains("▸ model-39"), "got:\n{screen}");
         assert!(!screen.contains("model-00"), "got:\n{screen}");
+    }
+
+    fn waiting_on(provider: &str) -> App {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        app.turn_started = Some(std::time::Instant::now());
+        app.provider_stall = Some(kaji::agents::provider_stall::ProviderStall {
+            session_id: None,
+            provider: provider.to_string(),
+            waited: std::time::Duration::from_secs(30),
+            retry: 0,
+            retries: 0,
+            kind: kaji_providers::retry::StallKind::StillWaiting,
+        });
+        app
+    }
+
+    fn composer_title(screen: &str) -> String {
+        screen
+            .lines()
+            .find(|line| line.contains(theme::ELAPSED_GLYPH))
+            .unwrap_or_else(|| panic!("no composer title:\n{screen}"))
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn esc_cancels_stays_in_the_composer_title_at_every_width() {
+        let _theme = theme::test_guard();
+        let app = waiting_on("ollama");
+        for width in [60, 80, 120] {
+            let screen = rendered(&app, width, 20);
+            let title = composer_title(&screen);
+            assert!(title.contains("— Esc cancels"), "{width}: {title}");
+            assert!(title.contains("waiting for ollama"), "{width}: {title}");
+            assert!(
+                title.chars().count() <= usize::from(width),
+                "{width}: {title}"
+            );
+        }
+        let title = composer_title(&rendered(&app, 200, 20));
+        assert!(
+            title.contains("waiting for ollama — no reply after 30s (a local model may be loading"),
+            "{title}"
+        );
+    }
+
+    #[test]
+    fn a_remote_provider_wait_has_no_loading_guess() {
+        let _theme = theme::test_guard();
+        let app = waiting_on("openai");
+        let title = composer_title(&rendered(&app, 120, 20));
+        assert!(
+            title.contains("waiting for openai — no reply after 30s — Esc cancels"),
+            "{title}"
+        );
+        assert!(!rendered(&app, 120, 20).contains("loading"));
+    }
+
+    #[test]
+    fn esc_cancels_survives_a_queued_steer_at_60_columns() {
+        let _theme = theme::test_guard();
+        let mut app = waiting_on("ollama");
+        app.queue_steer("also check the README");
+        let title = composer_title(&rendered(&app, 60, 20));
+        assert!(title.contains("— Esc cancels"), "{title}");
+        assert!(title.contains("1 queued"), "{title}");
     }
 
     fn picker_with_gpt_4o_in_use(app: &mut App) {
