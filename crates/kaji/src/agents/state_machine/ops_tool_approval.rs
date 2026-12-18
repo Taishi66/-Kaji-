@@ -283,6 +283,11 @@ impl Operation for ToolApprovalOperation<'_> {
                             "Confirmation channel closed for request {}", request.id
                         ))?,
                     };
+                    crate::error_journal::user_answer(
+                        crate::telemetry_metrics::AgentLoop::StateMachine,
+                        &tool_call.name,
+                        &confirmation.permission,
+                    );
                     live_answer = Some(confirmation.permission.clone());
                     denial_note = self
                         .confirmation_router

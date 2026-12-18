@@ -179,7 +179,7 @@ impl<'a> ToolExecutionOperation<'a> {
         session: &Session,
         span: tracing::Span,
         tool_call_id: String,
-        tool_timer: Option<crate::telemetry_metrics::ToolCall>,
+        mut tool_timer: Option<crate::telemetry_metrics::ToolCall>,
     ) -> ToolCallResult {
         let hook_manager = self.hook_manager.clone();
         let recorder = self.turn_recorder();
@@ -192,6 +192,9 @@ impl<'a> ToolExecutionOperation<'a> {
             .map(|arguments| serde_json::Value::Object(arguments.clone()));
         let category = categorize_tool(&tool_name);
         let future = async move {
+            if let Some(tool_timer) = tool_timer.as_mut() {
+                tool_timer.runs_now();
+            }
             let result =
                 crate::agents::large_response_handler::process_tool_response(result.result.await);
             if let Some(tool_timer) = tool_timer {

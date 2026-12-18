@@ -109,6 +109,93 @@ fn a_provider_error_carries_its_status_and_a_stall_is_its_own_category() {
     assert!(!is_stall(&ProviderError::ServerError("boom".to_string())));
 }
 
+#[test]
+fn every_provider_answer_keeps_its_status_and_a_missing_model_is_named() {
+    use kaji_providers::http_status::map_http_error_to_provider_error;
+    use reqwest::StatusCode;
+    let url = "http://127.0.0.1:1/v1/chat/completions";
+    let answered = |status: StatusCode, payload: serde_json::Value| {
+        let error = map_http_error_to_provider_error(status, Some(payload), url);
+        (http_status_of(&error), error_kind_of(&error))
+    };
+    assert_eq!(
+        answered(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "model \"qwen9\" not found, try pulling it first"})
+        ),
+        (Some(404), "model_not_found")
+    );
+    assert_eq!(
+        answered(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": {"message": "The model `gpt-x` does not exist"}})
+        ),
+        (Some(400), "model_not_found")
+    );
+    assert_eq!(
+        answered(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "no route"})
+        )
+        .0,
+        Some(404)
+    );
+    assert_eq!(
+        answered(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": {"message": "unknown field"}})
+        ),
+        (Some(400), "invalid_request")
+    );
+    assert_eq!(
+        answered(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "boom"})
+        )
+        .0,
+        Some(500)
+    );
+    assert_eq!(
+        answered(
+            StatusCode::PAYMENT_REQUIRED,
+            serde_json::json!({"error": "x"})
+        )
+        .0,
+        Some(402)
+    );
+    assert_eq!(
+        status_in("Request failed: 3 tool calls (100 tokens) dropped"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_missing_model_is_journaled_with_its_status_and_kind() {
+    let session_id = format!("journal-model-{}", uuid::Uuid::now_v7());
+    let scope = Scope {
+        session_id: Arc::from(session_id.as_str()),
+        agent_loop: AgentLoop::Legacy,
+        replay: false,
+    };
+    let error = kaji_providers::http_status::map_http_error_to_provider_error(
+        reqwest::StatusCode::NOT_FOUND,
+        Some(serde_json::json!({"error": "model \"qwen9\" not found"})),
+        "http://127.0.0.1:1/api/chat",
+    );
+    let stream = scoped(
+        scope,
+        futures::stream::once(async move {
+            provider_error(AgentLoop::Legacy, "ollama", "qwen9", &error, 0);
+        }),
+    );
+    futures::StreamExt::collect::<Vec<_>>(stream).await;
+    let entries = entries_of(&session_id);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].category, Category::ProviderError);
+    assert_eq!(entries[0].context["http_status"], 404);
+    assert_eq!(entries[0].context["error_kind"], "model_not_found");
+}
+
 fn entries_of(session_id: &str) -> Vec<Entry> {
     read_entries(&journal_path())
         .into_iter()

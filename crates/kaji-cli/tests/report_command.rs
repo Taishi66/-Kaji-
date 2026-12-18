@@ -150,3 +150,42 @@ fn the_report_is_written_when_the_config_and_team_file_are_broken() {
     assert!(markdown.contains("| config_error |"), "{markdown}");
     assert!(markdown.contains("## kaji doctor (offline)"), "{markdown}");
 }
+
+fn journal_lines(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("errors"))
+            {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                found.extend(text.lines().map(str::to_string));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, &mut found);
+    found
+}
+
+/// A failed check is the answer `kaji configure --check` was asked for, not
+/// an error of the command.
+#[test]
+fn a_check_that_finds_a_problem_is_not_a_command_error() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let check = kaji(root, &["configure", "--check", "--offline"])
+        .env_remove("KAJI_PROVIDER")
+        .env_remove("KAJI_MODEL")
+        .output()
+        .unwrap();
+    assert!(!check.status.success(), "{check:?}");
+    let lines = journal_lines(root);
+    assert!(
+        lines.iter().all(|line| !line.contains("command_error")),
+        "{lines:?}"
+    );
+}

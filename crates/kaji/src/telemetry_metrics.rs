@@ -465,6 +465,13 @@ impl ToolCall {
         }
     }
 
+    /// Restarts the clock when the call's result is first awaited: a call
+    /// dispatched while the turn still waits for the user to approve another
+    /// one does not run, and that wait is not its duration.
+    pub fn runs_now(&mut self) {
+        self.started = Instant::now();
+    }
+
     /// A call a policy hook refused before it ran.
     pub fn deny(mut self) {
         crate::error_journal::permission_refusal(Some(self.agent_loop), &self.tool, "hook", None);

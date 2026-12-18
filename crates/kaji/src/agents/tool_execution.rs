@@ -268,6 +268,11 @@ impl Agent {
                     _ = cancel.cancelled() => break,
                     answer = confirmation_rx => answer,
                 }.map_err(|_| anyhow::anyhow!("Confirmation channel closed for request {}", request.id))?;
+                crate::error_journal::user_answer(
+                    crate::telemetry_metrics::AgentLoop::Legacy,
+                    &tool_call.name,
+                    &confirmation.permission,
+                );
 
                 if let Some(finding_id) = get_security_finding_id_from_results(&request.id, inspection_results) {
                     let action = if confirmation.permission.allows_execution() { "ALLOW" } else { "BLOCK" };
@@ -560,5 +565,193 @@ mod tests {
             approval.inspect("cargo build").await,
             crate::tool_inspection::InspectionAction::RequireApproval(None)
         );
+    }
+
+    const LOOPS: [Option<&str>; 2] = [None, Some("1")];
+
+    /// One turn in approve mode on `loop_flag`'s loop: the model calls
+    /// `calls` at once, `allowed` tools run without asking, `refused` ones
+    /// are never allowed, and every prompt is answered with `answer` after
+    /// `answer_after`. Returns what the turn journaled.
+    async fn journaled_turn(
+        loop_flag: Option<&str>,
+        calls: &[&str],
+        allowed: &[&str],
+        refused: &[&str],
+        answer: Permission,
+        answer_after: std::time::Duration,
+    ) -> Vec<crate::error_journal::Entry> {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", loop_flag)]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("errors.jsonl");
+        let _journal = crate::error_journal::redirect_for_test(journal.clone());
+        let permission_manager = Arc::new(PermissionManager::new(dir.path().join("permission")));
+        let session_manager = Arc::new(SessionManager::new(dir.path().join("sessions")));
+        let agent = Agent::with_config(AgentConfig::new(
+            Arc::clone(&session_manager),
+            Arc::clone(&permission_manager),
+            None,
+            KajiMode::Approve,
+            true,
+            KajiPlatform::KajiCli,
+        ));
+        let session = session_manager
+            .create_session(
+                PathBuf::default(),
+                "journaled-approval".to_string(),
+                SessionType::User,
+                KajiMode::Approve,
+            )
+            .await
+            .unwrap();
+        crate::agents::offered_tools_fixture::offer_tools(&agent, "developer", calls).await;
+        for tool in allowed {
+            permission_manager.update_user_permission(
+                tool,
+                crate::config::permission::PermissionLevel::AlwaysAllow,
+            );
+        }
+        for tool in refused {
+            permission_manager.update_user_permission(
+                tool,
+                crate::config::permission::PermissionLevel::NeverAllow,
+            );
+        }
+        let mut request = Message::assistant();
+        for (index, tool) in calls.iter().enumerate() {
+            request = request.with_tool_request(
+                format!("call-{index}"),
+                Ok(CallToolRequestParams::new(tool.to_string())
+                    .with_arguments(object!({ "command": "fixture" }))),
+            );
+        }
+        let provider = Arc::new(ScriptedProvider::new(vec![request]));
+        agent
+            .update_provider(provider, ModelConfig::new("scripted-model"), &session.id)
+            .await
+            .unwrap();
+
+        let stream = agent
+            .reply(
+                Message::user().with_text("run them"),
+                SessionConfig {
+                    id: session.id.clone(),
+                    schedule_id: None,
+                    max_turns: Some(2),
+                    retry_config: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::pin!(stream);
+        while let Some(event) = stream.next().await {
+            let Ok(AgentEvent::Message(message)) = event else {
+                continue;
+            };
+            for content in &message.content {
+                if let MessageContent::ActionRequired(action) = content {
+                    if let ActionRequiredData::ToolConfirmation { id, .. } = &action.data {
+                        tokio::time::sleep(answer_after).await;
+                        agent
+                            .handle_confirmation(
+                                id.clone(),
+                                PermissionConfirmation {
+                                    principal_type: PrincipalType::Tool,
+                                    permission: answer.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        crate::error_journal::read_entries(&journal)
+    }
+
+    fn journaled(
+        entries: &[crate::error_journal::Entry],
+        category: crate::error_journal::Category,
+    ) -> Vec<String> {
+        entries
+            .iter()
+            .filter(|entry| entry.category == category)
+            .filter_map(|entry| entry.context.get("tool").and_then(|tool| tool.as_str()))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A call that runs at once waits, unpolled, while the user answers the
+    /// prompt of another call of the same turn: that wait is not its duration.
+    #[tokio::test]
+    async fn a_tool_duration_leaves_out_the_wait_for_another_calls_approval() {
+        let wait = std::time::Duration::from_millis(600);
+        for loop_flag in LOOPS {
+            let entries = journaled_turn(
+                loop_flag,
+                &["failing_probe", "shell"],
+                &["failing_probe"],
+                &[],
+                Permission::AllowOnce,
+                wait,
+            )
+            .await;
+            let failure = entries
+                .iter()
+                .find(|entry| entry.category == crate::error_journal::Category::ToolFailure)
+                .unwrap_or_else(|| panic!("{loop_flag:?}: no tool failure in {entries:?}"));
+            assert_eq!(failure.context["tool"], "failing_probe", "{loop_flag:?}");
+            let duration_ms = failure.context["duration_ms"].as_u64().unwrap();
+            assert!(
+                duration_ms < wait.as_millis() as u64,
+                "{loop_flag:?}: {duration_ms} ms includes the approval wait"
+            );
+        }
+    }
+
+    /// The user declining a prompt is a `user_denial`; a rule refusing a
+    /// connector write is a `permission_refusal`, never a user's refusal.
+    #[tokio::test]
+    async fn a_declined_prompt_and_a_rule_refusal_are_journaled_apart() {
+        use crate::error_journal::Category;
+        for loop_flag in LOOPS {
+            let declined = journaled_turn(
+                loop_flag,
+                &["gitlab_write"],
+                &[],
+                &[],
+                Permission::DenyOnce,
+                std::time::Duration::ZERO,
+            )
+            .await;
+            assert_eq!(
+                journaled(&declined, Category::UserDenial),
+                ["gitlab_write"],
+                "{loop_flag:?}: {declined:?}"
+            );
+            assert!(
+                journaled(&declined, Category::PermissionRefusal).is_empty(),
+                "{loop_flag:?}: {declined:?}"
+            );
+
+            let refused = journaled_turn(
+                loop_flag,
+                &["gitlab_write"],
+                &[],
+                &["gitlab_write"],
+                Permission::DenyOnce,
+                std::time::Duration::ZERO,
+            )
+            .await;
+            assert_eq!(
+                journaled(&refused, Category::PermissionRefusal),
+                ["gitlab_write"],
+                "{loop_flag:?}: {refused:?}"
+            );
+            assert!(
+                journaled(&refused, Category::UserDenial).is_empty(),
+                "{loop_flag:?}: {refused:?}"
+            );
+        }
     }
 }

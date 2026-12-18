@@ -45,6 +45,7 @@ pub enum Category {
     ProviderError,
     ToolFailure,
     PermissionRefusal,
+    UserDenial,
     SandboxRefusal,
     ConnectorError,
     ConfigError,
@@ -55,10 +56,11 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 10] = [
+    pub const ALL: [Category; 11] = [
         Category::ProviderError,
         Category::ToolFailure,
         Category::PermissionRefusal,
+        Category::UserDenial,
         Category::SandboxRefusal,
         Category::ConnectorError,
         Category::ConfigError,
@@ -73,6 +75,7 @@ impl Category {
             Category::ProviderError => "provider_error",
             Category::ToolFailure => "tool_failure",
             Category::PermissionRefusal => "permission_refusal",
+            Category::UserDenial => "user_denial",
             Category::SandboxRefusal => "sandbox_refusal",
             Category::ConnectorError => "connector_error",
             Category::ConfigError => "config_error",
@@ -218,6 +221,7 @@ fn http_status_of(error: &ProviderError) -> Option<u16> {
     match error {
         ProviderError::RateLimitExceeded { .. } => Some(429),
         ProviderError::EndpointNotFound(_) => Some(404),
+        ProviderError::CreditsExhausted { .. } => Some(402),
         ProviderError::Authentication(message)
         | ProviderError::ServerError(message)
         | ProviderError::RequestFailed(message)
@@ -229,12 +233,23 @@ fn http_status_of(error: &ProviderError) -> Option<u16> {
 fn status_in(message: &str) -> Option<u16> {
     static STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = STATUS.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(?:status(?: code)?:?|http)\s*\(?([1-5]\d\d)\b")
-            .expect("static status pattern")
+        regex::Regex::new(
+            r"(?i)\b(?:status(?: code)?:?|http)\s*\(?([1-5]\d\d)\b|\(([45]\d\d)(?:\)|\s+[a-z])",
+        )
+        .expect("static status pattern")
     });
     pattern
         .captures(message)
-        .and_then(|captures| captures[1].parse().ok())
+        .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
+        .and_then(|status| status.as_str().parse().ok())
+}
+
+fn error_kind_of(error: &ProviderError) -> &'static str {
+    if kaji_providers::http_status::is_model_not_found(error) {
+        "model_not_found"
+    } else {
+        error.telemetry_type()
+    }
 }
 
 fn is_stall(error: &ProviderError) -> bool {
@@ -264,7 +279,7 @@ pub fn provider_error(
     retries: u64,
 ) {
     PROVIDER_FAILED.store(true, Ordering::Relaxed);
-    let kind = error.telemetry_type();
+    let kind = error_kind_of(error);
     let status = http_status_of(error);
     let category = if is_stall(error) {
         Category::StreamStall
@@ -329,6 +344,28 @@ pub fn permission_refusal(
             ("tool", Value::from(tool.as_str())),
             ("rule_kind", Value::from(rule_kind)),
             ("rule", rule.map(Value::from).unwrap_or(Value::Null)),
+        ]),
+    );
+}
+
+/// Journals the user's answer to an approval prompt when it refused the
+/// call; no rule was involved.
+pub fn user_answer(agent_loop: AgentLoop, tool: &str, answer: &crate::permission::Permission) {
+    use crate::permission::Permission;
+    let decision = match answer {
+        Permission::DenyOnce => "deny_once",
+        Permission::AlwaysDeny => "always_deny",
+        Permission::Cancel => "cancel",
+        Permission::AllowOnce | Permission::AllowSession | Permission::AlwaysAllow => return,
+    };
+    let tool = tool_label(tool);
+    record(
+        Category::UserDenial,
+        Some(agent_loop),
+        format!("{tool} declined by the user ({decision})"),
+        context([
+            ("tool", Value::from(tool.as_str())),
+            ("decision", Value::from(decision)),
         ]),
     );
 }

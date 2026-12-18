@@ -178,6 +178,31 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
     mentions_prompt_input_tokens && mentions_limit && mentions_overflow
 }
 
+/// Start of the error of a request refused because the provider does not
+/// know the model it names.
+pub const MODEL_NOT_FOUND: &str = "Model not found";
+
+pub fn is_model_not_found(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::RequestFailed(message) if message.starts_with(MODEL_NOT_FOUND))
+}
+
+/// A 404 whose answer mentions the model is about the model; a 400 has to
+/// say the model is unknown.
+fn names_a_missing_model(status: StatusCode, message: &str) -> bool {
+    let text = message.to_lowercase();
+    text.contains("model")
+        && (status == StatusCode::NOT_FOUND
+            || [
+                "not found",
+                "does not exist",
+                "no such model",
+                "unknown model",
+                "invalid model",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase)))
+}
+
 pub fn map_http_error_to_provider_error(
     status: StatusCode,
     payload: Option<Value>,
@@ -203,10 +228,16 @@ pub fn map_http_error_to_provider_error(
             status,
             extract_message()
         )),
-        StatusCode::NOT_FOUND => ProviderError::RequestFailed(format!(
-            "Resource not found (404) at {url}: {}",
-            extract_message()
-        )),
+        StatusCode::NOT_FOUND => {
+            let message = extract_message();
+            if names_a_missing_model(status, &message) {
+                ProviderError::RequestFailed(format!("{MODEL_NOT_FOUND} (404) at {url}: {message}"))
+            } else {
+                ProviderError::RequestFailed(format!(
+                    "Resource not found (404) at {url}: {message}"
+                ))
+            }
+        }
         StatusCode::PAYMENT_REQUIRED => ProviderError::CreditsExhausted {
             details: extract_message(),
             top_up_url: None,
@@ -216,6 +247,8 @@ pub fn map_http_error_to_provider_error(
             let payload_str = extract_message();
             if is_context_length_exceeded_message(&payload_str) {
                 ProviderError::ContextLengthExceeded(payload_str)
+            } else if names_a_missing_model(status, &payload_str) {
+                ProviderError::RequestFailed(format!("{MODEL_NOT_FOUND} (400): {payload_str}"))
             } else {
                 ProviderError::RequestFailed(format!("Bad request (400): {}", payload_str))
             }
@@ -312,6 +345,39 @@ pub async fn handle_response(response: Response) -> Result<Value, ProviderError>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_missing_model_is_told_apart_from_a_missing_endpoint() {
+        let url = "http://127.0.0.1:11434/v1/chat/completions";
+        let missing = [
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "model \"qwen9\" not found, try pulling it first"}),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": {"type": "not_found_error", "message": "model: claude-x"}}),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "The model `gpt-x` does not exist"}}),
+            ),
+        ];
+        for (status, payload) in missing {
+            let error = map_http_error_to_provider_error(status, Some(payload), url);
+            assert!(is_model_not_found(&error), "{error}");
+        }
+        for (status, payload) in [
+            (StatusCode::NOT_FOUND, json!({"error": "page not found"})),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "unknown field `foo`"}}),
+            ),
+        ] {
+            let error = map_http_error_to_provider_error(status, Some(payload), url);
+            assert!(!is_model_not_found(&error), "{error}");
+        }
+    }
 
     fn empty_headers() -> HeaderMap {
         HeaderMap::new()

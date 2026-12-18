@@ -54,6 +54,11 @@ impl McpClientTrait for OfferedTools {
         _arguments: Option<JsonObject>,
         _cancellation_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
+        if name.starts_with("failing") {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "{name} failed"
+            ))]));
+        }
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "{name} ran"
         ))]))
