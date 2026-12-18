@@ -4,14 +4,13 @@
 //! happen leaves the session on its model, and a switch made while a turn is
 //! running applies from the next turn. Every scenario runs in both loops.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
 use rmcp::model::{CallToolRequestParams, Tool};
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::agent_reply::next_confirmation;
@@ -24,6 +23,7 @@ use crate::conversation::message::Message;
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{stream_from_single_message, MessageStream, Provider};
+use crate::providers::formats::wire_check::{anthropic_violations, array, openai_violations};
 use crate::session::{SessionManager, SessionType};
 use kaji_providers::conversation::token_usage::{ProviderUsage, Usage};
 use kaji_providers::errors::ProviderError;
@@ -194,7 +194,7 @@ fn wire_violations(
             tools,
             anthropic::AnthropicFormatOptions::default(),
         ) {
-            Ok(request) => anthropic_violations(&request),
+            Ok(request) => anthropic_violations(&request, ANTHROPIC_SIGNATURE),
             Err(error) => vec![format!("request not built: {error}")],
         },
         Wire::OpenAiChat => match openai::create_request(
@@ -209,130 +209,6 @@ fn wire_violations(
             Err(error) => vec![format!("request not built: {error}")],
         },
     }
-}
-
-fn array(value: &Value) -> &[Value] {
-    value.as_array().map(Vec::as_slice).unwrap_or_default()
-}
-
-fn anthropic_tool_id_accepted(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// Roles, block types, tool id syntax, each `tool_use` answered by the next
-/// message and each `tool_result` answering the previous one, and thinking
-/// signatures this server issued itself.
-fn anthropic_violations(request: &Value) -> Vec<String> {
-    const BLOCKS: [&str; 7] = [
-        "text",
-        "image",
-        "document",
-        "tool_use",
-        "tool_result",
-        "thinking",
-        "redacted_thinking",
-    ];
-    let messages = array(&request["messages"]);
-    let mut violations = Vec::new();
-    let ids_of = |message: &Value, block: &str, field: &str| -> Vec<String> {
-        array(&message["content"])
-            .iter()
-            .filter(|content| content["type"] == block)
-            .map(|content| content[field].as_str().unwrap_or_default().to_string())
-            .collect()
-    };
-    for (index, message) in messages.iter().enumerate() {
-        let role = message["role"].as_str().unwrap_or_default();
-        if role != "user" && role != "assistant" {
-            violations.push(format!("message {index}: role {role:?}"));
-        }
-        for content in array(&message["content"]) {
-            let kind = content["type"].as_str().unwrap_or_default();
-            if !BLOCKS.contains(&kind) {
-                violations.push(format!("message {index}: block {kind:?}"));
-            }
-            if kind == "thinking" && content["signature"].as_str() != Some(ANTHROPIC_SIGNATURE) {
-                violations.push(format!(
-                    "message {index}: thinking signature {} not issued by this server",
-                    content["signature"]
-                ));
-            }
-        }
-        let uses = ids_of(message, "tool_use", "id");
-        let results = ids_of(message, "tool_result", "tool_use_id");
-        for id in uses.iter().chain(&results) {
-            if !anthropic_tool_id_accepted(id) {
-                violations.push(format!("message {index}: tool id {id:?}"));
-            }
-        }
-        if !uses.is_empty() {
-            let answered = messages
-                .get(index + 1)
-                .map(|next| ids_of(next, "tool_result", "tool_use_id"))
-                .unwrap_or_default();
-            for id in uses.iter().filter(|id| !answered.contains(id)) {
-                violations.push(format!("message {index}: tool_use {id:?} unanswered"));
-            }
-        }
-        if !results.is_empty() {
-            let asked = index
-                .checked_sub(1)
-                .and_then(|previous| messages.get(previous))
-                .map(|previous| ids_of(previous, "tool_use", "id"))
-                .unwrap_or_default();
-            for id in results.iter().filter(|id| !asked.contains(id)) {
-                violations.push(format!(
-                    "message {index}: tool_result {id:?} answers nothing"
-                ));
-            }
-        }
-    }
-    violations
-}
-
-/// Roles, content part types, and each assistant `tool_calls` answered by
-/// the `tool` messages right after it, none of them left over.
-fn openai_violations(request: &Value) -> Vec<String> {
-    let messages = array(&request["messages"]);
-    let mut violations = Vec::new();
-    let mut open_calls: HashSet<String> = HashSet::new();
-    for (index, message) in messages.iter().enumerate() {
-        let role = message["role"].as_str().unwrap_or_default();
-        if !["system", "user", "assistant", "tool"].contains(&role) {
-            violations.push(format!("message {index}: role {role:?}"));
-        }
-        for part in array(&message["content"]) {
-            let kind = part["type"].as_str().unwrap_or_default();
-            if kind != "text" && kind != "image_url" {
-                violations.push(format!("message {index}: content part {kind:?}"));
-            }
-        }
-        if role == "tool" {
-            let id = message["tool_call_id"].as_str().unwrap_or_default();
-            if !open_calls.remove(id) {
-                violations.push(format!("message {index}: tool {id:?} answers nothing"));
-            }
-            continue;
-        }
-        for id in open_calls.drain() {
-            violations.push(format!("message {index}: tool call {id:?} unanswered"));
-        }
-        if role == "assistant" {
-            if message.get("content").is_none() && message.get("tool_calls").is_none() {
-                violations.push(format!("message {index}: empty assistant message"));
-            }
-            for call in array(&message["tool_calls"]) {
-                open_calls.insert(call["id"].as_str().unwrap_or_default().to_string());
-            }
-        }
-    }
-    for id in open_calls {
-        violations.push(format!("last message: tool call {id:?} unanswered"));
-    }
-    violations
 }
 
 fn add_call(id: &str, amount: i64) -> Message {

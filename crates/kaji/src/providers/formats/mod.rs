@@ -30,6 +30,10 @@ pub mod google {
     }
 }
 pub mod openrouter;
+#[cfg(test)]
+mod switch_matrix;
+#[cfg(test)]
+pub(crate) mod wire_check;
 pub mod snowflake {
     pub use kaji_providers::formats::snowflake::*;
 }
