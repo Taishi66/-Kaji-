@@ -57,9 +57,15 @@ impl ModelStage {
     }
 
     /// The list and catalog of a provider: the models kaji recommends first,
-    /// then the rest in the provider's order.
+    /// then the rest in the provider's order, without the models that cannot
+    /// chat. The model in use does not move the order: Enter by reflex on the
+    /// top row must not be a switch to it.
     pub fn ready(provider: &str, list: ModelList, catalog: ModelCatalog) -> ModelStage {
-        let mut ordered: Vec<String> = catalog
+        let unbiased = ModelCatalog {
+            current_model: None,
+            ..catalog.clone()
+        };
+        let mut ordered: Vec<String> = unbiased
             .recommended()
             .into_iter()
             .filter(|name| list.contains(name))
@@ -69,6 +75,7 @@ impl ModelStage {
                 ordered.push(name.clone());
             }
         }
+        ordered.retain(|name| rows::is_chat_model(name));
         ModelStage::Ready {
             provider: provider.to_string(),
             list,
@@ -88,6 +95,8 @@ pub enum PickerKey {
         model: String,
         list: Option<ModelList>,
     },
+    /// The model chosen is the one in use: nothing to switch.
+    AlreadyUsing(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +300,11 @@ impl ModelPicker {
                 let provider = provider.clone();
                 let list = list.clone();
                 match self.model_rows().get(self.selected) {
+                    Some(ModelRow::Listed(model) | ModelRow::Typed(model))
+                        if self.is_current_provider(&provider) && *model == self.current_model =>
+                    {
+                        PickerKey::AlreadyUsing(model.clone())
+                    }
                     Some(ModelRow::Listed(model) | ModelRow::Typed(model)) => PickerKey::Choose {
                         provider,
                         model: model.clone(),

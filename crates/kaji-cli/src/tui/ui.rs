@@ -5446,6 +5446,50 @@ mod tests {
         assert!(!screen.contains("model-00"), "got:\n{screen}");
     }
 
+    fn picker_with_gpt_4o_in_use(app: &mut App) {
+        app.model = "gpt-4o".to_string();
+        app.open_model_picker();
+        app.model_picker_providers("openai", crate::tui::modelpicker::fixtures::providers());
+        app.on_event(&key(KeyCode::Enter));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::models(
+            "openai",
+            crate::session::model_switch::ModelSource::Live,
+            &[
+                "gpt-4.1",
+                "gpt-4o",
+                "text-embedding-3-small",
+                "bge-reranker-v2",
+                "o3",
+            ],
+            Some("gpt-4o"),
+        ));
+    }
+
+    #[test]
+    fn the_model_in_use_keeps_its_place_and_no_embedding_model_is_offered() {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        picker_with_gpt_4o_in_use(&mut app);
+        let models = frame_rows(&rendered(&app, 80, 16)).join("\n");
+        assert_eq!(models, MODEL_PICKER_IN_USE_80, "got:\n{models}");
+        for width in [60, 120] {
+            let screen = rendered(&app, width, 16);
+            let rows = frame_rows(&screen);
+            assert_eq!(rows.len(), 3 + 2, "{width}: got:\n{screen}");
+            for row in &rows[1..rows.len() - 1] {
+                assert!(row.starts_with('│') && row.ends_with('│'), "{width}: {row}");
+            }
+            assert!(rows[2].starts_with("│▸ gpt-4o"), "{width}: got:\n{screen}");
+        }
+    }
+
+    const MODEL_PICKER_IN_USE_80: &str = "\
+╭ model · openai ──────────────────────────────────────────────────────────╮
+│  gpt-4.1                               128k ctx price n/a        tools ✓ │
+│▸ gpt-4o                    in use      128k ctx price n/a        tools ✓ │
+│  o3                                    128k ctx price n/a        tools ✓ │
+╰ ↑↓ select · type filter · Enter switch · ← providers · Esc cancel ───────╯";
+
     const MODEL_PICKER_PROVIDERS_80: &str = "\
 ╭ model · provider ────────────────────────────────────────────────────────╮
 │▸ OpenAI               ✓ key in environment · in use                      │

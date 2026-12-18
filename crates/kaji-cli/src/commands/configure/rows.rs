@@ -753,6 +753,13 @@ pub fn provider_group_screen(
     Screen::new(group.title(), rows, default, visible)
 }
 
+/// Model lists give names only, so a model that cannot hold a conversation
+/// (embedding, reranking) is told by its name.
+pub fn is_chat_model(id: &str) -> bool {
+    let id = id.to_lowercase();
+    !id.contains("embed") && !id.contains("rerank")
+}
+
 /// What the model screens know about one model; unknown facts stay `None`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelFacts {
@@ -807,9 +814,7 @@ impl ModelCatalog {
 
     /// The models a session can chat with: embedding models are left out.
     fn chat_models(&self) -> impl Iterator<Item = &ModelFacts> {
-        self.models
-            .iter()
-            .filter(|model| !model.id.to_lowercase().contains("embed"))
+        self.models.iter().filter(|model| is_chat_model(&model.id))
     }
 
     /// A model kaji has a reason to recommend: in use, the provider's default

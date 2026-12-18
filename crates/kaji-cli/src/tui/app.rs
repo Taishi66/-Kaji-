@@ -2428,6 +2428,11 @@ impl App {
                 Action::None
             }
             PickerKey::LoadModels(provider) => Action::ModelList(provider),
+            PickerKey::AlreadyUsing(model) => {
+                self.model_picker = None;
+                self.push_system(&format!("already using {model}"));
+                Action::None
+            }
             PickerKey::Choose {
                 provider,
                 model,
@@ -13131,6 +13136,35 @@ mod tests {
         );
         assert_eq!(listed.map(|list| list.provider), Some("openai".to_string()));
         assert!(app.model_picker.is_none(), "the picker closes on a choice");
+    }
+
+    #[test]
+    fn enter_on_the_model_in_use_switches_nothing() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        app.on_event(&key(KeyCode::Enter));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+        assert!(app.model_picker.is_none(), "the picker closes");
+        assert_eq!(
+            app.chat.last().map(|line| line.text.as_str()),
+            Some("already using gpt-4.1")
+        );
+    }
+
+    #[test]
+    fn a_reranking_or_embedding_model_is_not_a_chat_model() {
+        use crate::commands::configure::rows::is_chat_model;
+        for id in [
+            "nomic-embed-text:v1.5",
+            "text-embedding-3-small",
+            "bge-reranker-v2",
+        ] {
+            assert!(!is_chat_model(id), "{id}");
+        }
+        for id in ["gemma4:26b-a4b-it-mtp-q4_K_M", "glm-5.2:cloud", "qwen3:8b"] {
+            assert!(is_chat_model(id), "{id}");
+        }
     }
 
     #[test]
