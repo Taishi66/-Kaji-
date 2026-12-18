@@ -31,6 +31,11 @@
 //! La variable est lue par `std::env::var`, jamais par `Config::get_param` :
 //! l'escalade n'est pas posable depuis le fichier de configuration, qu'un agent
 //! outillé peut écrire.
+//!
+//! Derrière un proxy d'entreprise obligatoire, `KAJI_WEB_PROXY=env` fait passer
+//! les requêtes par le proxy système. Le proxy résout alors les noms à la place
+//! de la garde : l'épinglage disparaît, et la garde ne juge plus que ce qui se
+//! lit sans résolution (schéma, port, IP littérale, `localhost`), à chaque saut.
 
 use super::error::WebError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -44,6 +49,7 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ALLOW_HOSTS_ENV: &str = "KAJI_WEB_ALLOW_HOSTS";
+pub const PROXY_ENV: &str = crate::config::team::WEB_PROXY_KEY;
 
 /// Le préfixe le plus court qu'un CIDR de la liste ait le droit de porter :
 /// celui de `10.0.0.0/8`, la plus large plage privée v4. Plus court que ça,
@@ -245,12 +251,57 @@ fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
     }
 }
 
+/// Le trajet des requêtes web. `Off` : connexion directe, adresse résolue par
+/// la garde puis épinglée. `Env` : proxy système (`HTTPS_PROXY`, `HTTP_PROXY`,
+/// `NO_PROXY`), sans épinglage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProxyMode {
+    #[default]
+    Off,
+    Env,
+}
+
+impl ProxyMode {
+    /// La valeur verrouillée par le fichier d'équipe, sinon la variable
+    /// d'environnement, sinon la valeur par défaut de l'équipe. Jamais le
+    /// fichier de configuration de l'utilisateur : comme `KAJI_WEB_ALLOW_HOSTS`,
+    /// ce réglage affaiblit la garde, et un agent outillé peut écrire ce fichier.
+    pub fn from_settings() -> Self {
+        let config = crate::config::Config::global();
+        let team_value = config
+            .team()
+            .and_then(|team| team.string(PROXY_ENV))
+            .map(|(value, _)| value);
+        Self::resolve(
+            config.locked_string(PROXY_ENV),
+            std::env::var(PROXY_ENV).ok(),
+            team_value,
+        )
+    }
+
+    /// Une valeur illisible laisse la connexion directe : elle n'ouvre rien.
+    pub fn resolve(locked: Option<String>, env: Option<String>, team: Option<String>) -> Self {
+        match locked.or(env).or(team).as_deref().map(str::trim) {
+            None | Some("") | Some("off") => Self::Off,
+            Some("env") => Self::Env,
+            Some(other) => {
+                tracing::warn!(
+                    "{PROXY_ENV}: unknown value '{other}' — accepted values: off, env; \
+                     web requests stay direct"
+                );
+                Self::Off
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FetchPolicy {
     pub allowed: Vec<AllowEntry>,
     pub max_redirects: usize,
     pub max_bytes: usize,
     pub timeout: Duration,
+    pub proxy: ProxyMode,
 }
 
 impl FetchPolicy {
@@ -260,6 +311,7 @@ impl FetchPolicy {
             max_redirects: MAX_REDIRECTS,
             max_bytes: MAX_BODY_BYTES,
             timeout: REQUEST_TIMEOUT,
+            proxy: ProxyMode::Off,
         }
     }
 
@@ -285,9 +337,13 @@ impl FetchPolicy {
     }
 
     pub fn from_env() -> Self {
-        match std::env::var(ALLOW_HOSTS_ENV) {
+        let policy = match std::env::var(ALLOW_HOSTS_ENV) {
             Ok(spec) => Self::allowing(&spec),
             Err(_) => Self::strict(),
+        };
+        Self {
+            proxy: ProxyMode::from_settings(),
+            ..policy
         }
     }
 
@@ -295,6 +351,14 @@ impl FetchPolicy {
         self.allowed
             .iter()
             .any(|entry| entry.covers(host, ip, port))
+    }
+
+    /// Une entrée nommée couvre-t-elle cet hôte, sans adresse à confronter ?
+    fn allows_name(&self, host: &str, port: u16) -> bool {
+        self.allowed.iter().any(|entry| {
+            matches!(&entry.host, HostPattern::Name(name) if name.eq_ignore_ascii_case(host))
+                && entry.allows_port(port)
+        })
     }
 
     /// Le port peut-il être joint par quelqu'un ? Refuser ici évite une
@@ -389,25 +453,53 @@ pub async fn resolve_target(
     }
 
     for addr in &addrs {
-        let ip = addr.ip();
-        if policy.allows(&target.host, ip, target.port) {
-            continue;
-        }
-        if let Some((_, reason)) = address_kind(ip) {
-            return Err(WebError::BlockedAddress {
-                host: target.host.clone(),
-                addr: ip,
-                reason,
-            });
-        }
-        // Adresse publique : le port sort de la liste blanche et l'entrée qui
-        // l'y avait fait entrer ne couvre pas cet hôte.
-        if !ALLOWED_PORTS.contains(&target.port) {
-            return Err(WebError::BlockedPort(target.port));
-        }
+        check_address(target, addr.ip(), policy)?;
     }
 
     Ok(addrs)
+}
+
+/// Le pendant de [`resolve_target`] quand le proxy résout les noms
+/// (`ProxyMode::Env`) : rien n'est résolu ici. Une IP littérale est jugée comme
+/// une adresse résolue ; `localhost` et ses sous-domaines sont du bouclage par
+/// définition (RFC 6761) ; un autre nom n'est jugé que sur son port.
+pub fn check_unresolved(target: &Target, policy: &FetchPolicy) -> Result<(), WebError> {
+    let ip = match target.literal_ip {
+        Some(ip) => ip,
+        None if is_localhost_name(&target.host) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        None => {
+            if ALLOWED_PORTS.contains(&target.port) || policy.allows_name(&target.host, target.port)
+            {
+                return Ok(());
+            }
+            return Err(WebError::BlockedPort(target.port));
+        }
+    };
+    check_address(target, ip, policy)
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn check_address(target: &Target, ip: IpAddr, policy: &FetchPolicy) -> Result<(), WebError> {
+    if policy.allows(&target.host, ip, target.port) {
+        return Ok(());
+    }
+    if let Some((_, reason)) = address_kind(ip) {
+        return Err(WebError::BlockedAddress {
+            host: target.host.clone(),
+            addr: ip,
+            reason,
+        });
+    }
+    // Adresse publique : le port sort de la liste blanche et l'entrée qui
+    // l'y avait fait entrer ne couvre pas cet hôte.
+    if !ALLOWED_PORTS.contains(&target.port) {
+        return Err(WebError::BlockedPort(target.port));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,6 +846,83 @@ mod tests {
             check_url(&url, &FetchPolicy::strict()),
             Err(WebError::BlockedUserinfo(_))
         ));
+    }
+
+    fn unresolved(url: &str, policy: &FetchPolicy) -> Result<(), WebError> {
+        check_unresolved(&check_url(&Url::parse(url).unwrap(), policy)?, policy)
+    }
+
+    #[test]
+    fn without_resolution_internal_literals_and_localhost_are_refused() {
+        let policy = FetchPolicy::strict();
+        for url in [
+            "http://10.0.0.1/",
+            "http://192.168.1.10:8080/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fd00:ec2::254]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://localhost/",
+            "http://LOCALHOST./",
+            "http://api.localhost:8080/",
+        ] {
+            assert!(
+                matches!(
+                    unresolved(url, &policy),
+                    Err(WebError::BlockedAddress { .. })
+                ),
+                "{url} est refusé sans résolution"
+            );
+        }
+    }
+
+    #[test]
+    fn without_resolution_a_public_name_passes_on_the_port_whitelist() {
+        let policy = FetchPolicy::strict();
+        assert!(unresolved("https://example.com/", &policy).is_ok());
+        assert!(unresolved("http://93.184.216.34:8080/", &policy).is_ok());
+    }
+
+    #[test]
+    fn without_resolution_a_named_entry_still_opens_its_port() {
+        let policy = FetchPolicy::allowing("localhost:11434, intranet.test:9000");
+        assert!(unresolved("http://localhost:11434/", &policy).is_ok());
+        assert!(unresolved("http://intranet.test:9000/", &policy).is_ok());
+        assert!(matches!(
+            unresolved("http://other.test:9000/", &policy),
+            Err(WebError::BlockedPort(9000))
+        ));
+    }
+
+    #[test]
+    fn the_proxy_mode_defaults_to_direct_and_reads_off_and_env() {
+        let value = |text: &str| Some(text.to_string());
+        assert_eq!(FetchPolicy::strict().proxy, ProxyMode::Off);
+        assert_eq!(ProxyMode::resolve(None, None, None), ProxyMode::Off);
+        assert_eq!(ProxyMode::resolve(None, value("env"), None), ProxyMode::Env);
+        assert_eq!(ProxyMode::resolve(None, None, value("env")), ProxyMode::Env);
+        assert_eq!(
+            ProxyMode::resolve(None, value("off"), value("env")),
+            ProxyMode::Off
+        );
+        assert_eq!(
+            ProxyMode::resolve(None, value("socks"), None),
+            ProxyMode::Off
+        );
+    }
+
+    #[test]
+    fn a_locked_proxy_mode_wins_over_the_environment() {
+        let value = |text: &str| Some(text.to_string());
+        assert_eq!(
+            ProxyMode::resolve(value("off"), value("env"), None),
+            ProxyMode::Off
+        );
+        assert_eq!(
+            ProxyMode::resolve(value("env"), value("off"), None),
+            ProxyMode::Env
+        );
     }
 
     #[test]

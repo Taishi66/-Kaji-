@@ -23,6 +23,7 @@ pub const RECOMMENDED_MODELS_KEY: &str = "KAJI_RECOMMENDED_MODELS";
 pub const SHELL_SANDBOX_KEY: &str = "KAJI_SHELL_SANDBOX";
 pub const CASCADE_KEY: &str = "KAJI_CASCADE";
 pub const CASCADE_FAST_MODEL_KEY: &str = "KAJI_CASCADE_FAST_MODEL";
+pub const WEB_PROXY_KEY: &str = "KAJI_WEB_PROXY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOs {
@@ -200,6 +201,8 @@ pub enum SettingKind {
     Sandbox,
     /// `off` or `auto` (`KAJI_CASCADE`).
     Cascade,
+    /// `off` or `env` (`KAJI_WEB_PROXY`).
+    WebProxy,
     Bool,
     Seconds,
     /// An absolute path to a file.
@@ -323,6 +326,11 @@ pub const TEAM_SETTINGS: &[Setting] = &[
         "tool calls refused in every mode",
     ),
     setting(SHELL_SANDBOX_KEY, SettingKind::Sandbox, "shell sandbox"),
+    setting(
+        WEB_PROXY_KEY,
+        SettingKind::WebProxy,
+        "web tools through the system proxy",
+    ),
     setting(
         "connectors",
         SettingKind::Connectors,
@@ -453,6 +461,10 @@ pub fn validate_setting(key: &str, value: &Value) -> Result<Value, String> {
         SettingKind::Cascade => match text(value)?.as_str() {
             setting @ ("off" | "auto") => Ok(Value::String(setting.to_string())),
             _ => Err("must be off or auto".to_string()),
+        },
+        SettingKind::WebProxy => match text(value)?.as_str() {
+            setting @ ("off" | "env") => Ok(Value::String(setting.to_string())),
+            _ => Err("must be off or env".to_string()),
         },
         SettingKind::Bool => match value {
             Value::Bool(flag) => Ok(Value::Bool(*flag)),

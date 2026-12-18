@@ -65,7 +65,24 @@ impl Outcome {
     }
 }
 
-const NOT_SETTABLE_HERE: [&str; 1] = [kaji::config::team::NEVER_ALLOW_KEY];
+/// Team keys `set`, `get` and `unset` refuse, each with its reason.
+const NOT_SETTABLE_HERE: [(&str, &str); 2] = [
+    (
+        kaji::config::team::NEVER_ALLOW_KEY,
+        "never_allow rules are edited in `kaji configure` (Permissions) or locked in the team file",
+    ),
+    (
+        kaji::config::team::WEB_PROXY_KEY,
+        "KAJI_WEB_PROXY is read from the environment or the team file only",
+    ),
+];
+
+fn not_settable_reason(key: &str) -> Option<&'static str> {
+    NOT_SETTABLE_HERE
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, reason)| *reason)
+}
 
 /// A key `set`, `get` and `unset` accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +96,7 @@ fn settable_keys() -> String {
     let mut keys: Vec<&str> = TEAM_SETTINGS
         .iter()
         .filter(|setting| {
-            !NOT_SETTABLE_HERE.contains(&setting.key)
+            not_settable_reason(setting.key).is_none()
                 && !matches!(
                     setting.kind,
                     SettingKind::Connectors | SettingKind::Extensions
@@ -120,9 +137,9 @@ fn parse_key(key: &str) -> Result<Key, Outcome> {
             Ok(Key::Connector(kind, field.to_string()))
         }
         ["extensions", name, "enabled"] => Ok(Key::Extension(name.to_string())),
-        [name] if NOT_SETTABLE_HERE.contains(name) => Err(Outcome::error(
+        [name] if not_settable_reason(name).is_some() => Err(Outcome::error(
             EXIT_INVALID,
-            "never_allow rules are edited in `kaji configure` (Permissions) or locked in the team file",
+            not_settable_reason(name).unwrap_or_default(),
         )),
         [name] => match team_setting(name) {
             Some(setting)

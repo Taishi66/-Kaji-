@@ -9,7 +9,7 @@
 
 use super::error::WebError;
 use super::extract::html_to_markdown;
-use super::guard::{self, CONNECT_TIMEOUT};
+use super::guard::{self, ProxyMode, CONNECT_TIMEOUT};
 use super::untrusted;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
 use schemars::JsonSchema;
@@ -99,8 +99,16 @@ async fn follow_redirects(
         }
 
         let target = guard::check_url(&current, policy)?;
-        let addrs = guard::resolve_target(&target, policy).await?;
-        let client = build_client(&target, &addrs, policy)?;
+        let client = match policy.proxy {
+            ProxyMode::Off => {
+                let addrs = guard::resolve_target(&target, policy).await?;
+                build_client(&target, &addrs, policy)?
+            }
+            ProxyMode::Env => {
+                guard::check_unresolved(&target, policy)?;
+                build_proxied_client(policy)?
+            }
+        };
 
         let response = decorate(client.get(current.clone()))
             .send()
@@ -177,7 +185,8 @@ impl reqwest::dns::Resolve for PinnedOnly {
 }
 
 /// Le client d'un saut. `no_proxy` est délibéré : un proxy résoudrait le nom
-/// lui-même et rendrait l'épinglage — donc la garde — inopérant.
+/// lui-même et rendrait l'épinglage — donc la garde — inopérant. Le proxy
+/// système n'est emprunté que sur demande explicite (`ProxyMode::Env`).
 fn build_client(
     target: &guard::Target,
     addrs: &[SocketAddr],
@@ -196,6 +205,19 @@ fn build_client(
     }
 
     builder
+        .build()
+        .map_err(|error| WebError::Transport(error.to_string()))
+}
+
+/// Le client d'un saut en `ProxyMode::Env` : proxy système de reqwest
+/// (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`). Pas de `PinnedOnly` ici : le nom
+/// du proxy lui-même doit pouvoir se résoudre.
+fn build_proxied_client(policy: &FetchPolicy) -> Result<reqwest::Client, WebError> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(policy.timeout)
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|error| WebError::Transport(error.to_string()))
 }

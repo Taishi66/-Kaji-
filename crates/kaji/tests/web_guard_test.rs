@@ -8,6 +8,7 @@ kaji_test_support::isolated_home!();
 
 use kaji::agents::platform_extensions::web::error::WebError;
 use kaji::agents::platform_extensions::web::fetch::{fetch_guarded, FetchPolicy};
+use kaji::agents::platform_extensions::web::guard::ProxyMode;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -313,6 +314,73 @@ async fn server() -> Server {
 async fn a_redirect_towards_a_private_address_is_refused() {
     let server = server().await;
     let error = refusal(&format!("{}/to-private", server.base), &only(&server.base)).await;
+    match error {
+        WebError::BlockedAddress { addr, .. } => {
+            assert_eq!(addr, "10.0.0.1".parse::<IpAddr>().unwrap());
+        }
+        other => panic!("la redirection vers un privé doit être refusée : {other}"),
+    }
+    assert_eq!(
+        server.hits.load(Ordering::SeqCst),
+        1,
+        "seule la redirection a été servie, rien d'autre"
+    );
+}
+
+fn through_proxy(policy: FetchPolicy) -> FetchPolicy {
+    FetchPolicy {
+        proxy: ProxyMode::Env,
+        ..policy
+    }
+}
+
+/// `KAJI_WEB_PROXY=env` : le proxy résout les noms, mais tout ce qui se juge
+/// sans résolution reste refusé avant le moindre envoi.
+#[tokio::test]
+async fn through_the_proxy_internal_literals_and_localhost_are_refused_before_sending() {
+    let policy = through_proxy(FetchPolicy::strict());
+    for url in [
+        "http://10.0.0.1/",
+        "http://192.168.1.1:8080/",
+        "http://127.0.0.1/",
+        "http://2130706433/",
+        "http://[::1]/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://localhost/",
+        "http://api.localhost/",
+    ] {
+        assert!(
+            matches!(refusal(url, &policy).await, WebError::BlockedAddress { .. }),
+            "{url} : refusé sans résolution, derrière le proxy aussi"
+        );
+    }
+    for url in ["file:///etc/passwd", "gopher://x/1"] {
+        assert!(
+            matches!(refusal(url, &policy).await, WebError::BlockedScheme(_)),
+            "{url} : schéma refusé derrière le proxy"
+        );
+    }
+    assert!(matches!(
+        refusal("http://example.com:6379/", &policy).await,
+        WebError::BlockedPort(6379)
+    ));
+}
+
+#[tokio::test]
+async fn through_the_proxy_a_redirect_towards_a_private_address_is_refused() {
+    let _env = env_lock::lock_env([
+        ("HTTP_PROXY", None::<&str>),
+        ("HTTPS_PROXY", None),
+        ("ALL_PROXY", None),
+        ("http_proxy", None),
+        ("https_proxy", None),
+        ("all_proxy", None),
+    ]);
+    let server = server().await;
+    let policy = through_proxy(only(&server.base));
+
+    let error = refusal(&format!("{}/to-private", server.base), &policy).await;
     match error {
         WebError::BlockedAddress { addr, .. } => {
             assert_eq!(addr, "10.0.0.1".parse::<IpAddr>().unwrap());

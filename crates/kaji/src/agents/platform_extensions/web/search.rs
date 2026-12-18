@@ -9,7 +9,7 @@
 
 use super::error::WebError;
 use super::fetch::{self, FetchPolicy, USER_AGENT};
-use super::guard::MAX_BODY_BYTES;
+use super::guard::{ProxyMode, MAX_BODY_BYTES};
 use super::untrusted;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -46,20 +46,28 @@ pub trait SearchBackend: Send + Sync + std::fmt::Debug {
 /// connexions n'a rien à gagner à être reconstruit à chaque appel d'outil, et la
 /// découverte du proxy système coûte plusieurs secondes au premier montage.
 /// `no_proxy` aligne la recherche sur `web_fetch`, où un proxy rendrait la garde
-/// SSRF inopérante ; `Policy::none()` évite que la clé d'API suive un saut vers
-/// un tiers, `remove_sensitive_headers` de reqwest ne connaissant ni
+/// SSRF inopérante ; le proxy système n'est emprunté qu'en `ProxyMode::Env`,
+/// comme pour `web_fetch`. `Policy::none()` évite que la clé d'API suive un
+/// saut vers un tiers, `remove_sensitive_headers` de reqwest ne connaissant ni
 /// `X-Subscription-Token` ni le corps JSON de Tavily.
 fn client() -> reqwest::Client {
-    static CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(BACKEND_TIMEOUT)
-            .build()
-            .expect("the search client builds without TLS or proxy discovery")
-    });
-    CLIENT.clone()
+    static DIRECT: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(|| search_client(reqwest::Client::builder().no_proxy()));
+    static PROXIED: once_cell::sync::Lazy<reqwest::Client> =
+        once_cell::sync::Lazy::new(|| search_client(reqwest::Client::builder()));
+    match ProxyMode::from_settings() {
+        ProxyMode::Off => DIRECT.clone(),
+        ProxyMode::Env => PROXIED.clone(),
+    }
+}
+
+fn search_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
+    builder
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(BACKEND_TIMEOUT)
+        .build()
+        .expect("the search client builds without TLS configuration")
 }
 
 async fn json(backend: &'static str, request: reqwest::RequestBuilder) -> Result<Value, WebError> {
