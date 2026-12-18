@@ -810,3 +810,128 @@ fn foreign_tool_ids_are_accepted_by_the_anthropic_wire() {
     assert_eq!(ids.len(), 4, "every call keeps an id of its own: {ids:?}");
     assert!(ids.contains_key("toolu_01AbC") && ids.contains_key("call_abc"));
 }
+
+/// A provider whose first call waits until the test opens it, so a switch can
+/// land while that call is in flight.
+struct HeldProvider {
+    inner: Arc<SwitchProvider>,
+    started: Arc<tokio::sync::Notify>,
+    open: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Provider for HeldProvider {
+    fn get_name(&self) -> &str {
+        self.inner.get_name()
+    }
+
+    async fn stream(
+        &self,
+        model_config: &ModelConfig,
+        system_prompt: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        if !system_prompt.contains("memory curator") {
+            self.started.notify_one();
+            let _permit = self.open.acquire().await;
+        }
+        self.inner
+            .stream(model_config, system_prompt, messages, tools)
+            .await
+    }
+}
+
+/// A delegated agent runs on the provider it was started with: the parent
+/// switching model while it runs neither stops it nor moves it, and the
+/// parent's next turn goes to the new model.
+#[tokio::test]
+async fn a_switch_while_a_delegated_agent_runs_leaves_it_on_its_model_in_both_engines() -> Result<()>
+{
+    use crate::agents::subagent_handler::{run_subagent_task, SubagentRunParams};
+    use crate::agents::{subagent_approval, TaskConfig};
+    use crate::recipe::Recipe;
+
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let engine = format!("engine={state_machine:?}");
+        let first = SwitchProvider::new("first", None, [], text("delegated work done on first"));
+        let held = Arc::new(HeldProvider {
+            inner: first.clone(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            open: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let second = SwitchProvider::new("second", None, [], text("parent now on second"));
+        let session = new_session(KajiMode::Auto, first.clone(), "first-model").await?;
+        let session_manager = session.agent.config.session_manager.clone();
+        let child = session_manager
+            .create_session(
+                session.root.path().to_path_buf(),
+                "Delegated task".to_string(),
+                SessionType::SubAgent,
+                KajiMode::Auto,
+            )
+            .await?;
+        session_manager
+            .update(&child.id)
+            .parent_session_id(Some(session.session_id.clone()))
+            .apply()
+            .await?;
+        let recipe = Recipe::builder()
+            .title("Agent: delegated")
+            .description("delegated work")
+            .instructions("Do the task.")
+            .prompt("delegated: do the work")
+            .build()
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let task_config = TaskConfig::new(
+            held.clone(),
+            ModelConfig::new("first-model"),
+            &session.session_id,
+            session.root.path(),
+            vec![],
+        )
+        .with_max_turns(Some(2));
+        let delegated = tokio::spawn(run_subagent_task(SubagentRunParams {
+            config: subagent_approval::delegate_agent_config_with(
+                session_manager.clone(),
+                Arc::new(PermissionManager::new(
+                    session.root.path().join("permissions"),
+                )),
+                &child,
+                false,
+            ),
+            recipe,
+            task_config,
+            return_last_only: true,
+            session_id: child.id.clone(),
+            cancellation_token: None,
+            on_message: None,
+            notification_tx: None,
+        }));
+        tokio::time::timeout(Duration::from_secs(10), held.started.notified()).await?;
+
+        session
+            .agent
+            .update_provider(
+                second.clone(),
+                ModelConfig::new("second-model"),
+                &session.session_id,
+            )
+            .await?;
+        held.open.add_permits(usize::MAX >> 4);
+        let output = tokio::time::timeout(Duration::from_secs(30), delegated).await???;
+
+        assert!(
+            output.contains("delegated work done on first"),
+            "{engine}: {output}"
+        );
+        assert_eq!(first.models(), vec!["first-model"], "{engine}");
+        let shown = turn(&session, "next").await?;
+        assert!(shown.contains("parent now on second"), "{engine}: {shown}");
+        assert_eq!(second.models(), vec!["second-model"], "{engine}");
+        let child = session_manager.get_session(&child.id, false).await?;
+        assert_eq!(child.provider_name.as_deref(), Some("first"), "{engine}");
+    }
+    Ok(())
+}
