@@ -14,6 +14,7 @@ use futures::Stream;
 use rmcp::model::{object, CallToolRequestParams, ContentBlock, Role, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResponsesApiResponse {
@@ -392,6 +393,15 @@ pub enum ContentBlockPart {
 }
 
 fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
+    let answered: HashSet<&str> = messages
+        .iter()
+        .filter(|m| m.is_agent_visible())
+        .flat_map(|m| &m.content)
+        .filter_map(|content| match content {
+            MessageContentBlock::ToolResponse(response) => Some(response.id.as_str()),
+            _ => None,
+        })
+        .collect();
     for message in messages.iter().filter(|m| m.is_agent_visible()) {
         let role = match message.role {
             Role::User => "user",
@@ -447,11 +457,22 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
                             }));
                         }
                         Err(e) => {
+                            // The API refuses an output whose call it never saw:
+                            // the call goes out as a placeholder, answered by its
+                            // error result, or by the error here when none follows.
                             input_items.push(json!({
-                                "type": "function_call_output",
+                                "type": "function_call",
                                 "call_id": request.id,
-                                "output": format!("Error: {}", e.message)
+                                "name": "unparseable_tool_call",
+                                "arguments": "{}"
                             }));
+                            if !answered.contains(request.id.as_str()) {
+                                input_items.push(json!({
+                                    "type": "function_call_output",
+                                    "call_id": request.id,
+                                    "output": format!("Error: {}", e.message)
+                                }));
+                            }
                         }
                     }
                 }
@@ -2400,10 +2421,13 @@ mod tests {
         let result = create_responses_request(&model_config, "", &messages, &[]).unwrap();
         let input = result["input"].as_array().unwrap();
 
-        assert_eq!(input.len(), 1);
-        assert_eq!(input[0]["type"], "function_call_output");
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["type"], "function_call");
         assert_eq!(input[0]["call_id"], "call_err1");
-        assert!(input[0]["output"]
+        assert_eq!(input[0]["name"], "unparseable_tool_call");
+        assert_eq!(input[1]["type"], "function_call_output");
+        assert_eq!(input[1]["call_id"], "call_err1");
+        assert!(input[1]["output"]
             .as_str()
             .unwrap()
             .contains("invalid arguments"));
@@ -2449,10 +2473,9 @@ mod tests {
 
     /// The loop always answers a call it could not parse with an error result
     /// under the same id. The Responses API refuses a `function_call_output`
-    /// with no `function_call` of that id, and here the call itself also turns
-    /// into an output: two outputs, no call.
+    /// with no `function_call` of that id: the call goes out as a placeholder
+    /// and only the result answers it.
     #[test]
-    #[ignore = "behaviour choice: test_tool_request_error_emits_function_call_output pins the lone call as an output"]
     fn an_unparseable_call_and_its_error_result_still_pair_up() {
         use crate::conversation::message::Message;
         use rmcp::model::{ErrorCode, ErrorData};

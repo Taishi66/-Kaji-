@@ -563,8 +563,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         && matches!(scenario, EmptyId | LongId);
     let databricks_ids = target == Target::Databricks && matches!(scenario, EmptyId | LongId);
     let responses_empty_id = target == Target::OpenAiResponses && scenario == EmptyId;
-    let responses_unparseable = target == Target::OpenAiResponses
-        && matches!(scenario, UnparseableCall | UnparseableBesideValidCall);
     let google_unparseable = matches!(target, Target::Google | Target::VertexGoogle)
         && matches!(scenario, UnparseableCall | UnparseableBesideValidCall);
     #[cfg(feature = "aws-providers")]
@@ -586,7 +584,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         || chat_ids
         || databricks_ids
         || responses_empty_id
-        || responses_unparseable
         || google_unparseable
         || bedrock_ids
 }
