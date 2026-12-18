@@ -291,7 +291,7 @@ pub fn render_message(message: &Message, debug: bool) {
             }
             MessageContent::Error(error) => {
                 hide_thinking();
-                println!("\n{} {}", danger("error:").bold(), &error.message);
+                render_error_content(&error.message);
             }
             _ => {
                 eprintln!("WARNING: Message content type could not be rendered");
@@ -391,7 +391,7 @@ pub fn render_message_streaming(
             MessageContent::Error(error) => {
                 flush_markdown_buffer(buffer, theme);
                 hide_thinking();
-                println!("\n{} {}", danger("error:").bold(), &error.message);
+                render_error_content(&error.message);
             }
             _ => {
                 flush_markdown_buffer(buffer, theme);
@@ -405,6 +405,13 @@ pub fn render_message_streaming(
         render_output_token_limit_warning();
     }
     let _ = std::io::stdout().flush();
+}
+
+/// An error of the turn goes to stderr, where a script reading the reply on
+/// stdout looks for it.
+fn render_error_content(message: &str) {
+    let _ = std::io::stdout().flush();
+    eprintln!("\n{} {}", danger("error:").bold(), message);
 }
 
 fn reached_output_token_limit(message: &Message) -> bool {

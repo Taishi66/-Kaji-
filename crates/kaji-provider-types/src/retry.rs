@@ -145,6 +145,8 @@ pub enum StallKind {
     Silent,
     /// The attempt is still within its bound; nothing is retried.
     StillWaiting,
+    /// The connection was refused or failed; the attempt is about to be retried.
+    Unreachable,
 }
 
 /// One model call that has not answered, as the user is told of it.
@@ -182,6 +184,44 @@ pub fn notify_still_waiting(provider: &str, waited: Duration) {
         retries: 0,
         kind: StallKind::StillWaiting,
     });
+}
+
+/// Retries of a connection refused by a server on this machine or a private
+/// network: a server that is not running does not start between two retries,
+/// so the user hears of it within seconds.
+pub const LOCAL_UNREACHABLE_RETRIES: usize = 2;
+const LOCAL_UNREACHABLE_DELAY: Duration = Duration::from_millis(500);
+
+const UNREACHABLE_MARKER: &str = "Could not connect to ";
+
+/// The address a connection failed to reach, when `error` is one.
+pub fn unreachable_address(error: &ProviderError) -> Option<&str> {
+    let ProviderError::NetworkError(message) = error else {
+        return None;
+    };
+    let rest = message.strip_prefix(UNREACHABLE_MARKER)?;
+    Some(rest.split_once(" — ").map_or(rest, |(address, _)| address))
+}
+
+/// The error of a connection that failed, naming the address.
+pub fn unreachable_error(address: &str) -> ProviderError {
+    ProviderError::NetworkError(format!(
+        "{UNREACHABLE_MARKER}{address} — check your network connection and try again."
+    ))
+}
+
+/// The same failed connection, told as a server to start or a setting to
+/// fix: `setting` holds the address the provider connects to.
+pub fn unreachable_with_setting(error: &ProviderError, setting: &str) -> Option<ProviderError> {
+    let address = unreachable_address(error)?;
+    let advice = if is_local_address(address) {
+        "nothing answers there: start the server"
+    } else {
+        "check the network and that the server is up"
+    };
+    Some(ProviderError::NetworkError(format!(
+        "{UNREACHABLE_MARKER}{address} — {advice}, or set {setting} to the address it listens on."
+    )))
 }
 
 /// Whether `address` (a URL, `host:port` or a host) is this machine or a
@@ -367,6 +407,38 @@ impl<P: Provider> ProviderRetry for P {
                             retries: STALL_RETRIES.min(config.max_retries),
                             kind: StallKind::Silent,
                         });
+                    }
+                    if let Some(address) = unreachable_address(&error) {
+                        let local = is_local_address(address);
+                        let retries = if local {
+                            LOCAL_UNREACHABLE_RETRIES.min(config.max_retries)
+                        } else {
+                            config.max_retries
+                        };
+                        if attempts < retries {
+                            notify_stall(&StallNotice {
+                                provider: self.get_name(),
+                                waited: Duration::ZERO,
+                                retry: attempts + 1,
+                                retries,
+                                kind: StallKind::Unreachable,
+                            });
+                        }
+                        if local {
+                            if attempts >= retries {
+                                return Err(error);
+                            }
+                            attempts += 1;
+                            notify_retry(self.get_name(), &error);
+                            tracing::warn!(
+                                "Connection refused, retrying ({}/{}): {:?}",
+                                attempts,
+                                retries,
+                                error
+                            );
+                            sleep(LOCAL_UNREACHABLE_DELAY * attempts as u32).await;
+                            continue;
+                        }
                     }
                     // Auth retry is separate from transient-error retries: we get
                     // at most 1 credential refresh, independent of max_retries.
@@ -559,13 +631,113 @@ mod tests {
             .await;
         assert!(result.is_ok());
         let server_error = ProviderError::ServerError(String::new()).telemetry_type();
+        let observed: Vec<_> = OBSERVED_RETRIES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(provider, _)| provider == "retry-probe")
+            .cloned()
+            .collect();
         assert_eq!(
-            *OBSERVED_RETRIES.lock().unwrap(),
+            observed,
             vec![
                 ("retry-probe".to_string(), server_error),
                 ("retry-probe".to_string(), server_error),
             ]
         );
+    }
+
+    struct NamedProbe(&'static str);
+
+    #[async_trait]
+    impl Provider for NamedProbe {
+        fn get_name(&self) -> &str {
+            self.0
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &crate::model::ModelConfig,
+            _system: &str,
+            _messages: &[crate::conversation::message::Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<crate::base::MessageStream, ProviderError> {
+            unimplemented!()
+        }
+    }
+
+    static OBSERVED_STALLS: std::sync::Mutex<Vec<(String, StallKind, usize, usize)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn observe_stall(notice: &StallNotice<'_>) {
+        OBSERVED_STALLS.lock().unwrap().push((
+            notice.provider.to_string(),
+            notice.kind,
+            notice.retry,
+            notice.retries,
+        ));
+    }
+
+    fn stalls_of(provider: &str) -> Vec<(StallKind, usize, usize)> {
+        OBSERVED_STALLS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == provider)
+            .map(|(_, kind, retry, retries)| (*kind, *retry, *retries))
+            .collect()
+    }
+
+    async fn refused_attempts(
+        provider: &NamedProbe,
+        address: &str,
+        config: RetryConfig,
+    ) -> (usize, Duration) {
+        set_stall_observer(observe_stall);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let result: Result<(), ProviderError> = provider
+            .with_retry_config(
+                || async {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(unreachable_error(address))
+                },
+                config,
+            )
+            .await;
+        assert_eq!(unreachable_address(&result.unwrap_err()), Some(address));
+        (attempts.into_inner(), started.elapsed())
+    }
+
+    /// Ollama's own policy: ten retries, backing off up to 15 s.
+    fn ollama_retry_config() -> RetryConfig {
+        RetryConfig::new(10, 2000, 1.5, 15_000).transient_only()
+    }
+
+    #[tokio::test]
+    async fn a_refused_local_connection_is_retried_twice_within_seconds() {
+        let probe = NamedProbe("refused-local");
+        let (attempts, elapsed) =
+            refused_attempts(&probe, "127.0.0.1:9", ollama_retry_config()).await;
+        assert_eq!(attempts, 1 + LOCAL_UNREACHABLE_RETRIES);
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(
+            stalls_of("refused-local"),
+            vec![
+                (StallKind::Unreachable, 1, LOCAL_UNREACHABLE_RETRIES),
+                (StallKind::Unreachable, 2, LOCAL_UNREACHABLE_RETRIES),
+            ],
+            "each retry is told as it happens"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_to_a_remote_provider_keeps_its_retry_policy() {
+        let probe = NamedProbe("refused-remote");
+        let (attempts, _) =
+            refused_attempts(&probe, "api.example.com", RetryConfig::new(10, 0, 1.0, 0)).await;
+        assert_eq!(attempts, 11);
+        assert_eq!(stalls_of("refused-remote").len(), 10);
     }
 
     #[test]
@@ -592,5 +764,18 @@ mod tests {
         ] {
             assert!(!is_local_address(remote), "{remote}");
         }
+    }
+
+    #[test]
+    fn a_refused_connection_names_the_setting_to_fix() {
+        let refused = unreachable_error("127.0.0.1:9");
+        let named = unreachable_with_setting(&refused, "OLLAMA_HOST").unwrap();
+        assert_eq!(unreachable_address(&named), Some("127.0.0.1:9"));
+        let ProviderError::NetworkError(message) = named else {
+            panic!("still a network error");
+        };
+        assert!(message.contains("start the server"), "{message}");
+        assert!(message.contains("OLLAMA_HOST"), "{message}");
+        assert!(unreachable_with_setting(&ProviderError::ServerError("500".into()), "X").is_none());
     }
 }

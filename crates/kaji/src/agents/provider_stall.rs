@@ -37,6 +37,10 @@ impl ProviderStall {
                 self.provider,
                 self.waited.as_secs()
             ),
+            StallKind::Unreachable => format!(
+                "cannot connect to {} — retry {} of {}",
+                self.provider, self.retry, self.retries
+            ),
         }
     }
 }
@@ -114,10 +118,14 @@ mod tests {
     }
 
     #[test]
-    fn a_long_wait_says_what_happens() {
+    fn a_long_wait_and_a_refused_connection_say_what_happens() {
         assert_eq!(
             stall(StallKind::StillWaiting, 30, 0, 0).status(),
             "waiting for ollama: no reply yet after 30s (a model may be loading)"
+        );
+        assert_eq!(
+            stall(StallKind::Unreachable, 0, 1, 2).status(),
+            "cannot connect to ollama — retry 1 of 2"
         );
     }
 }

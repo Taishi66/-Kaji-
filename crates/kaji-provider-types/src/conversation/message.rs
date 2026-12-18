@@ -1234,6 +1234,9 @@ impl Message {
     pub fn from_provider_error(err: &crate::errors::ProviderError) -> Self {
         use crate::errors::ProviderError;
         let detail = match err {
+            ProviderError::NetworkError(_) if crate::retry::unreachable_address(err).is_some() => {
+                err.to_string()
+            }
             ProviderError::NetworkError(_) => {
                 format!("{err}\n\nPlease resend your message to try again.")
             }

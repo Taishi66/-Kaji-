@@ -4633,7 +4633,9 @@ impl Agent {
                             #[cfg(feature = "telemetry")]
                             crate::posthog::emit_error(provider_err.telemetry_type(), &provider_err.to_string());
                             error!("Error: {}", provider_err);
-                            yield AgentEvent::Message(Message::from_provider_error(provider_err));
+                            yield AgentEvent::Message(
+                                crate::agents::reply_parts::provider_error_message(provider.get_name(), provider_err).await
+                            );
                             break;
                         }
                     }

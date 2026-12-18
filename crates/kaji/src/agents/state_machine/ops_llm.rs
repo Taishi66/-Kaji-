@@ -290,7 +290,8 @@ impl<'a> InferenceRunner<'a> {
             .await;
             return yielded_with(effects);
         }
-        let message = Message::from_provider_error(err);
+        let message =
+            crate::agents::reply_parts::provider_error_message(self.provider.get_name(), err).await;
         let message = emit.message(message).await;
         effects.push(message.into());
         applied(effects)

@@ -583,6 +583,44 @@ pub(crate) async fn estimated_usage(
     Ok(usage)
 }
 
+/// A provider error as both agent loops show it. A connection that failed
+/// names the setting that holds the provider's address, so the user knows
+/// what to fix rather than to resend.
+pub(crate) async fn provider_error_message(provider_name: &str, err: &ProviderError) -> Message {
+    if kaji_providers::retry::unreachable_address(err).is_some() {
+        if let Some(named) = address_setting(provider_name)
+            .await
+            .and_then(|setting| kaji_providers::retry::unreachable_with_setting(err, &setting))
+        {
+            return Message::from_provider_error(&named);
+        }
+    }
+    Message::from_provider_error(err)
+}
+
+/// The setting that holds a provider's address, such as `OLLAMA_HOST`.
+async fn address_setting(provider_name: &str) -> Option<String> {
+    let (metadata, _) = crate::providers::providers()
+        .await
+        .into_iter()
+        .find(|(metadata, _)| metadata.name == provider_name)?;
+    let addresses: Vec<_> = metadata
+        .config_keys
+        .into_iter()
+        .filter(|key| {
+            !key.secret
+                && ["_HOST", "_BASE_URL", "_ENDPOINT"]
+                    .iter()
+                    .any(|suffix| key.name.ends_with(suffix))
+        })
+        .collect();
+    addresses
+        .iter()
+        .find(|key| key.primary)
+        .or(addresses.first())
+        .map(|key| key.name.clone())
+}
+
 /// What both agent loops show when the provider reports exhausted credits:
 /// the CLI and ACP render this notification, `top_up_url` included.
 pub(crate) fn credits_exhausted_notification(top_up_url: Option<&str>) -> Message {

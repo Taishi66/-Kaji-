@@ -113,10 +113,7 @@ fn provider_error_from_reqwest(error: &reqwest::Error) -> ProviderError {
             if let Some(url) = error.url() {
                 if let Some(host) = url.host_str() {
                     let port_info = url.port().map(|p| format!(":{}", p)).unwrap_or_default();
-                    format!(
-                        "Could not connect to {}{} — check your network connection and try again.",
-                        host, port_info
-                    )
+                    return crate::retry::unreachable_error(&format!("{host}{port_info}"));
                 } else {
                     "Could not connect to the provider — check your network connection and try again.".to_string()
                 }
