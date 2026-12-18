@@ -46,11 +46,41 @@ defaults:
   KAJI_TELEMETRY_TEAM: platform
 ";
 
+/// Variables that tests here set and that `Config` reads ahead of the files.
+const SHARED_VARIABLES: [&str; 7] = [
+    "KAJI_PROVIDER",
+    "KAJI_MODEL",
+    "KAJI_FAST_MODEL",
+    "KAJI_MODE",
+    "KAJI_CASCADE",
+    "KAJI_CASCADE_FAST_MODEL",
+    "KAJI_THINKING_EFFORT",
+];
+
+/// Every test that reads config holds the process environment lock with the
+/// shared variables cleared, so it never sees what a concurrent test set.
+fn lock_env<'a>(
+    variables: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> env_lock::EnvGuard<'a> {
+    let mut all: Vec<(&str, Option<&str>)> =
+        SHARED_VARIABLES.iter().map(|name| (*name, None)).collect();
+    for (name, value) in variables {
+        all.retain(|(other, _)| *other != name);
+        all.push((name, value));
+    }
+    env_lock::lock_env(all)
+}
+
+fn lock_shared_env() -> env_lock::EnvGuard<'static> {
+    let nothing_else: [(&str, Option<&str>); 0] = [];
+    lock_env(nothing_else)
+}
+
 /// A KAJI_MODE that names no mode never falls back to auto: sessions run
 /// in approve mode, and `kaji doctor` / `kaji configure --check` say why.
 #[test]
 fn a_mode_that_names_no_mode_runs_as_approve_and_is_flagged() {
-    let _env = env_lock::lock_env([("KAJI_MODE", None::<&str>)]);
+    let _env = lock_env([("KAJI_MODE", None::<&str>)]);
     let dir = tempfile::tempdir().unwrap();
     let file = |content: &str| {
         std::fs::write(dir.path().join("config.yaml"), content).unwrap();
@@ -93,7 +123,7 @@ fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
     )
     .unwrap();
     {
-        let _env = env_lock::lock_env([("KAJI_CASCADE", Some("on"))]);
+        let _env = lock_env([("KAJI_CASCADE", Some("on"))]);
         let item =
             cascade_item(&config, None, None).expect("a cascade line once KAJI_CASCADE is set");
         assert_eq!(item.status, Status::Warn);
@@ -107,10 +137,10 @@ fn an_unreadable_cascade_setting_is_off_and_is_flagged() {
         );
     }
     {
-        let _env = env_lock::lock_env([("KAJI_CASCADE", None::<&str>)]);
+        let _env = lock_env([("KAJI_CASCADE", None::<&str>)]);
         assert!(cascade_item(&config, None, None).is_none());
     }
-    let _env = env_lock::lock_env([
+    let _env = lock_env([
         ("KAJI_CASCADE", Some("auto")),
         ("KAJI_CASCADE_FAST_MODEL", Some("small")),
         ("KAJI_FAST_MODEL", None),
@@ -141,7 +171,7 @@ fn what_keeps_the_cascade_off_is_flagged() {
             ];
             variables.retain(|(name, _)| more.iter().all(|(other, _)| other != name));
             variables.extend_from_slice(more);
-            let _env = env_lock::lock_env(variables);
+            let _env = lock_env(variables);
             let item = cascade_item(&config, listed, provider_fast).unwrap();
             (item.status, item.detail, item.fix)
         };
@@ -195,6 +225,7 @@ fn what_keeps_the_cascade_off_is_flagged() {
 /// on the locked model, and the check says how to make them cheaper.
 #[test]
 fn side_tasks_on_the_locked_model_are_explained() {
+    let _env = lock_shared_env();
     let dir = tempfile::tempdir().unwrap();
     let team = |content: &str| {
         Config::new_with_file_secrets(
@@ -219,7 +250,7 @@ fn side_tasks_on_the_locked_model_are_explained() {
 
 #[test]
 fn a_mode_in_the_environment_that_names_no_mode_runs_as_approve() {
-    let _env = env_lock::lock_env([("KAJI_MODE", Some("aprove"))]);
+    let _env = lock_env([("KAJI_MODE", Some("aprove"))]);
     let dir = tempfile::tempdir().unwrap();
     let config = Config::new_with_file_secrets(
         dir.path().join("config.yaml"),
@@ -403,6 +434,7 @@ fn back_and_quit_from_the_team_summary() {
 
 #[test]
 fn saving_the_team_draft_writes_only_what_the_team_did_not_set() {
+    let _env = lock_shared_env();
     let (dir, config) = file_config_with_team();
     let (state, _) = team_wizard().next(Input::Confirm);
     let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
@@ -447,6 +479,7 @@ fn saving_the_team_draft_writes_only_what_the_team_did_not_set() {
 
 #[test]
 fn a_model_changed_in_the_wizard_does_not_pin_the_team_provider() {
+    let _env = lock_shared_env();
     let (dir, config) = file_config_with_team();
     let (state, _) = team_wizard().next(Input::Confirm);
     let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
@@ -500,6 +533,7 @@ fn the_hub_names_the_provider_by_its_display_name() {
 
 #[test]
 fn the_hub_marks_locked_rows_and_refuses_to_open_them() {
+    let _env = lock_shared_env();
     let (_dir, config) = file_config_with_team();
     let mut status = hub_fixture();
     status.locks = HubLocks::read(&config);
@@ -543,6 +577,7 @@ fn the_hub_marks_locked_rows_and_refuses_to_open_them() {
 
 #[test]
 fn a_team_connector_gets_only_its_token_saved() {
+    let _env = lock_shared_env();
     let (dir, config) = file_config_with_team();
     let draft = ConnectorDraft {
         kind: ConnectorKind::GitLab,
@@ -565,6 +600,7 @@ fn a_team_connector_gets_only_its_token_saved() {
 
 #[test]
 fn an_abandoned_custom_endpoint_leaves_no_definition_file_and_no_key() {
+    let _env = lock_shared_env();
     let dir = tempfile::tempdir().unwrap();
     let config = Config::new_with_file_secrets(
         dir.path().join("config.yaml"),
@@ -592,6 +628,7 @@ fn an_abandoned_custom_endpoint_leaves_no_definition_file_and_no_key() {
 
 #[test]
 fn a_kept_custom_endpoint_stays() {
+    let _env = lock_shared_env();
     let dir = tempfile::tempdir().unwrap();
     let config = Config::new_with_file_secrets(
         dir.path().join("config.yaml"),
@@ -659,7 +696,7 @@ fn http_uris_and_variable_names_are_listed_before_manual_entry() {
 
 #[test]
 fn the_check_fails_an_unreadable_ca_and_a_bad_telemetry_endpoint() {
-    let _env = env_lock::lock_env([
+    let _env = lock_env([
         ("KAJI_CA_CERT_PATH", None::<&str>),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", None),
         ("OTEL_SDK_DISABLED", None),
@@ -712,7 +749,7 @@ async fn running_background_processes_leave_the_check_unchanged() {
     use kaji_cli::commands::configure::check::{run_check, CheckOptions};
     use tokio_util::sync::CancellationToken;
 
-    let _env = env_lock::lock_env([
+    let _env = lock_env([
         ("KAJI_SHELL_SANDBOX", None::<&str>),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", None),
     ]);
@@ -796,7 +833,7 @@ fn names(gate: &FirstRun) -> Vec<String> {
 
 #[tokio::test]
 async fn quitting_the_team_setup_never_starts_a_session() {
-    let _env = env_lock::lock_env([("LITELLM_API_KEY", None::<&str>)]);
+    let _env = lock_env([("LITELLM_API_KEY", None::<&str>)]);
     let (_dir, config) = file_config_with_team();
 
     let gate = first_run_gate(&config, || async {
@@ -825,7 +862,7 @@ async fn quitting_the_team_setup_never_starts_a_session() {
 
 #[tokio::test]
 async fn quitting_a_keyless_team_setup_does_not_start_a_session_either() {
-    let _env = env_lock::lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
+    let _env = lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
     let (_dir, config) = config_with_team(KEYLESS_TEAM_WITH_GITLAB);
 
     let mut offered = false;
@@ -849,7 +886,7 @@ async fn quitting_a_keyless_team_setup_does_not_start_a_session_either() {
 
 #[tokio::test]
 async fn a_token_the_team_requires_blocks_every_session_until_it_is_set() {
-    let _env = env_lock::lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
+    let _env = lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
     let (_dir, config) = config_with_team(KEYLESS_TEAM_REQUIRING_GITLAB);
 
     let gate = first_run_gate(&config, || async {
@@ -884,6 +921,7 @@ async fn a_token_the_team_requires_blocks_every_session_until_it_is_set() {
 
 #[test]
 fn the_summary_tells_required_tokens_from_optional_ones() {
+    let _env = lock_shared_env();
     let (_, required) = config_with_team(KEYLESS_TEAM_REQUIRING_GITLAB);
     assert_eq!(
         required_connectors(required.team().unwrap()),
@@ -929,7 +967,7 @@ fn an_optional_token_can_be_skipped_and_a_required_one_cannot() {
 #[tokio::test]
 async fn the_check_warns_for_an_optional_team_token_and_fails_for_a_required_one() {
     use kaji_cli::commands::configure::check::{run_check, CheckOptions};
-    let _env = env_lock::lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
+    let _env = lock_env([("KAJI_GITLAB_TOKEN", None::<&str>)]);
     let offline = CheckOptions { offline: true };
     let gitlab = |report: kaji_cli::commands::configure::check::CheckReport| {
         report
@@ -1055,6 +1093,7 @@ fn a_session_start_notice_uses_the_doctor_wording() {
 
 #[test]
 fn the_check_names_an_enabled_extension_the_workspace_sandbox_refuses() {
+    let _env = lock_shared_env();
     use kaji_cli::commands::configure::check::sandbox_extensions_item;
     let dir = tempfile::tempdir().unwrap();
     let config_with = |extensions: &str| {
@@ -1100,6 +1139,7 @@ extensions:
 
 #[test]
 fn locked_telemetry_and_connector_rows_say_so_before_they_are_opened() {
+    let _env = lock_shared_env();
     use kaji_cli::commands::configure::settings::{
         capture_state, telemetry_screen, telemetry_status,
     };
@@ -1136,7 +1176,7 @@ locked:
 #[tokio::test]
 async fn the_team_first_run_asks_only_the_missing_provider_key() {
     use kaji_cli::commands::configure::team_keys_to_ask;
-    let _env = env_lock::lock_env([
+    let _env = lock_env([
         ("LITELLM_API_KEY", None::<&str>),
         ("LITELLM_CUSTOM_HEADERS", None),
         ("LITELLM_BASE_PATH", None),
