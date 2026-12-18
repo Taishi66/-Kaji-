@@ -7,7 +7,7 @@ use crate::formats::anthropic::{
 use crate::model::ModelConfig;
 
 use crate::formats::openai::{
-    extract_reasoning_effort, is_openai_responses_model, is_valid_function_name,
+    chat_tool_id, extract_reasoning_effort, is_openai_responses_model, is_valid_function_name,
     openai_reasoning_effort_for_thinking, sanitize_function_name, validate_tool_schemas,
 };
 use crate::images::{convert_image, detect_image_path, load_image_file, ImageFormat};
@@ -86,7 +86,7 @@ fn format_tool_response(
             result.push(DatabricksMessage {
                 content: tool_response_content,
                 role: "tool".to_string(),
-                tool_call_id: Some(response.id.clone()),
+                tool_call_id: Some(chat_tool_id(&response.id).into_owned()),
                 tool_calls: None,
             });
             result.extend(image_messages);
@@ -95,7 +95,7 @@ fn format_tool_response(
             result.push(DatabricksMessage {
                 role: "tool".to_string(),
                 content: format!("The tool call returned the following error:\n{}", e).into(),
-                tool_call_id: Some(response.id.clone()),
+                tool_call_id: Some(chat_tool_id(&response.id).into_owned()),
                 tool_calls: None,
             });
         }
@@ -169,7 +169,7 @@ fn format_messages(messages: &[Message], image_format: &ImageFormat) -> Vec<Data
 
                             let tool_calls = converted.tool_calls.get_or_insert_default();
                             let mut tool_call_json = json!({
-                                "id": request.id,
+                                "id": chat_tool_id(&request.id),
                                 "type": "function",
                                 "function": {
                                     "name": sanitized_name,
@@ -193,7 +193,7 @@ fn format_messages(messages: &[Message], image_format: &ImageFormat) -> Vec<Data
                             // call with the same id; the error rides on the tool response.
                             let tool_calls = converted.tool_calls.get_or_insert_default();
                             tool_calls.push(json!({
-                                "id": request.id,
+                                "id": chat_tool_id(&request.id),
                                 "type": "function",
                                 "function": {
                                     "name": "unparseable_tool_call",

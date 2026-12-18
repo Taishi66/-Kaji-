@@ -559,7 +559,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         && signed
         && family.provider != target.provider()
         && scenario != EmptyAssistant;
-    let databricks_ids = target == Target::Databricks && matches!(scenario, EmptyId | LongId);
     let responses_empty_id = target == Target::OpenAiResponses && scenario == EmptyId;
     let google_unparseable = matches!(target, Target::Google | Target::VertexGoogle)
         && matches!(scenario, UnparseableCall | UnparseableBesideValidCall);
