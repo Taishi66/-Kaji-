@@ -10,11 +10,6 @@ node_modules/
 .git/
 .gitignore
 
-# Documentation builds
-documentation/build/
-documentation/.docusaurus/
-documentation/.cache-loader/
-
 # IDE and editor files
 .vscode/
 .idea/
@@ -61,9 +56,6 @@ bench_results/
 Dockerfile
 .dockerignore
 docker-compose.yml
-
-# Development scripts that aren't needed in build
-scripts/bench-postprocess-scripts/
 
 # macOS
 .DS_Store

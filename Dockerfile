@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.4
-# kaji CLI and Server Docker Image
+# kaji CLI Docker Image
 # Multi-stage build for minimal final image size
 
 # Build stage
-FROM rust:1.82-bookworm AS builder
+FROM rust:1.96.1-bookworm AS builder
 
 # Install build dependencies
 RUN apt-get update && \
@@ -72,5 +72,3 @@ CMD ["--help"]
 # Labels for metadata
 LABEL org.opencontainers.image.title="kaji"
 LABEL org.opencontainers.image.description="kaji CLI"
-LABEL org.opencontainers.image.vendor="AAIF"
-LABEL org.opencontainers.image.source="https://github.com/aaif-goose/goose"
