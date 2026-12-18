@@ -116,14 +116,14 @@ impl Target {
                 .unwrap_or_default()
         };
         match self {
-            Target::VertexAnthropic => ModelConfig::new(&vertex(true)),
-            Target::VertexGoogle => ModelConfig::new(&vertex(false)),
+            Target::VertexAnthropic => ModelConfig::new(vertex(true)),
+            Target::VertexGoogle => ModelConfig::new(vertex(false)),
             Target::Toolshim => {
                 let mut config = ModelConfig::new("local-model");
                 config.toolshim = true;
                 config
             }
-            _ => ModelConfig::new(&format!("{}-model", self.provider())),
+            _ => ModelConfig::new(format!("{}-model", self.provider())),
         }
     }
 
@@ -150,13 +150,11 @@ impl Target {
                 &|request| anthropic_violations(request, &signature),
             ),
             Target::OpenAiChat => built(
-                openai::create_request(&model, "system", messages, &[], &ImageFormat::OpenAi, true)
-                    .map_err(Into::into),
+                openai::create_request(&model, "system", messages, &[], &ImageFormat::OpenAi, true),
                 &openai_violations,
             ),
             Target::OpenAiResponses => built(
-                openai_responses::create_responses_request(&model, "system", messages, &[])
-                    .map_err(Into::into),
+                openai_responses::create_responses_request(&model, "system", messages, &[]),
                 &responses_violations,
             ),
             Target::Google => built(
@@ -164,8 +162,7 @@ impl Target {
                 &google_violations,
             ),
             Target::Databricks => built(
-                databricks::create_request(&model, "system", messages, &[], &ImageFormat::OpenAi)
-                    .map_err(Into::into),
+                databricks::create_request(&model, "system", messages, &[], &ImageFormat::OpenAi),
                 &|request| databricks_violations(request, &signature),
             ),
             Target::Snowflake => built(
@@ -177,8 +174,7 @@ impl Target {
                     .map(|mut request| {
                         super::openrouter::add_reasoning_details_to_request(&mut request, messages);
                         request
-                    })
-                    .map_err(Into::into),
+                    }),
                 &openai_violations,
             ),
             Target::VertexAnthropic => built(
@@ -192,8 +188,7 @@ impl Target {
                 &google_violations,
             ),
             Target::Toolshim => built(
-                openai::create_request(&model, "system", messages, &[], &ImageFormat::OpenAi, true)
-                    .map_err(Into::into),
+                openai::create_request(&model, "system", messages, &[], &ImageFormat::OpenAi, true),
                 &toolless_violations,
             ),
             #[cfg(feature = "aws-providers")]
@@ -472,7 +467,7 @@ impl Scenario {
             ],
             Scenario::PunctuatedIds => ["calc.add:0", "ns/tool call#1", "x:y.z"]
                 .iter()
-                .flat_map(|call_id| single(*call_id))
+                .flat_map(|call_id| single(call_id))
                 .collect(),
             Scenario::EmptyId => single(""),
             Scenario::LongId => single(&format!("call_{}", "Ab9".repeat(40))),
