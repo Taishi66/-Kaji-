@@ -8,6 +8,7 @@ use super::retry::{ProviderRetry, RetryConfig};
 use crate::api_client::{AuthMethod, TlsConfig};
 use crate::base::ProviderDescriptor;
 use crate::conversation::message::Message;
+use crate::conversation::token_usage::{ProviderUsage, Usage};
 use crate::declarative::{DeclarativeProviderConfig, KeyResolver};
 use crate::errors::ProviderError;
 use crate::formats::ollama::{create_request, response_to_streaming_message_ollama};
@@ -95,6 +96,10 @@ pub struct OllamaProvider {
     dynamic_models: Option<bool>,
     skip_canonical_filtering: bool,
     options: OllamaOptions,
+    /// Context window the server applies to each model, as last read from
+    /// `/api/ps`.
+    #[serde(skip)]
+    context_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 pub struct OllamaProviderBuilder {
@@ -169,6 +174,7 @@ impl OllamaProviderBuilder {
             dynamic_models: self.dynamic_models,
             skip_canonical_filtering: self.skip_canonical_filtering,
             options: self.options,
+            context_windows: Default::default(),
         }
     }
 }
@@ -197,6 +203,62 @@ impl OllamaProvider {
             .await?
             .ok_or_else(|| ProviderError::RequestFailed("No models array in response".to_string()))
     }
+
+    /// The window the server applies to `model`: read again from `/api/ps`
+    /// each time, since a reload can change it, and the last value read while
+    /// the model is unloaded or the server slow to answer.
+    async fn applied_context_window(&self, model: &str) -> Option<usize> {
+        const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+        let probed = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            fetch_loaded_context_length(&self.api_client, model),
+        )
+        .await
+        .ok()
+        .flatten();
+        let mut windows = self.context_windows.lock().ok()?;
+        match probed {
+            Some(window) => {
+                windows.insert(model.to_string(), window);
+                Some(window)
+            }
+            None => windows.get(model).copied(),
+        }
+    }
+
+    fn known_context_window(&self, model: &str) -> Option<usize> {
+        self.context_windows.lock().ok()?.get(model).copied()
+    }
+}
+
+/// The context window Ollama applies to `model`, from `/api/ps`. Known only
+/// while the model is loaded: Ollama sizes it at load time, from the
+/// server's settings and the memory at hand, whatever the model could take.
+pub async fn fetch_loaded_context_length(client: &ApiClient, model: &str) -> Option<usize> {
+    let response = client.request("api/ps").response_get().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let json: Value = response.json().await.ok()?;
+    parse_loaded_context_length(&json, model)
+}
+
+fn parse_loaded_context_length(json: &Value, model: &str) -> Option<usize> {
+    let tagged = format!("{model}:latest");
+    json.get("models")?
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            ["name", "model"].iter().any(|key| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name == model || name == tagged)
+            })
+        })?
+        .get("context_length")?
+        .as_u64()
+        .and_then(|length| usize::try_from(length).ok())
 }
 
 pub async fn fetch_ollama_model_names(
@@ -463,7 +525,23 @@ impl Provider for OllamaProvider {
         let stream_reader = StreamReader::new(StreamBody::from(response).into_bytes_stream());
         let lines: LineStream =
             Box::pin(FramedRead::new(stream_reader, LinesCodec::new()).map_err(Error::from));
-        stream_ollama(lines, self.options.chunk_timeout_secs, log)
+        stream_ollama(
+            lines,
+            self.options.chunk_timeout_secs,
+            log,
+            self.known_context_window(&model_config.model_name),
+        )
+    }
+
+    /// The configured limit, capped by the window the server really applies:
+    /// Ollama truncates anything beyond it, whatever kaji believes.
+    async fn get_context_limit(&self, model_config: &ModelConfig) -> Result<usize, ProviderError> {
+        let applied = self.applied_context_window(&model_config.model_name).await;
+        Ok(match (model_config.context_limit, applied) {
+            (Some(configured), Some(applied)) => configured.min(applied),
+            (None, Some(applied)) => applied,
+            _ => model_config.context_limit(),
+        })
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
@@ -541,22 +619,78 @@ fn with_line_timeout(
 /// preventing duplicate content from being emitted to the UI.
 /// Timeout is applied at the raw SSE line level via with_line_timeout so that
 /// buffering inside response_to_streaming_message_ollama does not cause false stalls.
+///
+/// A reply cut short before a single word, on a request that filled
+/// `context_window`, is the server truncating the prompt to fit: it is told
+/// as the context overflow it is, so the agent compacts and tries again,
+/// rather than as an empty reply that hit the output limit.
 fn stream_ollama(
     lines: LineStream,
     chunk_timeout: u64,
     mut log: Option<Box<dyn RequestLogHandle>>,
+    context_window: Option<usize>,
 ) -> Result<MessageStream, ProviderError> {
     Ok(Box::pin(try_stream! {
         let timed_lines = with_line_timeout(lines, chunk_timeout);
         let message_stream = response_to_streaming_message_ollama(timed_lines);
         pin!(message_stream);
 
+        let mut replied = false;
+        let mut held = Vec::new();
+        let mut last_usage = None;
         while let Some(message) = message_stream.next().await {
             let (message, usage) = message.map_err(ProviderError::from_stream_error)?;
+            if let Some(usage) = &usage {
+                last_usage = Some(usage.usage);
+            }
+            let replies = message.as_ref().is_some_and(is_reply);
+            let cut_short = message
+                .as_ref()
+                .is_some_and(|message| message.metadata.output_token_limit_reached);
+            if !replied && !replies && (cut_short || !held.is_empty()) {
+                held.push((message, usage));
+                continue;
+            }
+            replied |= replies;
+            for (message, usage) in held.drain(..) {
+                log.write(&message, usage.as_ref().map(|f: &ProviderUsage| f.usage).as_ref())?;
+                yield (message, usage);
+            }
             log.write(&message, usage.as_ref().map(|f| f.usage).as_ref())?;
             yield (message, usage);
         }
+        if let Some((window, used)) = context_window
+            .zip(last_usage.map(|usage| tokens_used(&usage)))
+            .filter(|(window, used)| !held.is_empty() && fills_window(*used, *window))
+        {
+            let error = ProviderError::ContextLengthExceeded(format!(
+                "context window exceeded: the request used {used} of the {window} tokens the server allows and the reply came back empty"
+            ));
+            let _ = log.error(&error);
+            Err::<(), ProviderError>(error)?;
+        }
+        for (message, usage) in held {
+            log.write(&message, usage.as_ref().map(|f: &ProviderUsage| f.usage).as_ref())?;
+            yield (message, usage);
+        }
     }))
+}
+
+fn is_reply(message: &Message) -> bool {
+    message.is_tool_call() || !message.as_concat_text().trim().is_empty()
+}
+
+fn tokens_used(usage: &Usage) -> usize {
+    [usage.input_tokens, usage.output_tokens]
+        .into_iter()
+        .flatten()
+        .map(|tokens| usize::try_from(tokens).unwrap_or(0))
+        .sum()
+}
+
+/// Within 5% of the window: the server truncated the prompt to make room.
+fn fills_window(used: usize, window: usize) -> bool {
+    used * 100 >= window * 95
 }
 
 #[cfg(test)]
@@ -884,5 +1018,178 @@ mod tests {
             still_waiting && attempts >= 2,
             "expected the silent attempt to be retried, got {attempts} request(s)"
         );
+    }
+
+    /// `/api/ps` as Ollama 0.40 answers it with one model loaded.
+    fn loaded_models(model: &str, context_length: usize) -> Value {
+        json!({"models": [{
+            "name": model,
+            "model": model,
+            "size": 1295148644,
+            "digest": "001e5dafc3c7",
+            "details": {"format": "gguf", "family": "gemma4", "parameter_size": "25.2B", "quantization_level": "Q4_K_M"},
+            "expires_at": "2026-12-18T20:55:00.772330588Z",
+            "size_vram": 1295148644,
+            "context_length": context_length,
+            "runner": "llamacpp"
+        }]})
+    }
+
+    async fn ollama_server(ps: Value, chat: Option<String>) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ps))
+            .mount(&server)
+            .await;
+        if let Some(chat) = chat {
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(chat),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    fn local_provider(server: &wiremock::MockServer) -> OllamaProvider {
+        let api_client = ApiClient::new_with_tls(server.uri(), AuthMethod::NoAuth, None).unwrap();
+        OllamaProviderBuilder::new(api_client).build()
+    }
+
+    const GEMMA: &str = "gemma4:26b-a4b-it-mtp-q4_K_M";
+
+    #[tokio::test]
+    async fn the_context_limit_is_the_window_the_server_applies() {
+        let server = ollama_server(loaded_models(GEMMA, 16384), None).await;
+        let provider = local_provider(&server);
+
+        assert_eq!(
+            provider
+                .get_context_limit(&ModelConfig::new(GEMMA))
+                .await
+                .unwrap(),
+            16384,
+            "not the 128k default"
+        );
+        assert_eq!(
+            provider
+                .get_context_limit(&ModelConfig::new(GEMMA).with_context_limit(Some(131_072)))
+                .await
+                .unwrap(),
+            16384,
+            "a larger configured limit is capped by the server's window"
+        );
+        assert_eq!(
+            provider
+                .get_context_limit(&ModelConfig::new(GEMMA).with_context_limit(Some(4096)))
+                .await
+                .unwrap(),
+            4096,
+            "a smaller configured limit stays"
+        );
+        assert_eq!(
+            provider
+                .get_context_limit(&ModelConfig::new("other-model"))
+                .await
+                .unwrap(),
+            crate::model::DEFAULT_CONTEXT_LIMIT,
+            "a model that is not loaded keeps the configured limit"
+        );
+    }
+
+    #[test]
+    fn a_model_named_without_its_tag_is_found_under_latest() {
+        assert_eq!(
+            parse_loaded_context_length(&loaded_models("llama3:latest", 8192), "llama3"),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_loaded_context_length(&json!({"models": []}), "llama3"),
+            None
+        );
+    }
+
+    fn cut_short_reply(prompt_tokens: usize) -> String {
+        format!(
+            "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"{GEMMA}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":\"length\"}}]}}\n\n\
+             data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"{GEMMA}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":1,\"total_tokens\":{}}}}}\n\n\
+             data: [DONE]\n\n",
+            prompt_tokens + 1
+        )
+    }
+
+    async fn stream_outcome(
+        provider: &OllamaProvider,
+    ) -> Vec<
+        Result<
+            (
+                Option<Message>,
+                Option<crate::conversation::token_usage::ProviderUsage>,
+            ),
+            ProviderError,
+        >,
+    > {
+        let stream = provider
+            .stream(
+                &ModelConfig::new(GEMMA),
+                "system",
+                &[Message::user().with_text("hi")],
+                &[],
+            )
+            .await
+            .unwrap();
+        stream.collect().await
+    }
+
+    /// The prompt filled the window, the server truncated it, and the reply
+    /// came back empty: a context overflow the agent compacts for, not an
+    /// output limit.
+    #[tokio::test]
+    async fn an_empty_reply_on_a_full_window_is_a_context_overflow() {
+        let server =
+            ollama_server(loaded_models(GEMMA, 16384), Some(cut_short_reply(16_380))).await;
+        let provider = local_provider(&server);
+        provider
+            .get_context_limit(&ModelConfig::new(GEMMA))
+            .await
+            .unwrap();
+
+        let items = stream_outcome(&provider).await;
+        let Some(Err(ProviderError::ContextLengthExceeded(message))) = items.last() else {
+            panic!("expected a context overflow, got {items:?}");
+        };
+        assert!(message.contains("context window exceeded"), "{message}");
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                Ok((Some(message), _)) if message.metadata.output_token_limit_reached
+            )),
+            "the output-limit marker is not shown: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_on_a_roomy_window_stays_an_output_limit() {
+        let server = ollama_server(loaded_models(GEMMA, 16384), Some(cut_short_reply(200))).await;
+        let provider = local_provider(&server);
+        provider
+            .get_context_limit(&ModelConfig::new(GEMMA))
+            .await
+            .unwrap();
+
+        let items = stream_outcome(&provider).await;
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+        assert!(items.iter().any(|item| matches!(
+            item,
+            Ok((Some(message), _)) if message.metadata.output_token_limit_reached
+        )));
     }
 }
