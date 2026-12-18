@@ -18,6 +18,9 @@ enum ArgKind {
     Keywords(&'static [&'static str]),
     /// Noms de palettes, plus les deux mots-clés du sélecteur.
     Themes,
+    /// Provider ids and model names; each word of the argument completes on
+    /// its own (`/model <provider> <model>`).
+    Models,
 }
 
 struct ArgSpec {
@@ -41,6 +44,10 @@ const ARG_COMPLETIONS: &[ArgSpec] = &[
     ArgSpec {
         command: "/cost",
         kind: ArgKind::Keywords(&["models", "day", "week", "month", "cache", "projection"]),
+    },
+    ArgSpec {
+        command: "/model",
+        kind: ArgKind::Models,
     },
     ArgSpec {
         command: "/goal",
@@ -83,8 +90,23 @@ pub(crate) fn expects_argument(line: &str) -> bool {
 
 /// `line` est la ligne du composer JUSQU'AU caret : compléter regarde ce qui
 /// est écrit devant, jamais la queue qu'on n'édite pas.
+#[cfg(test)]
 pub(crate) fn complete(line: &str, working_dir: &Path) -> Option<ArgCandidates> {
-    let (spec, start) = arg_span(line)?;
+    complete_with(line, working_dir, &[])
+}
+
+/// [`complete`] with the names `/model` offers.
+pub(crate) fn complete_with(
+    line: &str,
+    working_dir: &Path,
+    models: &[String],
+) -> Option<ArgCandidates> {
+    let (spec, mut start) = arg_span(line)?;
+    if matches!(spec.kind, ArgKind::Models) {
+        if let Some(space) = line.get(start..).and_then(|arg| arg.rfind(' ')) {
+            start += space + 1;
+        }
+    }
     let prefix = line.get(start..).unwrap_or("");
     let candidates = match &spec.kind {
         ArgKind::Files(extensions) => files(working_dir, extensions, prefix),
@@ -96,6 +118,12 @@ pub(crate) fn complete(line: &str, working_dir: &Path) -> Option<ArgCandidates> 
                 .chain(["list", "next"]),
             prefix,
         ),
+        ArgKind::Models => {
+            let mut found = keywords(models.iter().map(String::as_str), prefix);
+            found.dedup();
+            found.truncate(MAX_CANDIDATES);
+            found
+        }
     };
     Some(ArgCandidates {
         start,
@@ -324,5 +352,21 @@ mod tests {
             common_prefix(&["modèles".to_string(), "modèle".to_string()]),
             "modèle"
         );
+    }
+
+    #[test]
+    fn model_completes_each_word_from_the_names_given() {
+        let root = PathBuf::from("/nonexistent");
+        let names: Vec<String> = ["openai", "anthropic", "gpt-4.1", "gpt-4o"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let first = complete_with("/model gp", &root, &names).unwrap();
+        assert_eq!(first.start, "/model ".len());
+        assert_eq!(first.candidates, vec!["gpt-4.1", "gpt-4o"]);
+        let second = complete_with("/model openai gpt-4o", &root, &names).unwrap();
+        assert_eq!(second.start, "/model openai ".len());
+        assert_eq!(second.candidates, vec!["gpt-4o"]);
+        assert!(complete("/model gp", &root).unwrap().candidates.is_empty());
     }
 }

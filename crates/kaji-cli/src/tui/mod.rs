@@ -17,6 +17,7 @@ pub mod icons;
 pub mod markdown;
 pub mod mentions;
 pub mod missioncontrol;
+pub mod modelpicker;
 pub mod procs;
 pub mod report;
 pub mod statusbar;
@@ -25,6 +26,7 @@ pub mod theme;
 pub mod ui;
 pub mod viewer;
 
+use crate::session::model_switch::{self, ModelList, Prepared, PreparedSwitch, SwitchRequest};
 use anyhow::{Context, Result};
 use app::{Action, App, PassDriver, RoledLine, RoledSpan, ToolApprovalRequest};
 use futures::stream::BoxStream;
@@ -254,12 +256,13 @@ fn now_local() -> chrono::DateTime<chrono::Local> {
 }
 
 async fn cost_report(
+    agent: &Agent,
     session_manager: &SessionManager,
     session_id: &str,
     view: report::CostView,
 ) -> Vec<RoledLine> {
     let lines = match view {
-        report::CostView::Windows => cost_windows_report(session_manager, session_id).await,
+        report::CostView::Windows => cost_windows_report(agent, session_manager, session_id).await,
         report::CostView::Projection => {
             match kaji::metrics::burn(session_manager, now_local()).await {
                 Ok(burn) => Ok(report::projection_lines(&burn)),
@@ -284,15 +287,29 @@ async fn cost_report(
     }
 }
 
+/// The provider and model the session runs on now: after a `/model` switch
+/// they are no longer the configured ones.
+async fn session_model(agent: &Agent, session_id: &str) -> (String, String) {
+    let config = Config::global();
+    let provider = match agent.provider().await {
+        Ok(provider) => provider.get_name().to_string(),
+        Err(_) => config
+            .get_kaji_provider()
+            .unwrap_or_else(|_| "?".to_string()),
+    };
+    let model = match agent.model_config_for_session(session_id).await {
+        Ok(model_config) => model_config.model_name,
+        Err(_) => config.get_kaji_model().unwrap_or_else(|_| "?".to_string()),
+    };
+    (provider, model)
+}
+
 async fn cost_windows_report(
+    agent: &Agent,
     session_manager: &SessionManager,
     session_id: &str,
 ) -> anyhow::Result<Vec<RoledLine>> {
-    let config = Config::global();
-    let provider = config
-        .get_kaji_provider()
-        .unwrap_or_else(|_| "?".to_string());
-    let model = config.get_kaji_model().unwrap_or_else(|_| "?".to_string());
+    let (provider, model) = session_model(agent, session_id).await;
     let windows = session_manager.usage_windows(session_id).await?;
     let mut lines = report::cost_table_lines(
         &windows,
@@ -331,11 +348,7 @@ async fn context_report_lines(
     session_manager: &SessionManager,
     session_id: &str,
 ) -> Vec<RoledLine> {
-    let config = Config::global();
-    let provider = config
-        .get_kaji_provider()
-        .unwrap_or_else(|_| "?".to_string());
-    let model = config.get_kaji_model().unwrap_or_else(|_| "?".to_string());
+    let (provider, model) = session_model(agent, session_id).await;
 
     let report = match session_manager.get_session(session_id, false).await {
         Ok(session) => {
@@ -350,6 +363,252 @@ async fn context_report_lines(
         Ok(breakdown) => report::context_table_lines(&breakdown, &provider, &model),
         Err(e) => vec![vec![RoledSpan::dim(format!("/context failed: {e}"))]],
     }
+}
+
+/// A task the event loop waits on in its `select!`; dropping it (a newer
+/// request, the loop ending) stops the task.
+struct Background<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Background<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T: Send + 'static> Background<T> {
+    fn spawn(work: impl Future<Output = T> + Send + 'static) -> Self {
+        Background(tokio::spawn(work))
+    }
+}
+
+/// The result of the task in `slot`; never resolves while the slot is empty,
+/// so the arm that awaits it is simply idle.
+async fn finished<T>(slot: &mut Option<Background<T>>) -> Result<T, tokio::task::JoinError> {
+    match slot {
+        Some(task) => (&mut task.0).await,
+        None => std::future::pending().await,
+    }
+}
+
+struct ProviderLoad {
+    current: String,
+    choices: modelpicker::ProviderChoices,
+}
+
+/// The providers the picker lists, with what detection found ready, the
+/// session's provider marked as in use.
+async fn load_providers(agent: Arc<Agent>) -> ProviderLoad {
+    let current = agent
+        .provider()
+        .await
+        .map(|provider| provider.get_name().to_string())
+        .unwrap_or_default();
+    let inventory = crate::commands::configure::load_inventory().await;
+    let mut detection =
+        crate::commands::configure::detect_providers(Config::global(), &inventory).await;
+    detection.current_provider = Some(current.clone()).filter(|name| !name.is_empty());
+    ProviderLoad {
+        choices: modelpicker::ProviderChoices::new(&inventory.infos, detection),
+        current,
+    }
+}
+
+/// The models of `provider_name` for the picker: the session's own provider
+/// is asked directly, any other is built first, which is where a missing key
+/// shows up.
+async fn load_models(
+    agent: Arc<Agent>,
+    provider_name: String,
+    local: bool,
+    current_model: Option<String>,
+) -> modelpicker::ModelStage {
+    let provider = match agent.provider().await {
+        Ok(provider) if provider.get_name() == provider_name => Ok(provider),
+        _ => kaji::providers::create(&provider_name, agent.get_extension_configs().await).await,
+    };
+    let provider = match provider {
+        Ok(provider) => provider,
+        Err(error) => {
+            return modelpicker::ModelStage::Failed {
+                error: model_switch::provider_not_ready(&provider_name, &error),
+                provider: provider_name,
+            }
+        }
+    };
+    let list = model_switch::list_models(provider.as_ref(), model_switch::MODEL_LIST_TIMEOUT).await;
+    let mut catalog = match kaji::providers::get_from_registry(&provider_name).await {
+        Ok(entry) => crate::commands::configure::model_catalog(
+            Config::global(),
+            &provider_name,
+            entry.metadata(),
+            local,
+            &list.names,
+        ),
+        Err(_) => crate::commands::configure::rows::ModelCatalog {
+            default_model: String::new(),
+            fast_model: None,
+            known_models: Vec::new(),
+            current_model: None,
+            local,
+            models: list
+                .names
+                .iter()
+                .map(|name| crate::commands::configure::rows::ModelFacts::bare(name))
+                .collect(),
+        },
+    };
+    catalog.current_model = current_model;
+    modelpicker::ModelStage::ready(&provider_name, list, catalog)
+}
+
+/// What Tab offers after `/model `: the models of the session's provider,
+/// then every provider id.
+async fn model_completion_names(agent: Arc<Agent>) -> Vec<String> {
+    let mut names = match agent.provider().await {
+        Ok(provider) => model_switch::known_models(provider.get_name()).await,
+        Err(_) => Vec::new(),
+    };
+    for (metadata, _) in kaji::providers::providers().await {
+        names.push(metadata.name);
+    }
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
+}
+
+async fn check_model_switch(
+    agent: Arc<Agent>,
+    session_id: String,
+    request: SwitchRequest,
+    listed: Option<ModelList>,
+) -> Result<Prepared, String> {
+    model_switch::prepare(&agent, &session_id, request, listed).await
+}
+
+/// Puts a checked switch on the session and shows the new model and its
+/// context window at once; on failure the session keeps the model it had,
+/// and the line says so.
+async fn apply_model_switch(
+    app: &mut App,
+    agent: &Agent,
+    session_id: &str,
+    switch: &PreparedSwitch,
+) {
+    match model_switch::apply(agent, session_id, switch).await {
+        Ok(()) => {
+            app.model = switch.to_model.clone();
+            app.context_limit = Some(switch.context_limit);
+            app.push_system(&format!(
+                "model: {} (was {}/{})",
+                switch.target(),
+                switch.from_provider,
+                switch.from_model
+            ));
+        }
+        Err(error) => {
+            if let Ok(model_config) = agent.model_config_for_session(session_id).await {
+                app.model = model_config.model_name;
+            }
+            app.push_error(&format!(
+                "model not switched: {}; the session stays on {}/{}",
+                model_switch::first_line(&error),
+                switch.from_provider,
+                switch.from_model
+            ));
+        }
+    }
+}
+
+/// A switch checked while a turn runs waits for its end: the turn finishes
+/// on the model it started with, and nothing is interrupted. Returns `true`
+/// when the switch was applied now.
+async fn offer_model_switch(
+    app: &mut App,
+    agent: &Agent,
+    session_id: &str,
+    queued: &mut Option<PreparedSwitch>,
+    switch: PreparedSwitch,
+) -> bool {
+    for note in &switch.notes {
+        app.push_system(&format!("note: {note}"));
+    }
+    if app.turn_active || app.turn_pending {
+        if let Some(previous) = queued.as_ref() {
+            app.push_system(&format!(
+                "replaces the switch to {} asked earlier",
+                previous.target()
+            ));
+        }
+        app.push_system(&format!(
+            "model: {} applies to the next turn",
+            switch.target()
+        ));
+        *queued = Some(switch);
+        false
+    } else {
+        apply_model_switch(app, agent, session_id, &switch).await;
+        true
+    }
+}
+
+/// What the event loop does with the outcome of a switch check. Returns
+/// `true` when the switch was applied now.
+async fn take_checked_switch(
+    app: &mut App,
+    agent: &Agent,
+    session_id: &str,
+    queued: &mut Option<PreparedSwitch>,
+    checked: Result<Result<Prepared, String>, tokio::task::JoinError>,
+) -> bool {
+    match checked {
+        Ok(Ok(Prepared::Switch(switch))) => {
+            offer_model_switch(app, agent, session_id, queued, *switch).await
+        }
+        Ok(Ok(Prepared::Unchanged(message))) => {
+            app.push_system(&message);
+            false
+        }
+        Ok(Err(refusal)) => {
+            app.push_error(&format!("model not switched: {refusal}"));
+            false
+        }
+        Err(error) => {
+            app.push_error(&format!(
+                "model not switched: the check stopped ({error}); the session keeps its model"
+            ));
+            false
+        }
+    }
+}
+
+/// The switch waiting for the end of the turn, applied now that the turn is
+/// over. Returns `true` when there was one.
+async fn apply_queued_switch(
+    app: &mut App,
+    agent: &Agent,
+    session_id: &str,
+    queued: &mut Option<PreparedSwitch>,
+) -> bool {
+    let Some(switch) = queued.take() else {
+        return false;
+    };
+    apply_model_switch(app, agent, session_id, &switch).await;
+    true
+}
+
+/// After a switch: the status bar reads the session again, and Tab offers
+/// the models of the new provider.
+fn refresh_after_switch(
+    app: &mut App,
+    agent: &Arc<Agent>,
+    status_generation: &mut u64,
+    status_pending: &mut Option<StatusRead>,
+    completions: &mut Option<Background<Vec<String>>>,
+) {
+    *status_generation = status_generation.wrapping_add(1);
+    app.context_refreshing = true;
+    *status_pending = None;
+    *completions = Some(Background::spawn(model_completion_names(Arc::clone(agent))));
 }
 
 struct StatusSnapshot {
@@ -1423,8 +1682,25 @@ async fn event_loop(
     let mut docker_pending: Option<DockerRead> = None;
     let mut usage_pending: Option<UsageRead> = None;
     let mut usage_refresh = LedgerRefresh::new();
+    let mut picker_providers: Option<Background<ProviderLoad>> = None;
+    let mut picker_models: Option<Background<modelpicker::ModelStage>> = None;
+    let mut switch_check: Option<Background<Result<Prepared, String>>> = None;
+    let mut queued_switch: Option<PreparedSwitch> = None;
+    let mut completions: Option<Background<Vec<String>>> =
+        Some(Background::spawn(model_completion_names(Arc::clone(agent))));
 
     loop {
+        if !(app.turn_active || app.turn_pending)
+            && apply_queued_switch(&mut app, agent, session_id, &mut queued_switch).await
+        {
+            refresh_after_switch(
+                &mut app,
+                agent,
+                &mut status_generation,
+                &mut status_pending,
+                &mut completions,
+            );
+        }
         let busy = app.turn_active || app.turn_pending;
         if busy != previous_busy {
             status_generation = status_generation.wrapping_add(1);
@@ -1468,6 +1744,30 @@ async fn event_loop(
                         Ok(snapshot) => apply_status_snapshot(&mut app, snapshot),
                         Err(_) => app.context_refreshing = false,
                     }
+                }
+            }
+            loaded = finished(&mut picker_providers), if picker_providers.is_some() => {
+                picker_providers = None;
+                if let Ok(loaded) = loaded {
+                    app.model_picker_providers(&loaded.current, loaded.choices);
+                }
+            }
+            stage = finished(&mut picker_models), if picker_models.is_some() => {
+                picker_models = None;
+                if let Ok(stage) = stage {
+                    app.model_picker_models(stage);
+                }
+            }
+            checked = finished(&mut switch_check), if switch_check.is_some() => {
+                switch_check = None;
+                if take_checked_switch(&mut app, agent, session_id, &mut queued_switch, checked).await {
+                    refresh_after_switch(&mut app, agent, &mut status_generation, &mut status_pending, &mut completions);
+                }
+            }
+            names = finished(&mut completions), if completions.is_some() => {
+                completions = None;
+                if let Ok(names) = names {
+                    app.model_completions = names;
                 }
             }
             Ok(stall) = provider_stalls.recv() => {
@@ -1727,7 +2027,7 @@ async fn event_loop(
                         }
                     }
                     Action::Cost(view) => {
-                        let report = cost_report(&session_manager, session_id, view).await;
+                        let report = cost_report(agent, &session_manager, session_id, view).await;
                         app.push_system_lines(report);
                     }
                     Action::Report => {
@@ -1940,6 +2240,32 @@ async fn event_loop(
                         }
                     }
                     Action::EditFile { path, line } => edit_request = Some((path, line)),
+                    Action::ModelProviders => {
+                        picker_providers = Some(Background::spawn(load_providers(Arc::clone(agent))));
+                    }
+                    Action::ModelList(provider) => {
+                        let picker = app.model_picker.as_ref();
+                        let local = picker
+                            .and_then(|picker| picker.providers.as_ref())
+                            .and_then(|choices| choices.infos.iter().find(|info| info.id == provider))
+                            .is_some_and(|info| info.kind == crate::commands::configure::rows::ProviderKind::Local);
+                        let current_model = picker
+                            .filter(|picker| picker.current_provider.as_deref() == Some(provider.as_str()))
+                            .map(|picker| picker.current_model.clone());
+                        picker_models = Some(Background::spawn(load_models(Arc::clone(agent), provider, local, current_model)));
+                    }
+                    Action::ModelSwitch { request, listed } => {
+                        if switch_check.is_some() {
+                            app.push_system("a model switch is already being checked — try again in a moment");
+                        } else {
+                            switch_check = Some(Background::spawn(check_model_switch(
+                                Arc::clone(agent),
+                                session_id.to_string(),
+                                request,
+                                listed,
+                            )));
+                        }
+                    }
                     Action::Processes => {
                         refresh_procs(&mut app, agent, session_id).await;
                         app.open_procs();
@@ -1993,6 +2319,9 @@ async fn event_loop(
                         turn = None;
                         cancel = None;
                         teardown_turn(&mut app);
+                        if apply_queued_switch(&mut app, agent, session_id, &mut queued_switch).await {
+                            refresh_after_switch(&mut app, agent, &mut status_generation, &mut status_pending, &mut completions);
+                        }
                         if app.driver != PassDriver::Idle {
                             app.pass_abort("error during the pass — pass interrupted");
                         }
@@ -2002,6 +2331,12 @@ async fn event_loop(
                         turn = None;
                         cancel = None;
                         teardown_turn(&mut app);
+                        // Before the next turn of a goal, a pass or a queued
+                        // message starts: that turn is the one a switch asked
+                        // for during this one applies to.
+                        if apply_queued_switch(&mut app, agent, session_id, &mut queued_switch).await {
+                            refresh_after_switch(&mut app, agent, &mut status_generation, &mut status_pending, &mut completions);
+                        }
                         if let Some(prompt) = app.turn_end() {
                             let message = Message::user().with_text(&prompt);
                             pending = Some(Pending::Agent(begin_setup(&mut app, agent, &session_config, message, &mut cancel)));
@@ -3858,5 +4193,219 @@ mod tests {
             theme::text_color(),
         );
         assert_eq!(welcome_line_fg(&app, "/help"), theme::active().muted,);
+    }
+    mod model_switching {
+        use super::*;
+        use crate::session::model_switch::test_support::{fixture, persisted, serve_models};
+
+        fn openai(model: &str) -> (String, String) {
+            ("openai".to_string(), model.to_string())
+        }
+
+        fn request(provider: Option<&str>, model: &str) -> SwitchRequest {
+            SwitchRequest {
+                provider: provider.map(str::to_string),
+                model: Some(model.to_string()),
+            }
+        }
+
+        fn status_bar(app: &App) -> String {
+            use ratatui::backend::TestBackend;
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 10)).unwrap();
+            terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let y = buffer.area.height - 1;
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        }
+
+        fn last_line(app: &App) -> String {
+            app.chat
+                .last()
+                .map(|line| line.text.clone())
+                .unwrap_or_default()
+        }
+
+        async fn check(
+            agent: &Arc<Agent>,
+            session_id: &str,
+            request: SwitchRequest,
+        ) -> Result<Result<Prepared, String>, tokio::task::JoinError> {
+            Ok(check_model_switch(Arc::clone(agent), session_id.to_string(), request, None).await)
+        }
+
+        #[tokio::test]
+        async fn a_switch_asked_during_a_turn_waits_for_its_end_then_shows_on_the_status_bar() {
+            let host = serve_models(&["gpt-4.1", "gpt-4o", "gpt-4o-mini"]).await;
+            let _env = env_lock::lock_env([
+                ("OPENAI_API_KEY", Some("test-key")),
+                ("OPENAI_HOST", Some(host.as_str())),
+                ("KAJI_DISABLE_KEYRING", Some("1")),
+            ]);
+            let fixture = fixture("gpt-4.1", None).await;
+            let mut app = App::new(None);
+            app.model = "gpt-4.1".to_string();
+            app.context_used = Some(64_000);
+            app.context_limit = Some(1_000_000);
+            app.turn_active = true;
+            let mut queued = None;
+
+            let checked = check(&fixture.agent, &fixture.session_id, request(None, "gpt-4o")).await;
+            let applied = take_checked_switch(
+                &mut app,
+                &fixture.agent,
+                &fixture.session_id,
+                &mut queued,
+                checked,
+            )
+            .await;
+
+            assert!(!applied);
+            assert_eq!(
+                last_line(&app),
+                "model: openai/gpt-4o applies to the next turn"
+            );
+            assert_eq!(persisted(&fixture).await, openai("gpt-4.1"));
+            assert_eq!(app.model, "gpt-4.1");
+            assert!(status_bar(&app).contains("gpt-4.1"));
+
+            app.turn_active = false;
+            assert!(
+                apply_queued_switch(&mut app, &fixture.agent, &fixture.session_id, &mut queued)
+                    .await
+            );
+            assert!(queued.is_none());
+            assert_eq!(persisted(&fixture).await, openai("gpt-4o"));
+            assert_eq!(app.model, "gpt-4o");
+            assert_eq!(last_line(&app), "model: openai/gpt-4o (was openai/gpt-4.1)");
+            let limit = app.context_limit.expect("the new window is shown at once");
+            assert_ne!(limit, 1_000_000);
+            let bar = status_bar(&app);
+            let percent = ((64_000.0 / limit as f64) * 100.0).round() as u64;
+            assert!(bar.contains("gpt-4o"), "{bar}");
+            assert!(bar.contains(&format!("ctx {percent}%")), "{bar}");
+            assert_eq!(
+                session_model(&fixture.agent, &fixture.session_id).await,
+                openai("gpt-4o"),
+                "/cost and /context read the session's model"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_idle_switch_applies_at_once_and_a_second_one_replaces_a_queued_one() {
+            let host = serve_models(&["gpt-4.1", "gpt-4o", "gpt-4o-mini"]).await;
+            let _env = env_lock::lock_env([
+                ("OPENAI_API_KEY", Some("test-key")),
+                ("OPENAI_HOST", Some(host.as_str())),
+                ("KAJI_DISABLE_KEYRING", Some("1")),
+            ]);
+            let fixture = fixture("gpt-4.1", None).await;
+            let mut app = App::new(None);
+            let mut queued = None;
+
+            let checked = check(&fixture.agent, &fixture.session_id, request(None, "gpt-4o")).await;
+            assert!(
+                take_checked_switch(
+                    &mut app,
+                    &fixture.agent,
+                    &fixture.session_id,
+                    &mut queued,
+                    checked
+                )
+                .await
+            );
+            assert_eq!(persisted(&fixture).await, openai("gpt-4o"));
+
+            app.turn_pending = true;
+            for model in ["gpt-4o-mini", "gpt-4.1"] {
+                let checked = check(
+                    &fixture.agent,
+                    &fixture.session_id,
+                    request(Some("openai"), model),
+                )
+                .await;
+                take_checked_switch(
+                    &mut app,
+                    &fixture.agent,
+                    &fixture.session_id,
+                    &mut queued,
+                    checked,
+                )
+                .await;
+            }
+            assert!(
+                app.chat
+                    .iter()
+                    .any(|line| line.text
+                        == "replaces the switch to openai/gpt-4o-mini asked earlier")
+            );
+            assert_eq!(
+                queued.as_ref().map(PreparedSwitch::target).as_deref(),
+                Some("openai/gpt-4.1")
+            );
+            assert_eq!(persisted(&fixture).await, openai("gpt-4o"));
+        }
+
+        #[tokio::test]
+        async fn every_refusal_is_one_line_and_keeps_the_session_on_its_model() {
+            let host = serve_models(&["gpt-4.1", "gpt-4o", "gpt-4o-mini", "o3"]).await;
+            let _env = env_lock::lock_env([
+                ("OPENAI_API_KEY", Some("test-key")),
+                ("OPENAI_HOST", Some(host.as_str())),
+                ("ANTHROPIC_API_KEY", None),
+                ("KAJI_DISABLE_KEYRING", Some("1")),
+            ]);
+            let open = fixture("gpt-4.1", None).await;
+            let locked = fixture(
+                "gpt-4.1",
+                Some(kaji::config::ModelLock::new(
+                    Some("openai"),
+                    Some("gpt-4.1"),
+                    "/etc/kaji/team.yaml",
+                )),
+            )
+            .await;
+            let cases = [
+                (
+                    &open,
+                    request(None, "gpt-4p"),
+                    "✗ model not switched: openai does not offer 'gpt-4p'; try gpt-4o, gpt-4.1, gpt-4o-mini; the session stays on openai/gpt-4.1",
+                ),
+                (
+                    &open,
+                    request(Some("anthropic"), "some-model"),
+                    "✗ model not switched: anthropic is not ready (",
+                ),
+                (
+                    &locked,
+                    request(None, "gpt-4o"),
+                    "✗ model not switched: Model is locked to gpt-4.1 by your team settings (/etc/kaji/team.yaml).",
+                ),
+            ];
+            for (fixture, request, expected) in cases {
+                let mut app = App::new(None);
+                app.model = "gpt-4.1".to_string();
+                app.turn_active = true;
+                let mut queued = None;
+                let checked = check(&fixture.agent, &fixture.session_id, request).await;
+                assert!(
+                    !take_checked_switch(
+                        &mut app,
+                        &fixture.agent,
+                        &fixture.session_id,
+                        &mut queued,
+                        checked
+                    )
+                    .await
+                );
+                let line = last_line(&app);
+                assert!(line.starts_with(expected), "{line}");
+                assert!(!line.contains('\n'), "{line}");
+                assert!(queued.is_none());
+                assert_eq!(app.model, "gpt-4.1");
+                assert_eq!(persisted(fixture).await, openai("gpt-4.1"));
+            }
+        }
     }
 }

@@ -486,7 +486,7 @@ pub enum ProviderChoice {
     Back,
 }
 
-fn provider_label(info: &ProviderInfo, detection: &Detection, columns: usize) -> String {
+pub fn provider_label(info: &ProviderInfo, detection: &Detection, columns: usize) -> String {
     let total = label_width(columns);
     let wide = columns >= WIDE_LAYOUT_MIN_COLUMNS;
     let current = detection.current_provider.as_deref() == Some(info.id.as_str());
@@ -601,6 +601,46 @@ pub fn provider_screen(
         default,
         visible,
     )
+}
+
+/// Every listable provider in one flat list, in the short list's order:
+/// ready providers (current one on top), the recommended ones, then the rest
+/// by group and name.
+pub fn provider_order<'a>(
+    providers: &'a [ProviderInfo],
+    detection: &Detection,
+) -> Vec<&'a ProviderInfo> {
+    let current =
+        |info: &ProviderInfo| detection.current_provider.as_deref() == Some(info.id.as_str());
+    let mut ready: Vec<&ProviderInfo> = Vec::new();
+    let mut rest: Vec<&ProviderInfo> = Vec::new();
+    for info in visible_providers(providers, detection) {
+        if detection.readiness(&info.id).is_some() || current(info) {
+            ready.push(info);
+        } else {
+            rest.push(info);
+        }
+    }
+    ready.sort_by_key(|info| {
+        (
+            !current(info),
+            detection
+                .readiness(&info.id)
+                .map_or(u8::MAX, Readiness::rank),
+            recommended_rank(&info.id),
+            !info.preferred,
+            info.display_name.to_lowercase(),
+        )
+    });
+    rest.sort_by_key(|info| {
+        (
+            recommended_rank(&info.id),
+            info.group(),
+            !info.preferred,
+            info.display_name.to_lowercase(),
+        )
+    });
+    ready.into_iter().chain(rest).collect()
 }
 
 fn default_provider_choice(
@@ -902,7 +942,7 @@ pub fn format_price(usd_per_million: f64) -> String {
     format!("${text}")
 }
 
-fn model_label(catalog: &ModelCatalog, id: &str, columns: usize) -> String {
+pub fn model_label(catalog: &ModelCatalog, id: &str, columns: usize) -> String {
     let total = label_width(columns);
     let wide = columns >= WIDE_LAYOUT_MIN_COLUMNS;
     let facts = catalog.facts(id);

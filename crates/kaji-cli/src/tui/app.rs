@@ -1,8 +1,10 @@
+use crate::session::model_switch::{ModelList, SwitchRequest};
 use crate::tui::approval;
 use crate::tui::chatcache::ChatRenderCache;
 use crate::tui::editors::{self, EditMode, EditorSpec, EditorState, Launch, LaunchContext};
 use crate::tui::gitstatus::GitStatus;
 use crate::tui::icons::IconSet;
+use crate::tui::modelpicker::{ModelPicker, ModelStage, PickerKey, ProviderChoices};
 use crate::tui::report;
 use crate::tui::theme::SpanRole;
 use crate::tui::ui::sanitize_for_display;
@@ -524,6 +526,17 @@ pub enum Action {
     },
     /// `/ps` — the event loop reads the processes, then opens the list.
     Processes,
+    /// `/model` opened its picker: the event loop finds the providers.
+    ModelProviders,
+    /// A provider was chosen in the picker: the event loop asks it for its
+    /// models.
+    ModelList(String),
+    /// A provider and model to switch to, picked or typed. The event loop
+    /// checks it, then applies it now or at the end of the running turn.
+    ModelSwitch {
+        request: SwitchRequest,
+        listed: Option<ModelList>,
+    },
     /// The process panel needs its data now, not at the next beat.
     ProcessRefresh,
     /// `x` then `y` in the process panel; only the event loop reaches the
@@ -746,6 +759,14 @@ pub const COMMANDS: &[Command] = &[
         desc: "show the model cascade — /cascade on or /cascade off for this session",
         shortcut: None,
         run: |_| Action::Submit("/cascade".to_string()),
+    },
+    Command {
+        name: "/model",
+        aliases: &[],
+        group: CommandGroup::ContextAndCost,
+        desc: "switch provider and model — /model [provider] <model>",
+        shortcut: None,
+        run: |app| app.open_model_picker(),
     },
     Command {
         name: "/think",
@@ -1332,6 +1353,11 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     /// Sélecteur d'éditeur (`/editor`) — même contrat d'overlay.
     pub editor_picker: Option<EditorPicker>,
+    /// The `/model` picker; it owns the keyboard while open.
+    pub model_picker: Option<ModelPicker>,
+    /// What Tab offers after `/model `: provider ids and the models of the
+    /// session's provider, filled by the event loop.
+    pub model_completions: Vec<String>,
     /// The `/help` overlay; it owns the keyboard while open.
     pub help: Option<crate::tui::help::HelpView>,
     /// Éditeurs détectés, environnement et choix courant, posés par
@@ -1471,6 +1497,8 @@ impl App {
             finder: None,
             theme_picker: None,
             editor_picker: None,
+            model_picker: None,
+            model_completions: Vec::new(),
             help: None,
             editors: EditorState::default(),
             edit_mode: EditMode::default(),
@@ -1964,7 +1992,11 @@ impl App {
             }
         }
         let head = head_to(&self.input, self.input_cursor_byte());
-        let Some(found) = crate::tui::argcomplete::complete(head, &self.working_dir) else {
+        let Some(found) = crate::tui::argcomplete::complete_with(
+            head,
+            &self.working_dir,
+            &self.model_completions,
+        ) else {
             return;
         };
         self.arg_completion = None;
@@ -2323,6 +2355,81 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// `/model` alone: opens the picker at once; the event loop fills in the
+    /// providers (`Action::ModelProviders`).
+    pub fn open_model_picker(&mut self) -> Action {
+        if self.modal_active() {
+            return Action::None;
+        }
+        self.model_picker = Some(ModelPicker::new(&self.model));
+        Action::ModelProviders
+    }
+
+    pub fn model_picker_providers(&mut self, current_provider: &str, choices: ProviderChoices) {
+        if let Some(picker) = self.model_picker.as_mut() {
+            picker.set_providers(current_provider, choices);
+        }
+    }
+
+    pub fn model_picker_models(&mut self, stage: ModelStage) {
+        if let Some(picker) = self.model_picker.as_mut() {
+            picker.set_models(stage);
+        }
+    }
+
+    fn model_picker_key(&mut self, key: &KeyEvent) -> Action {
+        let Some(picker) = self.model_picker.as_mut() else {
+            return Action::None;
+        };
+        match picker.key(key) {
+            PickerKey::Nothing => Action::None,
+            PickerKey::Close => {
+                self.model_picker = None;
+                Action::None
+            }
+            PickerKey::LoadModels(provider) => Action::ModelList(provider),
+            PickerKey::Choose {
+                provider,
+                model,
+                list,
+            } => {
+                self.model_picker = None;
+                Action::ModelSwitch {
+                    request: SwitchRequest {
+                        provider: Some(provider),
+                        model: Some(model),
+                    },
+                    listed: list,
+                }
+            }
+        }
+    }
+
+    /// `/model` : nothing = the picker, one word = a model of the session's
+    /// provider, two words = a provider and one of its models.
+    fn run_model_command(&mut self, arg: &str) -> Action {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        let request = match words.as_slice() {
+            [] => return self.open_model_picker(),
+            [model] => SwitchRequest {
+                provider: None,
+                model: Some((*model).to_string()),
+            },
+            [provider, model] => SwitchRequest {
+                provider: Some((*provider).to_string()),
+                model: Some((*model).to_string()),
+            },
+            _ => {
+                self.push_system("usage: /model, /model <model> or /model <provider> <model>");
+                return Action::None;
+            }
+        };
+        Action::ModelSwitch {
+            request,
+            listed: None,
+        }
     }
 
     pub fn open_help(&mut self) {
@@ -4260,6 +4367,7 @@ impl App {
             if self.finder.is_some()
                 || self.theme_picker.is_some()
                 || self.editor_picker.is_some()
+                || self.model_picker.is_some()
                 || self.procs.panel.is_some()
                 || self.help.is_some()
             {
@@ -4310,6 +4418,8 @@ impl App {
                         .filter(|c| !c.is_control())
                         .collect();
                     self.finder_insert(&pasted);
+                } else if let Some(picker) = self.model_picker.as_mut() {
+                    picker.type_text(&flatten_newlines(text));
                 } else if self.theme_picker.is_none()
                     && self.editor_picker.is_none()
                     && self.procs.panel.is_none()
@@ -4349,6 +4459,9 @@ impl App {
             }
             if self.editor_picker.is_some() {
                 return self.editor_picker_key(key);
+            }
+            if self.model_picker.is_some() {
+                return self.model_picker_key(key);
             }
             if self.procs.panel.is_some() {
                 return self.procs_key(key);
@@ -4870,6 +4983,9 @@ impl App {
                     }
                     if let Some(arg) = theme_command_arg(&text) {
                         return self.run_theme_command(arg);
+                    }
+                    if let Some(arg) = slash_command_arg(&text, "/model") {
+                        return self.run_model_command(arg);
                     }
                     if let Some(arg) = slash_command_arg(&text, "/suggest") {
                         return self.run_suggest_command(arg);
@@ -12761,5 +12877,218 @@ mod tests {
 
         assert_eq!(app.focus, Focus::Composer);
         assert_eq!(app.input, "j");
+    }
+    /// The picker as the event loop leaves it once the providers are known.
+    fn open_picker_with_providers(app: &mut App) {
+        app.model = "gpt-4.1".to_string();
+        assert_eq!(submit(app, "/model"), Action::ModelProviders);
+        app.model_picker_providers("openai", crate::tui::modelpicker::fixtures::providers());
+    }
+
+    fn picker_rows(app: &App) -> Vec<String> {
+        let picker = app.model_picker.as_ref().expect("picker open");
+        picker
+            .view(70, app.turn_active || app.turn_pending)
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect()
+    }
+
+    #[test]
+    fn model_opens_a_picker_whose_providers_show_without_typing() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        let rows = picker_rows(&app);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            rows[0].starts_with("▸ OpenAI"),
+            "the provider in use leads, selected: {rows:?}"
+        );
+        assert!(rows[0].contains("in use"), "{rows:?}");
+        assert!(
+            rows[1].contains("Ollama") && rows[1].contains("running"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[2].contains("Anthropic") && rows[2].contains("needs an API key"),
+            "{rows:?}"
+        );
+        assert!(app.input.is_empty());
+        assert!(app.on_event(&key(KeyCode::Char('x'))) == Action::None);
+        assert!(
+            app.input.is_empty(),
+            "keys go to the picker, never the composer"
+        );
+    }
+
+    #[test]
+    fn the_picker_says_it_is_detecting_before_the_providers_arrive() {
+        let mut app = App::new(None);
+        assert_eq!(submit(&mut app, "/model"), Action::ModelProviders);
+        let view = app.model_picker.as_ref().unwrap().view(70, false);
+        assert!(view.rows.is_empty());
+        assert_eq!(view.notes[0].text, "detecting providers…");
+    }
+
+    #[test]
+    fn arrows_and_enter_pick_a_provider_then_a_model() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        assert_eq!(app.on_event(&key(KeyCode::Down)), Action::None);
+        assert_eq!(app.on_event(&key(KeyCode::Up)), Action::None);
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            Action::ModelList("openai".to_string())
+        );
+        assert!(app.model_picker.as_ref().unwrap().view(70, false).notes[0]
+            .text
+            .contains("asking openai for its models"));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        let rows = picker_rows(&app);
+        assert!(
+            rows[0].starts_with("▸ gpt-4.1"),
+            "the current model is selected: {rows:?}"
+        );
+        assert!(rows[0].contains("in use"), "{rows:?}");
+        app.on_event(&key(KeyCode::Down));
+        let action = app.on_event(&key(KeyCode::Enter));
+        let Action::ModelSwitch { request, listed } = action else {
+            panic!("expected a switch, got {action:?}");
+        };
+        assert_eq!(
+            request,
+            SwitchRequest {
+                provider: Some("openai".to_string()),
+                model: Some("gpt-4o".to_string()),
+            }
+        );
+        assert_eq!(listed.map(|list| list.provider), Some("openai".to_string()));
+        assert!(app.model_picker.is_none(), "the picker closes on a choice");
+    }
+
+    #[test]
+    fn esc_closes_the_picker_and_changes_nothing() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        app.on_event(&key(KeyCode::Enter));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        app.on_event(&key(KeyCode::Down));
+        assert_eq!(app.on_event(&key(KeyCode::Esc)), Action::None);
+        assert!(app.model_picker.is_none());
+        assert_eq!(app.model, "gpt-4.1");
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn typing_filters_the_models_and_left_goes_back_to_the_providers() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        app.on_event(&key(KeyCode::Enter));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        type_text(&mut app, "mini");
+        let rows = picker_rows(&app);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].starts_with("▸ gpt-4o-mini"), "{rows:?}");
+        assert_eq!(rows[1], "  use \"mini\" as typed");
+        app.on_event(&key(KeyCode::Left));
+        let rows = picker_rows(&app);
+        assert_eq!(rows.len(), 4, "back on the full provider list: {rows:?}");
+        assert!(rows[0].starts_with("▸ OpenAI"), "{rows:?}");
+    }
+
+    #[test]
+    fn an_unlisted_provider_list_lets_a_model_id_be_typed() {
+        use crate::session::model_switch::ModelSource;
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        app.on_event(&key(KeyCode::Down));
+        app.on_event(&key(KeyCode::Down));
+        assert_eq!(
+            app.on_event(&key(KeyCode::Enter)),
+            Action::ModelList("anthropic".to_string())
+        );
+        app.model_picker_models(crate::tui::modelpicker::fixtures::models(
+            "anthropic",
+            ModelSource::Unavailable,
+            &[],
+            None,
+        ));
+        let view = app.model_picker.as_ref().unwrap().view(70, false);
+        assert!(view.notes[0].text.contains("type a model id"), "{view:?}");
+        assert!(view.rows.is_empty());
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+        type_text(&mut app, "model-x");
+        let Action::ModelSwitch { request, .. } = app.on_event(&key(KeyCode::Enter)) else {
+            panic!("the typed id is used");
+        };
+        assert_eq!(request.model.as_deref(), Some("model-x"));
+        assert_eq!(request.provider.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn a_late_model_list_for_a_provider_left_behind_is_dropped() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        app.on_event(&key(KeyCode::Enter));
+        app.on_event(&key(KeyCode::Left));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        assert!(app.model_picker.as_ref().unwrap().models.is_none());
+    }
+
+    #[test]
+    fn the_picker_warns_that_a_switch_during_a_turn_waits_for_it() {
+        let mut app = App::new(None);
+        open_picker_with_providers(&mut app);
+        app.on_event(&key(KeyCode::Enter));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        app.turn_active = true;
+        let view = app.model_picker.as_ref().unwrap().view(70, true);
+        assert_eq!(
+            view.notes[0].text,
+            "a turn is running: the switch applies to the next turn"
+        );
+    }
+
+    #[test]
+    fn model_with_arguments_switches_directly() {
+        let mut app = App::new(None);
+        assert_eq!(
+            submit(&mut app, "/model gpt-4o"),
+            Action::ModelSwitch {
+                request: SwitchRequest {
+                    provider: None,
+                    model: Some("gpt-4o".to_string()),
+                },
+                listed: None,
+            }
+        );
+        assert_eq!(
+            submit(&mut app, "/model anthropic some-model"),
+            Action::ModelSwitch {
+                request: SwitchRequest {
+                    provider: Some("anthropic".to_string()),
+                    model: Some("some-model".to_string()),
+                },
+                listed: None,
+            }
+        );
+        assert_eq!(submit(&mut app, "/model a b c"), Action::None);
+        assert!(app.chat.last().unwrap().text.starts_with("usage: /model"));
+        assert!(app.model_picker.is_none());
+    }
+
+    #[test]
+    fn model_is_listed_in_help_and_completes_its_argument() {
+        let help = find_command("/model").expect("/model is a command");
+        assert!(help.summary().contains("switch provider and model"));
+        let mut app = App::new(None);
+        app.model_completions = vec!["gpt-4.1".to_string(), "gpt-4o".to_string()];
+        type_text(&mut app, "/model gpt-4o");
+        app.on_event(&key(KeyCode::Tab));
+        assert_eq!(app.input, "/model gpt-4o");
+        app.set_input("/model gpt-4.".to_string());
+        app.on_event(&key(KeyCode::Tab));
+        assert_eq!(app.input, "/model gpt-4.1");
     }
 }

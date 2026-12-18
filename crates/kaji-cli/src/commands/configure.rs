@@ -1037,14 +1037,14 @@ pub struct ProviderInventory {
 }
 
 impl ProviderInventory {
-    fn metadata(&self, provider_name: &str) -> Option<&ProviderMetadata> {
+    pub fn metadata(&self, provider_name: &str) -> Option<&ProviderMetadata> {
         self.providers
             .iter()
             .find(|(metadata, _)| metadata.name == provider_name)
             .map(|(metadata, _)| metadata)
     }
 
-    fn info(&self, provider_name: &str) -> Option<&ProviderInfo> {
+    pub fn info(&self, provider_name: &str) -> Option<&ProviderInfo> {
         self.infos.iter().find(|info| info.id == provider_name)
     }
 }
@@ -1621,7 +1621,7 @@ fn model_facts(
     }
 }
 
-fn model_catalog(
+pub fn model_catalog(
     config: &Config,
     provider_name: &str,
     metadata: &ProviderMetadata,

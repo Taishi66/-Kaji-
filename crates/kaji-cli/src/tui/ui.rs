@@ -4,7 +4,8 @@ use crate::tui::explorer::ExplorerState;
 use crate::tui::forge::{ForgeStatus, ForgeTask};
 use crate::tui::viewer::{self, Viewer};
 use crate::tui::{
-    approval, chrome, gitstatus, help, markdown, missioncontrol, procs, statusbar, theme,
+    approval, chrome, gitstatus, help, markdown, missioncontrol, modelpicker, procs, statusbar,
+    theme,
 };
 use kaji_core::sdd::StageStatus;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -170,6 +171,7 @@ fn draw_overlays(frame: &mut Frame, app: &App) {
     draw_finder(frame, app);
     draw_theme_picker(frame, app);
     draw_editor_picker(frame, app);
+    draw_model_picker(frame, app);
     draw_procs(frame, app);
     help::draw(frame, app);
 
@@ -1062,6 +1064,52 @@ fn draw_editor_picker(frame: &mut Frame, app: &App) {
             chrome::list_row(i == picker.selected, spans)
         })
         .collect();
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+const MODEL_PICKER_MAX_WIDTH: u16 = 100;
+
+/// `/model`: the providers, then the models of the one chosen. The frame
+/// keeps a column free on each side, as the process list does.
+fn draw_model_picker(frame: &mut Frame, app: &App) {
+    let Some(picker) = &app.model_picker else {
+        return;
+    };
+    let full = frame.area();
+    let width = full.width.saturating_sub(4).min(MODEL_PICKER_MAX_WIDTH);
+    if width < 20 || full.height < 6 {
+        chrome::draw_too_small(frame, "the model picker");
+        return;
+    }
+    let view = picker.view(usize::from(width - 2), app.turn_active || app.turn_pending);
+    let room = usize::from(full.height - 2)
+        .saturating_sub(view.notes.len())
+        .max(1);
+    let style = |row: &modelpicker::ViewRow| {
+        let base = match row.tone {
+            modelpicker::Tone::Plain => theme::text(),
+            modelpicker::Tone::Dim => theme::dim(),
+            modelpicker::Tone::Warning => theme::warning(),
+            modelpicker::Tone::Error => theme::error(),
+        };
+        if row.selected {
+            chrome::selected(base)
+        } else {
+            base
+        }
+    };
+    let lines: Vec<Line> = view
+        .notes
+        .iter()
+        .chain(modelpicker::window(&view.rows, room))
+        .map(|row| Line::from(Span::styled(row.text.clone(), style(row))))
+        .collect();
+    let area = chrome::centered(full, width, lines.len().max(1) as u16 + 2);
+    let inner = chrome::draw_frame(
+        frame,
+        chrome::frame_block(&view.title, view.hints, width),
+        area,
+    );
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
@@ -5295,4 +5343,121 @@ mod tests {
         assert!(!footer.contains("cut"), "{footer}");
         assert!(footer.contains("x stop"), "{footer}");
     }
+    fn picker_on_openai(app: &mut App) {
+        app.model = "gpt-4.1".to_string();
+        app.open_model_picker();
+        app.model_picker_providers("openai", crate::tui::modelpicker::fixtures::providers());
+    }
+
+    /// Rows of the `/model` frame drawn on `screen`, from its top to its
+    /// bottom corner, each cut at the frame's right border.
+    fn frame_rows(screen: &str) -> Vec<String> {
+        let lines: Vec<&str> = screen.lines().collect();
+        let Some(top) = lines.iter().position(|line| line.contains("╭ model · ")) else {
+            return Vec::new();
+        };
+        let left = lines[top]
+            .find("╭ model · ")
+            .and_then(|at| lines[top].get(..at))
+            .map(|head| head.chars().count())
+            .unwrap();
+        let right = lines[top]
+            .chars()
+            .enumerate()
+            .skip(left)
+            .find(|(_, c)| *c == '╮')
+            .map(|(at, _)| at)
+            .unwrap();
+        let mut rows = Vec::new();
+        for line in &lines[top..] {
+            rows.push(line.chars().skip(left).take(right - left + 1).collect());
+            if line.chars().nth(left) == Some('╰') {
+                break;
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn the_model_picker_at_80_columns() {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        picker_on_openai(&mut app);
+        let providers = frame_rows(&rendered(&app, 80, 16)).join("\n");
+        assert_eq!(providers, MODEL_PICKER_PROVIDERS_80, "got:\n{providers}");
+
+        app.on_event(&key(KeyCode::Enter));
+        app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+        let models = frame_rows(&rendered(&app, 80, 16)).join("\n");
+        assert_eq!(models, MODEL_PICKER_MODELS_80, "got:\n{models}");
+    }
+
+    #[test]
+    fn the_model_picker_fits_60_and_120_columns() {
+        let _theme = theme::test_guard();
+        for (width, current) in [
+            (60, "· in use"),
+            (120, "OPENAI_API_KEY found in environment · in use"),
+        ] {
+            let mut app = App::new(None);
+            picker_on_openai(&mut app);
+            let screen = rendered(&app, width, 16);
+            let rows = frame_rows(&screen);
+            assert_eq!(rows.len(), 4 + 2, "{width}: got:\n{screen}");
+            let frame_width = rows[0].chars().count();
+            assert_eq!(frame_width, (usize::from(width) - 4).min(100), "{width}");
+            for row in &rows[1..rows.len() - 1] {
+                assert!(row.starts_with('│') && row.ends_with('│'), "{width}: {row}");
+            }
+            assert!(rows[1].contains(current), "{width}: got:\n{screen}");
+
+            app.on_event(&key(KeyCode::Enter));
+            app.model_picker_models(crate::tui::modelpicker::fixtures::openai_models());
+            let screen = rendered(&app, width, 16);
+            let rows = frame_rows(&screen);
+            assert_eq!(rows.len(), 4 + 2, "{width}: got:\n{screen}");
+            for row in &rows[1..rows.len() - 1] {
+                assert!(row.starts_with('│') && row.ends_with('│'), "{width}: {row}");
+            }
+            assert!(
+                rows[1].contains("gpt-4.1") && rows[1].contains("in use"),
+                "{width}: got:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_model_list_keeps_the_selection_in_view() {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        picker_on_openai(&mut app);
+        app.on_event(&key(KeyCode::Enter));
+        let names: Vec<String> = (0..40).map(|n| format!("model-{n:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        app.model_picker_models(crate::tui::modelpicker::fixtures::models(
+            "openai",
+            crate::session::model_switch::ModelSource::Live,
+            &names,
+            None,
+        ));
+        app.on_event(&key(KeyCode::End));
+        let screen = rendered(&app, 80, 12);
+        assert!(screen.contains("▸ model-39"), "got:\n{screen}");
+        assert!(!screen.contains("model-00"), "got:\n{screen}");
+    }
+
+    const MODEL_PICKER_PROVIDERS_80: &str = "\
+╭ model · provider ────────────────────────────────────────────────────────╮
+│▸ OpenAI               ✓ key in environment · in use                      │
+│  Ollama               ✓ running · 2 models                               │
+│  Anthropic            needs an API key                                   │
+│  OpenRouter           one key, many vendors                              │
+╰ ↑↓ select · type filter · Enter models · Esc cancel ─────────────────────╯";
+    const MODEL_PICKER_MODELS_80: &str = "\
+╭ model · openai ──────────────────────────────────────────────────────────╮
+│▸ gpt-4.1                   in use      128k ctx price n/a        tools ✓ │
+│  gpt-4o                                128k ctx price n/a        tools ✓ │
+│  gpt-4o-mini                           128k ctx price n/a        tools ✓ │
+│  o3                                    128k ctx price n/a        tools ✓ │
+╰ ↑↓ select · type filter · Enter switch · ← providers · Esc cancel ───────╯";
 }
