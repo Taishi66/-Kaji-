@@ -82,8 +82,9 @@ impl RetryConfig {
 }
 
 /// How many times an attempt the provider accepted but never answered is
-/// retried: with the default first-byte bounds (45 s for Ollama, 60 s for the
-/// others) the user gets a final answer within about 2 to 3 minutes.
+/// retried: with the default first-byte bounds of a remote provider (45 s for
+/// Ollama, 60 s for the others) the user gets a final answer within about 2 to
+/// 3 minutes. A server on this machine or a private network waits 300 s.
 pub const STALL_RETRIES: usize = 2;
 
 const STALL_MARKER: &str = "The provider accepted the connection but sent nothing for ";
@@ -137,14 +138,24 @@ pub fn stall_given_up(
     ))
 }
 
-/// One silent attempt about to be retried, as the user is told of it.
+/// What the user is told about a model call that has not answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallKind {
+    /// The attempt stayed silent past its bound and is about to be retried.
+    Silent,
+    /// The attempt is still within its bound; nothing is retried.
+    StillWaiting,
+}
+
+/// One model call that has not answered, as the user is told of it.
 #[derive(Debug, Clone, Copy)]
 pub struct StallNotice<'a> {
     pub provider: &'a str,
     pub waited: Duration,
-    /// 1 for the first retry.
+    /// 1 for the first retry; 0 while still waiting.
     pub retry: usize,
     pub retries: usize,
+    pub kind: StallKind,
 }
 
 pub type StallObserver = fn(&StallNotice<'_>);
@@ -159,6 +170,45 @@ pub fn set_stall_observer(observer: StallObserver) {
 fn notify_stall(notice: &StallNotice<'_>) {
     if let Some(observer) = STALL_OBSERVER.get() {
         observer(notice);
+    }
+}
+
+/// An attempt still inside its first-byte bound, `waited` in.
+pub fn notify_still_waiting(provider: &str, waited: Duration) {
+    notify_stall(&StallNotice {
+        provider,
+        waited,
+        retry: 0,
+        retries: 0,
+        kind: StallKind::StillWaiting,
+    });
+}
+
+/// Whether `address` (a URL, `host:port` or a host) is this machine or a
+/// private network, where a local model server runs.
+pub fn is_local_address(address: &str) -> bool {
+    let with_scheme = if address.contains("://") {
+        address.to_string()
+    } else {
+        format!("http://{address}")
+    };
+    let Some(host) = reqwest::Url::parse(&with_scheme)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let shared = ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64;
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+        Err(_) => host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local"),
     }
 }
 
@@ -315,6 +365,7 @@ impl<P: Provider> ProviderRetry for P {
                             waited: Duration::from_secs(waited_secs),
                             retry: stall_retries,
                             retries: STALL_RETRIES.min(config.max_retries),
+                            kind: StallKind::Silent,
                         });
                     }
                     // Auth retry is separate from transient-error retries: we get
@@ -515,5 +566,31 @@ mod tests {
                 ("retry-probe".to_string(), server_error),
             ]
         );
+    }
+
+    #[test]
+    fn local_addresses_are_this_machine_and_private_networks() {
+        for local in [
+            "127.0.0.1:11434",
+            "http://localhost:1234",
+            "http://[::1]:11434",
+            "http://192.168.1.20:11434",
+            "10.0.0.5",
+            "https://172.20.3.4/v1",
+            "http://100.101.102.103:11434",
+            "http://nas.local:11434",
+            "http://[fd12::1]:8080",
+        ] {
+            assert!(is_local_address(local), "{local}");
+        }
+        for remote in [
+            "https://api.openai.com",
+            "api.example.com:443",
+            "http://8.8.8.8",
+            "http://172.32.0.1",
+            "the provider",
+        ] {
+            assert!(!is_local_address(remote), "{remote}");
+        }
     }
 }

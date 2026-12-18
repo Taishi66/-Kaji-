@@ -17,8 +17,8 @@ use crate::formats::openai_responses::{
 };
 use crate::images::ImageFormat;
 use crate::openai_compatible::{
-    first_byte_timeout, handle_response_openai_compat, handle_status, send_streaming,
-    stream_openai_compat, stream_responses_compat,
+    first_byte_timeout_for, handle_response_openai_compat, handle_status, send_streaming,
+    stream_openai_compat, stream_responses_compat, DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
 };
 use crate::request_log::{start_log, LoggerHandleExt};
 use crate::thinking::ThinkingEffort;
@@ -318,9 +318,10 @@ impl OpenAiProvider {
             .await
         };
         if self.supports_streaming {
-            let timeout = first_byte_timeout();
+            let timeout =
+                first_byte_timeout_for(self.api_client.host(), DEFAULT_FIRST_BYTE_TIMEOUT_SECS);
             let response = self
-                .with_retry(|| send_streaming(timeout, send()))
+                .with_retry(|| send_streaming(&self.name, timeout, send()))
                 .await
                 .inspect_err(|e| {
                     let _ = log.error(e);
@@ -810,9 +811,10 @@ impl Provider for OpenAiProvider {
             };
 
             if self.supports_streaming {
-                let timeout = first_byte_timeout();
+                let timeout =
+                    first_byte_timeout_for(self.api_client.host(), DEFAULT_FIRST_BYTE_TIMEOUT_SECS);
                 let response = self
-                    .with_retry(|| send_streaming(timeout, send()))
+                    .with_retry(|| send_streaming(&self.name, timeout, send()))
                     .await
                     .inspect_err(|e| {
                         let _ = log.error(e);

@@ -251,17 +251,44 @@ pub struct FirstByteTimeout {
     pub setting: &'static str,
 }
 
+/// Default wait for the first bytes from a server on this machine or a
+/// private network. Loading a model into memory, or reading a long prompt
+/// whose prefix cache was lost, takes minutes without a graphics card.
+pub const LOCAL_FIRST_BYTE_TIMEOUT_SECS: u64 = 300;
+
+pub const FIRST_BYTE_TIMEOUT_SETTING: &str = "KAJI_FIRST_BYTE_TIMEOUT";
+
+/// After this long without a byte the user is told the model is still
+/// awaited, then again at each further interval.
+const STILL_WAITING_AFTER: Duration = Duration::from_secs(30);
+const STILL_WAITING_EVERY: Duration = Duration::from_secs(60);
+
 /// `KAJI_FIRST_BYTE_TIMEOUT` (seconds), shared by every streaming provider
 /// without a setting of its own.
 pub fn first_byte_timeout() -> FirstByteTimeout {
-    let secs = std::env::var("KAJI_FIRST_BYTE_TIMEOUT")
+    first_byte_timeout_or(DEFAULT_FIRST_BYTE_TIMEOUT_SECS)
+}
+
+/// `KAJI_FIRST_BYTE_TIMEOUT` for a provider at `host`: unset, a local or
+/// private address waits [`LOCAL_FIRST_BYTE_TIMEOUT_SECS`] and any other
+/// waits `remote_default_secs`.
+pub fn first_byte_timeout_for(host: &str, remote_default_secs: u64) -> FirstByteTimeout {
+    first_byte_timeout_or(if crate::retry::is_local_address(host) {
+        LOCAL_FIRST_BYTE_TIMEOUT_SECS
+    } else {
+        remote_default_secs
+    })
+}
+
+fn first_byte_timeout_or(default_secs: u64) -> FirstByteTimeout {
+    let secs = std::env::var(FIRST_BYTE_TIMEOUT_SETTING)
         .ok()
         .and_then(|value| value.parse().ok())
         .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_FIRST_BYTE_TIMEOUT_SECS);
+        .unwrap_or(default_secs);
     FirstByteTimeout {
         duration: Duration::from_secs(secs),
-        setting: "KAJI_FIRST_BYTE_TIMEOUT",
+        setting: FIRST_BYTE_TIMEOUT_SETTING,
     }
 }
 
@@ -272,8 +299,10 @@ pub struct PrefetchedResponse {
 }
 
 /// Sends a streaming request and waits for its first body chunk within
-/// `timeout`. A silent provider surfaces as a retryable network error.
+/// `timeout`. A silent provider surfaces as a retryable network error; a long
+/// wait is told to the user as it goes, under `provider`.
 pub async fn send_streaming(
+    provider: &str,
     timeout: FirstByteTimeout,
     request: impl Future<Output = Result<Response, ProviderError>>,
 ) -> Result<PrefetchedResponse, ProviderError> {
@@ -289,14 +318,26 @@ pub async fn send_streaming(
             response,
         })
     };
-    tokio::time::timeout(timeout.duration, first_chunk)
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::retry::stall_error(crate::retry::Stall {
-                waited: timeout.duration,
-                setting: timeout.setting,
-            }))
-        })
+    tokio::pin!(first_chunk);
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout.duration;
+    let mut notice_at = started + STILL_WAITING_AFTER;
+    loop {
+        let wake = notice_at.min(deadline);
+        match tokio::time::timeout_at(wake, &mut first_chunk).await {
+            Ok(result) => return result,
+            Err(_) if wake >= deadline => {
+                return Err(crate::retry::stall_error(crate::retry::Stall {
+                    waited: timeout.duration,
+                    setting: timeout.setting,
+                }))
+            }
+            Err(_) => {
+                crate::retry::notify_still_waiting(provider, notice_at - started);
+                notice_at += STILL_WAITING_EVERY;
+            }
+        }
+    }
 }
 
 /// The retried send of a streaming request, each attempt bounded by
@@ -306,13 +347,13 @@ pub async fn retry_streaming<P, F, Fut>(
     send: F,
 ) -> Result<PrefetchedResponse, ProviderError>
 where
-    P: ProviderRetry + Sync,
+    P: Provider + Sync,
     F: Fn() -> Fut + Send + Sync,
     Fut: Future<Output = Result<Response, ProviderError>> + Send,
 {
     let timeout = first_byte_timeout();
     provider
-        .with_retry(|| send_streaming(timeout, send()))
+        .with_retry(|| send_streaming(provider.get_name(), timeout, send()))
         .await
 }
 
@@ -412,7 +453,7 @@ mod tests {
     async fn a_provider_that_never_answers_fails_after_the_first_byte_timeout() {
         let silent = std::future::pending::<Result<Response, ProviderError>>();
 
-        match send_streaming(timeout_of(5), silent).await {
+        match send_streaming("silent", timeout_of(5), silent).await {
             Err(ProviderError::NetworkError(message)) => {
                 assert!(message.contains("sent nothing for 5s"), "{message}");
                 assert!(message.contains("KAJI_FIRST_BYTE_TIMEOUT"), "{message}");
@@ -420,6 +461,119 @@ mod tests {
             Err(other) => panic!("expected a retryable network error, got {other:?}"),
             Ok(_) => panic!("a silent provider must time out"),
         }
+    }
+
+    struct WaitProbe(&'static str);
+
+    #[async_trait::async_trait]
+    impl Provider for WaitProbe {
+        fn get_name(&self) -> &str {
+            self.0
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &ModelConfig,
+            _system: &str,
+            _messages: &[Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<MessageStream, ProviderError> {
+            unimplemented!()
+        }
+    }
+
+    static WAIT_NOTICES: std::sync::Mutex<Vec<(String, crate::retry::StallKind, u64)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn observe_wait(notice: &crate::retry::StallNotice<'_>) {
+        WAIT_NOTICES.lock().unwrap().push((
+            notice.provider.to_string(),
+            notice.kind,
+            notice.waited.as_secs(),
+        ));
+    }
+
+    fn wait_notices_of(provider: &str) -> Vec<(crate::retry::StallKind, u64)> {
+        WAIT_NOTICES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == provider)
+            .map(|(_, kind, waited)| (*kind, *waited))
+            .collect()
+    }
+
+    /// Attempts a provider at `host` makes within `horizon` of simulated time
+    /// when no first byte ever comes, with the default bound for its address.
+    async fn attempts_within(host: &str, provider: &'static str, horizon: Duration) -> usize {
+        crate::retry::set_stall_observer(observe_wait);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let timeout = first_byte_timeout_for(host, 45);
+        let probe = WaitProbe(provider);
+        let _ = tokio::time::timeout(
+            horizon,
+            probe.with_retry(|| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                send_streaming(
+                    provider,
+                    timeout,
+                    std::future::pending::<Result<Response, ProviderError>>(),
+                )
+            }),
+        )
+        .await;
+        attempts.into_inner()
+    }
+
+    /// A local model that needs a minute before its first byte (loading, or
+    /// reading a long prompt) is waited for: no retry resends the prompt, and
+    /// the user is told the model is still awaited.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_server_silent_for_a_minute_is_not_retried() {
+        let _env = env_lock::lock_env([(FIRST_BYTE_TIMEOUT_SETTING, None::<&str>)]);
+        assert_eq!(
+            first_byte_timeout_for("http://127.0.0.1:11434", 45).duration,
+            Duration::from_secs(LOCAL_FIRST_BYTE_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            attempts_within("127.0.0.1:11434", "local-wait", Duration::from_secs(61)).await,
+            1
+        );
+        assert_eq!(
+            wait_notices_of("local-wait"),
+            vec![(crate::retry::StallKind::StillWaiting, 30)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_provider_keeps_its_first_byte_bound() {
+        let _env = env_lock::lock_env([(FIRST_BYTE_TIMEOUT_SETTING, None::<&str>)]);
+        assert_eq!(
+            first_byte_timeout_for("https://api.example.com", 45).duration,
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            attempts_within(
+                "https://api.example.com",
+                "remote-wait",
+                Duration::from_secs(61)
+            )
+            .await,
+            2,
+            "the silent attempt is retried at 45s"
+        );
+        assert!(wait_notices_of("remote-wait")
+            .iter()
+            .any(|(kind, waited)| *kind == crate::retry::StallKind::Silent && *waited == 45));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_byte_setting_wins_over_the_address() {
+        let _env = env_lock::lock_env([(FIRST_BYTE_TIMEOUT_SETTING, Some("20"))]);
+        assert_eq!(
+            first_byte_timeout_for("http://127.0.0.1:11434", 45).duration,
+            Duration::from_secs(20)
+        );
     }
 
     #[tokio::test]
@@ -435,7 +589,9 @@ mod tests {
                 .map_err(|e| ProviderError::NetworkError(e.to_string()))
         };
 
-        let prefetched = send_streaming(timeout_of(5), request).await.unwrap();
+        let prefetched = send_streaming("test", timeout_of(5), request)
+            .await
+            .unwrap();
         let body: Vec<Bytes> = StreamBody::from(prefetched).0.try_collect().await.unwrap();
 
         assert_eq!(body.concat(), b"data: first\n");

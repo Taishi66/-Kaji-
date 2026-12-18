@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use kaji_providers::retry::StallNotice;
+use kaji_providers::retry::{StallKind, StallNotice};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,39 +15,50 @@ pub struct ProviderStall {
     pub session_id: Option<String>,
     pub provider: String,
     pub waited: Duration,
-    /// 1 for the first retry.
+    /// 1 for the first retry; 0 while still waiting.
     pub retry: usize,
     pub retries: usize,
+    pub kind: StallKind,
 }
 
 impl ProviderStall {
     /// One line for a status bar: what is happening, which attempt this is.
     pub fn status(&self) -> String {
-        format!(
-            "no reply from {} for {}s — retry {} of {}",
-            self.provider,
-            self.waited.as_secs(),
-            self.retry,
-            self.retries
-        )
+        match self.kind {
+            StallKind::Silent => format!(
+                "no reply from {} for {}s — retry {} of {}",
+                self.provider,
+                self.waited.as_secs(),
+                self.retry,
+                self.retries
+            ),
+            StallKind::StillWaiting => format!(
+                "waiting for {}: no reply yet after {}s (a model may be loading)",
+                self.provider,
+                self.waited.as_secs()
+            ),
+        }
     }
 }
 
 static BUS: LazyLock<broadcast::Sender<ProviderStall>> = LazyLock::new(|| broadcast::channel(32).0);
 
 fn publish(notice: &StallNotice<'_>) {
-    crate::error_journal::stream_stall(
-        notice.provider,
-        notice.waited,
-        notice.retry,
-        notice.retries,
-    );
+    if notice.kind == StallKind::Silent {
+        crate::error_journal::stream_stall(
+            notice.provider,
+            notice.waited,
+            notice.retry,
+            notice.retries,
+        );
+    }
     let _ = BUS.send(ProviderStall {
         session_id: crate::session_context::current_session_id(),
         provider: notice.provider.to_string(),
         waited: notice.waited,
         retry: notice.retry,
         retries: notice.retries,
+        kind: notice.kind,
     });
 }
 
@@ -75,6 +86,7 @@ mod tests {
                 waited: Duration::from_secs(45),
                 retry: 1,
                 retries: 2,
+                kind: StallKind::Silent,
             });
         })
         .await;
@@ -87,6 +99,25 @@ mod tests {
         assert_eq!(
             stall.status(),
             "no reply from ollama for 45s — retry 1 of 2"
+        );
+    }
+
+    fn stall(kind: StallKind, waited: u64, retry: usize, retries: usize) -> ProviderStall {
+        ProviderStall {
+            session_id: None,
+            provider: "ollama".to_string(),
+            waited: Duration::from_secs(waited),
+            retry,
+            retries,
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_long_wait_says_what_happens() {
+        assert_eq!(
+            stall(StallKind::StillWaiting, 30, 0, 0).status(),
+            "waiting for ollama: no reply yet after 30s (a model may be loading)"
         );
     }
 }

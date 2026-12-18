@@ -1,6 +1,9 @@
 use super::api_client::ApiClient;
 use super::base::{ConfigKey, MessageStream, Provider, ProviderMetadata};
-use super::openai_compatible::{handle_status, send_streaming, FirstByteTimeout, StreamBody};
+use super::openai_compatible::{
+    first_byte_timeout_for, handle_status, send_streaming, FirstByteTimeout, StreamBody,
+    FIRST_BYTE_TIMEOUT_SETTING,
+};
 use super::retry::{ProviderRetry, RetryConfig};
 use crate::api_client::{AuthMethod, TlsConfig};
 use crate::base::ProviderDescriptor;
@@ -67,8 +70,9 @@ pub struct OllamaOptions {
     /// default (120s).
     pub chunk_timeout_secs: u64,
     /// First-byte stream timeout in seconds, resolved from
-    /// `OLLAMA_FIRST_BYTE_TIMEOUT` > default (45s).
-    pub first_byte_timeout_secs: u64,
+    /// `OLLAMA_FIRST_BYTE_TIMEOUT` > `KAJI_FIRST_BYTE_TIMEOUT`. `None`: 300s for
+    /// a server on this machine or a private network, 45s for any other.
+    pub first_byte_timeout_secs: Option<u64>,
 }
 
 impl Default for OllamaOptions {
@@ -77,7 +81,7 @@ impl Default for OllamaOptions {
             input_limit: None,
             stream_usage: true,
             chunk_timeout_secs: OLLAMA_DEFAULT_CHUNK_TIMEOUT_SECS,
-            first_byte_timeout_secs: OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
+            first_byte_timeout_secs: None,
         }
     }
 }
@@ -244,7 +248,7 @@ fn apply_ollama_options(payload: &mut Value, options: &OllamaOptions, model_conf
         // Gate stream_options behind OLLAMA_STREAM_USAGE (default: true).
         // Older Ollama builds that don't support stream_options may stall before
         // emitting any SSE data. The first-byte bound in stream() caps that stall at
-        // OLLAMA_FIRST_BYTE_TIMEOUT (~45s, retried) instead of the 600s client
+        // KAJI_FIRST_BYTE_TIMEOUT (retried) instead of the 600s client
         // timeout, but users on older builds should still set
         // OLLAMA_STREAM_USAGE=false to avoid burning through retries.
         if !options.stream_usage {
@@ -428,13 +432,19 @@ impl Provider for OllamaProvider {
         apply_ollama_options(&mut payload, &self.options, model_config);
         let mut log = start_log(model_config, &payload)?;
 
-        let first_byte_timeout = FirstByteTimeout {
-            duration: Duration::from_secs(self.options.first_byte_timeout_secs),
-            setting: "OLLAMA_FIRST_BYTE_TIMEOUT",
+        let first_byte_timeout = match self.options.first_byte_timeout_secs {
+            Some(secs) => FirstByteTimeout {
+                duration: Duration::from_secs(secs),
+                setting: FIRST_BYTE_TIMEOUT_SETTING,
+            },
+            None => first_byte_timeout_for(
+                self.api_client.host(),
+                OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
+            ),
         };
         let response = self
             .with_retry(|| {
-                send_streaming(first_byte_timeout, async {
+                send_streaming(&self.name, first_byte_timeout, async {
                     let resp = self
                         .api_client
                         .request("v1/chat/completions")
@@ -486,12 +496,13 @@ impl Provider for OllamaProvider {
 /// large parameter counts, complex reasoning).
 pub const OLLAMA_DEFAULT_CHUNK_TIMEOUT_SECS: u64 = 120;
 
-/// Default timeout for the first SSE line of an Ollama streaming response
+/// Default timeout for the first SSE line of a streaming response from an
+/// Ollama server that is neither on this machine nor on a private network
 /// (seconds). Bounds the residual hang left after a POST is accepted by a
 /// zombie pooled connection or a load balancer that never forwards data, so
 /// the retry machinery can replay the request on a fresh connection instead
-/// of waiting out the 600s client timeout. Configurable via
-/// OLLAMA_FIRST_BYTE_TIMEOUT.
+/// of waiting out the 600s client timeout. A local server gets
+/// `LOCAL_FIRST_BYTE_TIMEOUT_SECS`. Configurable via KAJI_FIRST_BYTE_TIMEOUT.
 pub const OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS: u64 = 45;
 
 type LineStream = Pin<Box<dyn Stream<Item = anyhow::Result<String>> + Send>>;
@@ -756,7 +767,7 @@ mod tests {
             input_limit: None,
             stream_usage: false,
             chunk_timeout_secs: 120,
-            first_byte_timeout_secs: OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
+            first_byte_timeout_secs: None,
         };
         let model_config = ModelConfig::new("llama3.1").with_max_tokens(Some(4096));
         let messages = vec![crate::conversation::message::Message::user().with_text("hi")];
@@ -797,7 +808,7 @@ mod tests {
         let api_client = ApiClient::new_with_tls(server.uri(), AuthMethod::NoAuth, None).unwrap();
         let provider = OllamaProviderBuilder::new(api_client)
             .options(OllamaOptions {
-                first_byte_timeout_secs: 1,
+                first_byte_timeout_secs: Some(1),
                 ..OllamaOptions::default()
             })
             .build();
@@ -821,7 +832,7 @@ mod tests {
             "no reply",
             "3 attempts",
             "1s each",
-            "OLLAMA_FIRST_BYTE_TIMEOUT",
+            "KAJI_FIRST_BYTE_TIMEOUT",
         ] {
             assert!(
                 message.contains(expected),
@@ -851,7 +862,7 @@ mod tests {
         let api_client = ApiClient::new_with_tls(server.uri(), AuthMethod::NoAuth, None).unwrap();
         let provider = OllamaProviderBuilder::new(api_client)
             .options(OllamaOptions {
-                first_byte_timeout_secs: 1,
+                first_byte_timeout_secs: Some(1),
                 ..OllamaOptions::default()
             })
             .build();

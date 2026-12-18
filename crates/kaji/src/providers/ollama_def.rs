@@ -13,9 +13,10 @@ use kaji_providers::{
     base::ProviderDescriptor,
     ollama::{
         self, OllamaOptions, OllamaProvider, OllamaProviderBuilder,
-        OLLAMA_DEFAULT_CHUNK_TIMEOUT_SECS, OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
-        OLLAMA_DEFAULT_PORT, OLLAMA_HOST, OLLAMA_PROVIDER_NAME, OLLAMA_TIMEOUT,
+        OLLAMA_DEFAULT_CHUNK_TIMEOUT_SECS, OLLAMA_DEFAULT_PORT, OLLAMA_HOST, OLLAMA_PROVIDER_NAME,
+        OLLAMA_TIMEOUT,
     },
+    openai_compatible::FIRST_BYTE_TIMEOUT_SETTING,
 };
 
 pub struct OllamaProviderDef;
@@ -155,14 +156,14 @@ fn resolve_ollama_chunk_timeout(config: &crate::config::Config) -> u64 {
 }
 
 /// Resolve the first-byte stream timeout from config.
-/// Priority: OLLAMA_FIRST_BYTE_TIMEOUT > default (45s).
+/// Priority: OLLAMA_FIRST_BYTE_TIMEOUT > KAJI_FIRST_BYTE_TIMEOUT; unset, the
+/// provider picks a default from its address.
 /// Zero values are treated as invalid and skipped, since a zero timeout would
 /// fail every stream before the first SSE line could ever arrive.
-fn resolve_ollama_first_byte_timeout(config: &crate::config::Config) -> u64 {
-    match config.get_param::<u64>("OLLAMA_FIRST_BYTE_TIMEOUT") {
-        Ok(val) if val > 0 => val,
-        _ => OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
-    }
+fn resolve_ollama_first_byte_timeout(config: &crate::config::Config) -> Option<u64> {
+    ["OLLAMA_FIRST_BYTE_TIMEOUT", FIRST_BYTE_TIMEOUT_SETTING]
+        .into_iter()
+        .find_map(|key| config.get_param::<u64>(key).ok().filter(|secs| *secs > 0))
 }
 
 #[cfg(test)]
@@ -243,28 +244,41 @@ mod tests {
 
     #[test]
     fn test_resolve_ollama_first_byte_timeout_uses_override() {
-        let _guard = env_lock::lock_env([("OLLAMA_FIRST_BYTE_TIMEOUT", Some("20"))]);
+        let _guard = env_lock::lock_env([
+            ("OLLAMA_FIRST_BYTE_TIMEOUT", Some("20")),
+            ("KAJI_FIRST_BYTE_TIMEOUT", Some("90")),
+        ]);
         let config = crate::config::Config::global();
-        assert_eq!(resolve_ollama_first_byte_timeout(config), 20);
+        assert_eq!(resolve_ollama_first_byte_timeout(config), Some(20));
     }
 
     #[test]
-    fn test_resolve_ollama_first_byte_timeout_uses_default_when_unset() {
-        let _guard = env_lock::lock_env([("OLLAMA_FIRST_BYTE_TIMEOUT", None::<&str>)]);
+    fn test_resolve_ollama_first_byte_timeout_uses_the_shared_setting() {
+        let _guard = env_lock::lock_env([
+            ("OLLAMA_FIRST_BYTE_TIMEOUT", None::<&str>),
+            ("KAJI_FIRST_BYTE_TIMEOUT", Some("90")),
+        ]);
         let config = crate::config::Config::global();
-        assert_eq!(
-            resolve_ollama_first_byte_timeout(config),
-            OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS
-        );
+        assert_eq!(resolve_ollama_first_byte_timeout(config), Some(90));
+    }
+
+    #[test]
+    fn test_resolve_ollama_first_byte_timeout_leaves_the_default_to_the_address_when_unset() {
+        let _guard = env_lock::lock_env([
+            ("OLLAMA_FIRST_BYTE_TIMEOUT", None::<&str>),
+            ("KAJI_FIRST_BYTE_TIMEOUT", None::<&str>),
+        ]);
+        let config = crate::config::Config::global();
+        assert_eq!(resolve_ollama_first_byte_timeout(config), None);
     }
 
     #[test]
     fn test_resolve_ollama_first_byte_timeout_skips_zero_value() {
-        let _guard = env_lock::lock_env([("OLLAMA_FIRST_BYTE_TIMEOUT", Some("0"))]);
+        let _guard = env_lock::lock_env([
+            ("OLLAMA_FIRST_BYTE_TIMEOUT", Some("0")),
+            ("KAJI_FIRST_BYTE_TIMEOUT", None::<&str>),
+        ]);
         let config = crate::config::Config::global();
-        assert_eq!(
-            resolve_ollama_first_byte_timeout(config),
-            OLLAMA_DEFAULT_FIRST_BYTE_TIMEOUT_SECS
-        );
+        assert_eq!(resolve_ollama_first_byte_timeout(config), None);
     }
 }

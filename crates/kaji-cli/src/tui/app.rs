@@ -9688,6 +9688,7 @@ mod tests {
             waited: Duration::from_secs(45),
             retry: 1,
             retries: 2,
+            kind: kaji_providers::retry::StallKind::Silent,
         });
         assert_eq!(
             app.provider_stall.as_ref().map(|stall| stall.status()),
