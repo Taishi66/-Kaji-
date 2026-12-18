@@ -64,9 +64,14 @@ impl<'a> RetryOperation<'a> {
         ))
     }
 
+    /// Tool work after a nudge re-arms it, as in the legacy loop: an agent that
+    /// keeps working is checked against the goal each time it stops. The turn
+    /// budget bounds the cycle, since each re-check follows a new inference.
     fn goal_was_nudged(&self, messages: &[Message]) -> bool {
         messages
             .iter()
+            .rev()
+            .take_while(|message| !message.is_tool_call())
             .any(|message| self.message_meta(message, NUDGED).is_some())
     }
 
