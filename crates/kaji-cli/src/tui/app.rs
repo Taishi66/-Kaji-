@@ -2,6 +2,7 @@ use crate::session::model_switch::{ModelList, SwitchRequest};
 use crate::session::slash_line;
 use crate::tui::approval;
 use crate::tui::chatcache::ChatRenderCache;
+use crate::tui::copy;
 use crate::tui::editors::{self, EditMode, EditorSpec, EditorState, Launch, LaunchContext};
 use crate::tui::gitstatus::GitStatus;
 use crate::tui::icons::IconSet;
@@ -543,7 +544,12 @@ pub enum Action {
     /// `x` then `y` in the process panel; only the event loop reaches the
     /// agent.
     ProcessStop(String),
+    /// `/copy`: the terminal sequence that puts the text on the clipboard.
+    Copy(String),
 }
+
+/// The thread's mark of a turn stopped by the user.
+pub const TURN_CANCELLED: &str = "✗ cancelled — the turn was stopped";
 
 /// What a command typed during a turn gets when it would change that turn.
 pub const TURN_RUNNING: &str = "a turn is running — press Esc to cancel it first";
@@ -875,6 +881,14 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "/copy",
+        aliases: &[],
+        group: CommandGroup::Files,
+        desc: "copy the last reply to the clipboard",
+        shortcut: None,
+        run: |app| app.copy_last_reply(),
+    },
+    Command {
         name: "/open",
         aliases: &[],
         group: CommandGroup::Files,
@@ -1034,6 +1048,10 @@ fn editor_mode_arg(arg: &str) -> Option<&str> {
     head.eq_ignore_ascii_case("mode").then(|| rest.trim())
 }
 
+/// Past this many lines a paste is folded into a `[pasted N lines #k]`
+/// marker in the composer; the whole text is sent on Enter.
+const PASTE_FOLD_LINES: usize = 10;
+
 /// A pasted block lands on one line: the composer and the finder query are
 /// both single-line, and dropping the newlines outright would glue the last
 /// word of one line onto the first of the next.
@@ -1141,6 +1159,8 @@ pub struct App {
     /// KAJI_CASCADE is set or /cascade was used.
     pub cascade: Option<&'static str>,
     pub input: String,
+    /// Long pastes folded in the composer: the marker shown, the text sent.
+    pastes: Vec<(String, String)>,
     /// Position du caret dans `input`, en chars depuis le début. Tout chemin
     /// qui touche `input` la repositionne explicitement — un caret laissé
     /// derrière insérerait au milieu du prompt suivant. Écrire `input`
@@ -1224,6 +1244,8 @@ pub struct App {
     /// The main agent's provider accepted the request and stays silent: the
     /// retry under way. Cleared by the next agent event or the end of the turn.
     pub provider_stall: Option<kaji::agents::provider_stall::ProviderStall>,
+    /// What the terminal does with a copy sent by `/copy`.
+    pub clipboard: copy::Terminal,
     /// Mirrors the agent's mode for the header badge, and is what Shift+Tab
     /// cycles: the badge must update on the redraw that follows the keypress,
     /// not after the agent round-trip the event loop then performs.
@@ -1448,6 +1470,7 @@ impl App {
             turn_model: None,
             cascade: None,
             input: String::new(),
+            pastes: Vec::new(),
             input_cursor: 0,
             arg_completion: None,
             chat: Vec::new(),
@@ -1488,6 +1511,7 @@ impl App {
             approval_queue: std::collections::VecDeque::new(),
             last_key_at: None,
             provider_stall: None,
+            clipboard: copy::Terminal::from_env(|name| std::env::var(name).ok()),
             kaji_mode: KajiMode::default(),
             mode_lock: None,
             seal_unfolded_until: None,
@@ -3176,7 +3200,7 @@ impl App {
                 && !key.modifiers.contains(KeyModifiers::CONTROL);
             return match (yes, confirm) {
                 (true, missioncontrol::Confirm::StopProcess(id)) => Action::ProcessStop(id),
-                (true, missioncontrol::Confirm::StopTurn) => Action::CancelTurn,
+                (true, missioncontrol::Confirm::StopTurn) => self.cancel_turn(),
                 (false, _) => Action::None,
             };
         }
@@ -3642,6 +3666,17 @@ impl App {
     /// so it expands like a typed mention; anything else lands verbatim. The
     /// composer is single-line, so newlines collapse into spaces.
     fn insert_pasted(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = normalized.trim_end_matches('\n').lines().count();
+        if lines > PASTE_FOLD_LINES {
+            self.exit_history_navigation();
+            self.reset_palette_selection();
+            let marker = format!("[pasted {lines} lines #{}]", self.pastes.len() + 1);
+            self.input_insert(&marker);
+            self.pastes.push((marker, normalized));
+            self.reset_mention_state();
+            return;
+        }
         let flattened = flatten_newlines(text);
         if flattened.is_empty() {
             return;
@@ -3750,6 +3785,15 @@ impl App {
     fn take_input(&mut self) -> String {
         self.input_cursor = 0;
         std::mem::take(&mut self.input)
+    }
+
+    /// The text a line sends: each folded paste marker back to its text.
+    fn unfold_pastes(&self, line: &str) -> String {
+        self.pastes
+            .iter()
+            .fold(line.to_string(), |text, (marker, content)| {
+                text.replacen(marker.as_str(), content, 1)
+            })
     }
 
     /// Décalage en octets du caret — `String::insert_str`/`remove` les
@@ -4914,7 +4958,7 @@ impl App {
                 self.mention_suppressed = true;
                 Action::None
             }
-            KeyCode::Esc if self.turn_active || self.turn_pending => Action::CancelTurn,
+            KeyCode::Esc if self.turn_active || self.turn_pending => self.cancel_turn(),
             // Enter on the mention dropdown confirms the selected path into
             // the input (it does NOT submit) — ante: "Tab to autocomplete,
             // then Enter to confirm". Before the mid-turn steer guard so a
@@ -4943,9 +4987,7 @@ impl App {
                     && slash_line::command_word(self.input.trim()).is_none() =>
             {
                 let typed = self.input.trim();
-                let text = slash_line::escaped_message(typed)
-                    .unwrap_or(typed)
-                    .to_string();
+                let text = self.unfold_pastes(slash_line::escaped_message(typed).unwrap_or(typed));
                 self.clear_input();
                 self.reset_mention_state();
                 if text.is_empty() {
@@ -4994,7 +5036,7 @@ impl App {
                 } else {
                     self.push_history(&text);
                     if let Some(message) = slash_line::escaped_message(&text) {
-                        return Action::Submit(message.to_string());
+                        return Action::Submit(self.unfold_pastes(message));
                     }
                     if let Some(arg) = restore_command_arg(&text) {
                         if arg.is_empty() {
@@ -5065,7 +5107,7 @@ impl App {
                     if let Some(cmd) = find_command(&text) {
                         cmd.run(self)
                     } else {
-                        Action::Submit(text)
+                        Action::Submit(self.unfold_pastes(&text))
                     }
                 }
             }
@@ -5081,6 +5123,44 @@ impl App {
         self.last_agent_msg_id = None;
         self.last_thinking_msg_id = None;
         self.agent_stream_idx = None;
+    }
+
+    fn copy_last_reply(&mut self) -> Action {
+        let Some(reply) = self
+            .chat
+            .iter()
+            .rev()
+            .find(|line| line.sender == Sender::Agent)
+            .map(|line| line.text.clone())
+        else {
+            self.push_system("nothing to copy yet: no reply in this session");
+            return Action::None;
+        };
+        let (send, line) = copy::plan(&reply, self.clipboard);
+        self.push_system(&line);
+        if send {
+            Action::Copy(copy::osc52(&reply))
+        } else {
+            Action::None
+        }
+    }
+
+    /// Stops the running turn, and says so in the thread: a pass or a goal
+    /// says it itself, a turn still starting gets its own line from the loop.
+    fn cancel_turn(&mut self) -> Action {
+        let said = self
+            .chat
+            .last()
+            .is_some_and(|line| line.text == TURN_CANCELLED);
+        if self.turn_active
+            && !said
+            && self.driver == PassDriver::Idle
+            && self.goal_driver() == GoalDriver::Idle
+        {
+            self.push_system(TURN_CANCELLED);
+            self.scroll_offset = 0;
+        }
+        Action::CancelTurn
     }
 
     fn turn_busy(&self) -> bool {
@@ -8441,6 +8521,90 @@ mod tests {
         assert_eq!(app.on_event(&key(KeyCode::Tab)), Action::None);
         assert_eq!(app.input, "/spec");
         assert_eq!(app.driver, PassDriver::Idle, "rien n'a été exécuté");
+    }
+
+    fn forty_lines() -> String {
+        (1..=40).map(|n| format!("line {n}\n")).collect()
+    }
+
+    #[test]
+    fn a_long_paste_is_folded_and_sent_whole_only_on_enter() {
+        let mut app = App::new(None);
+        assert_eq!(app.on_event(&Event::Paste(forty_lines())), Action::None);
+        assert_eq!(app.input, "[pasted 40 lines #1]");
+        assert!(app.chat.is_empty(), "nothing is sent before Enter");
+        type_text(&mut app, " explain");
+        let Action::Submit(sent) = app.on_event(&key(KeyCode::Enter)) else {
+            panic!("Enter sends the message");
+        };
+        assert_eq!(sent, format!("{} explain", forty_lines()));
+        assert!(
+            sent.starts_with("line 1\nline 2\n"),
+            "the lines keep their breaks"
+        );
+    }
+
+    #[test]
+    fn a_long_paste_during_a_turn_is_queued_whole() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        app.on_event(&Event::Paste(forty_lines()));
+        assert_eq!(app.steer_len(), 0, "nothing is queued before Enter");
+        app.on_event(&key(KeyCode::Enter));
+        assert_eq!(app.next_steer(), Some(forty_lines()));
+    }
+
+    #[test]
+    fn a_short_paste_stays_inline() {
+        let mut app = App::new(None);
+        app.on_event(&Event::Paste("one\ntwo\nthree".to_string()));
+        assert_eq!(app.input, "one two three");
+    }
+
+    #[test]
+    fn copy_sends_the_last_reply_to_the_clipboard() {
+        let mut app = App::new(None);
+        app.clipboard = copy::Terminal::Plain;
+        agent_says(&mut app, "m1", "first reply");
+        app.push_user("again");
+        agent_says(&mut app, "m2", "second\nreply");
+        assert_eq!(
+            submit(&mut app, "/copy"),
+            Action::Copy(copy::osc52("second\nreply"))
+        );
+        let line = &app.chat.last().unwrap().text;
+        assert!(
+            line.starts_with("copied the last reply (2 lines)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn copy_without_a_reply_or_a_clipboard_says_why() {
+        let mut app = App::new(None);
+        assert_eq!(submit(&mut app, "/copy"), Action::None);
+        assert_eq!(
+            app.chat.last().map(|line| line.text.as_str()),
+            Some("nothing to copy yet: no reply in this session")
+        );
+        app.clipboard = copy::Terminal::NoClipboard;
+        agent_says(&mut app, "m1", "reply");
+        assert_eq!(submit(&mut app, "/copy"), Action::None);
+        assert!(app.chat.last().unwrap().text.contains("Option+drag"));
+    }
+
+    #[test]
+    fn esc_leaves_a_cancelled_line_in_the_thread_once() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        assert_eq!(app.on_event(&key(KeyCode::Esc)), Action::CancelTurn);
+        assert_eq!(app.on_event(&key(KeyCode::Esc)), Action::CancelTurn);
+        let cancelled = app
+            .chat
+            .iter()
+            .filter(|line| line.text == TURN_CANCELLED)
+            .count();
+        assert_eq!(cancelled, 1);
     }
 
     #[test]
