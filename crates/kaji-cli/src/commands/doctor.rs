@@ -33,6 +33,9 @@ pub async fn handle_doctor() -> Result<()> {
             "{}",
             not_set_up_report(&facts, &detection, &inventory.infos)
         );
+        if let Err(error) = kaji::config::tls::provider_tls_config_from_config(config) {
+            println!("\nTLS settings: {error:#}");
+        }
         std::process::exit(1);
     }
 

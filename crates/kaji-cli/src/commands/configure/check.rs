@@ -153,6 +153,7 @@ pub async fn run_check(config: &Config, options: CheckOptions) -> CheckReport {
     items.extend(provider_items);
     items.extend(connector_items(config, options).await);
     items.push(ca_item(config));
+    items.extend(client_certificate_item(config));
     items.push(sandbox_item(config).await);
     if matches!(
         kaji::agents::platform_extensions::developer::sandbox::configured_mode(),
@@ -717,6 +718,31 @@ pub fn ca_item(config: &Config) -> CheckItem {
             format!("{path} cannot be read ({error})"),
         )
         .fix(fix),
+    }
+}
+
+/// The client certificate for mutual TLS, shown only when one is set.
+pub fn client_certificate_item(config: &Config) -> Option<CheckItem> {
+    use kaji::config::tls::{client_identity_from_config, CLIENT_CERT_KEY, CLIENT_KEY_KEY};
+    match client_identity_from_config(config) {
+        Ok(None) => None,
+        Ok(Some((cert, key))) => Some(CheckItem::new(
+            "client_cert",
+            "Client cert",
+            Status::Ok,
+            format!("{} and {} readable", cert.display(), key.display()),
+        )),
+        Err(error) => Some(
+            CheckItem::new(
+                "client_cert",
+                "Client cert",
+                Status::Fail,
+                format!("{error:#}"),
+            )
+            .fix(format!(
+                "kaji configure set {CLIENT_CERT_KEY} <PEM file> and {CLIENT_KEY_KEY} <PEM file>, or unset both"
+            )),
+        ),
     }
 }
 

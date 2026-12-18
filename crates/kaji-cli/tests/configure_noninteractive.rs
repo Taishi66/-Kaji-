@@ -293,6 +293,33 @@ fn doctor_shows_the_same_report_on_a_configured_machine() {
 }
 
 #[test]
+fn doctor_names_an_unreadable_client_key_and_fails() {
+    let machine = Machine::new(fake_server());
+    machine.save_provider_key();
+    machine.save_gitlab_token();
+    let cert = machine.path().join("client.pem");
+    std::fs::write(&cert, "not checked here").unwrap();
+    let missing_key = machine.path().join("missing-key.pem");
+
+    let doctor = machine
+        .command(&["doctor"])
+        .env("KAJI_CLIENT_CERT_PATH", &cert)
+        .env("KAJI_CLIENT_KEY_PATH", &missing_key)
+        .output()
+        .unwrap();
+
+    assert_ne!(doctor.status.code(), Some(0), "{}", describe(&doctor));
+    let out = stdout(&doctor);
+    let line = out
+        .lines()
+        .find(|line| line.contains("Client cert"))
+        .unwrap_or_else(|| panic!("no client certificate line:\n{out}"));
+    assert!(line.contains("fail"), "{line}");
+    assert!(line.contains("KAJI_CLIENT_KEY_PATH"), "{line}");
+    assert!(line.contains(&missing_key.display().to_string()), "{line}");
+}
+
+#[test]
 fn set_get_and_unset_use_stable_exit_codes() {
     let machine = Machine::new(fake_server());
 
