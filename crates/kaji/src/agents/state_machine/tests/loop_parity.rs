@@ -40,6 +40,7 @@ enum Answer {
     FinalOutput,
     Text(&'static str),
     Add(i64),
+    Unknown,
     CreditsExhausted,
 }
 
@@ -133,6 +134,13 @@ impl Provider for ScriptedProvider {
                     usage(),
                 ))
             }
+            Answer::Unknown => Ok(stream_from_single_message(
+                Message::assistant().with_tool_request(
+                    format!("unknown-{call}"),
+                    Ok(CallToolRequestParams::new("nowhere__nothing")),
+                ),
+                usage(),
+            )),
             Answer::CreditsExhausted => Err(ProviderError::CreditsExhausted {
                 details: "no credits left".to_string(),
                 top_up_url: Some(TOP_UP_URL.to_string()),
@@ -737,6 +745,32 @@ async fn identical_calls_with_changing_results_are_not_stopped_in_both_engines()
         assert_eq!(
             turn.emitted.last().map(Message::as_concat_text).as_deref(),
             Some("done"),
+            "{engine}"
+        );
+    }
+    Ok(())
+}
+
+/// A tool that does not exist answers the same error each time: the model is
+/// warned and stopped the same way in both engines.
+#[tokio::test]
+async fn identical_calls_to_a_missing_tool_are_warned_then_stopped_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            (crate::agents::repetition::MAX_TOOL_REPETITIONS_KEY, None),
+        ]);
+        let engine = format!("engine={state_machine:?}");
+        let provider = ScriptedProvider::new([], Answer::Unknown);
+        let (agent, session_id, _root) = agent_with_provider(provider.clone()).await?;
+
+        let turn = run_turn(&agent, &session_id, 20).await?;
+
+        assert_eq!(provider.calls(), 6, "{engine}");
+        assert_eq!(repetition_warnings(&turn), 4, "{engine}");
+        assert_eq!(
+            turn.emitted.last().map(Message::as_concat_text).as_deref(),
+            Some(crate::agents::repetition::REPEATED_TOOL_CALLS_MESSAGE),
             "{engine}"
         );
     }

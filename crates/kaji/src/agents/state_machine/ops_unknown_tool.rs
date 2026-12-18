@@ -92,6 +92,11 @@ impl Operation for UnknownToolOperation {
             response.add_tool_response_with_metadata(request.id, result, metadata.as_ref());
         }
 
+        crate::agents::repetition::annotate(
+            conversation.messages().iter(),
+            &mut response,
+            crate::agents::repetition::max_tool_repetitions(),
+        );
         let response = emit.message(response).await;
         applied([response.into()])
     }
