@@ -1,216 +1,43 @@
-# Building kaji Desktop on Linux
+# Building kaji on Linux
 
-> **Stale.** The Electron desktop app (`ui/desktop/`) described below has been removed from
-> this repo. The desktop target is now Tauri v2 on ACP (not yet implemented — see AGENTS.md
-> and ADR `2026-08-08-ipc-core-lib-tui-inprocess-desktop-acp`). Kept for historical reference
-> only; none of the commands below work against the current tree.
+kaji is a terminal application; there is no desktop app to build. The Electron
+desktop inherited from goose has been removed, and the planned Tauri v2 desktop on
+ACP is not implemented yet (see [AGENTS.md](AGENTS.md)).
 
-This guide covers building the kaji Desktop application from source on various Linux distributions.
+## Install from a checkout
 
-## Prerequisites
+The supported path is `./install.sh` at the repository root. The
+[README](README.md#start) lists the Ubuntu/Debian packages it needs and what it
+does. In short:
 
-### System Dependencies
-
-**Debian/Ubuntu:**
 ```bash
-sudo apt update
-sudo apt install -y dpkg fakeroot build-essential clang libxcb1-dev libxcb-util-dev protobuf-compiler libvulkan-dev libvulkan1 glslc
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libxcb1-dev curl ca-certificates
+./install.sh
 ```
 
-**Arch/Manjaro:**
+The binary is installed as `~/.local/bin/kaji` (override with `KAJI_INSTALL_DIR`).
+Configuration lives under `~/.config/kaji`.
+
+## Building by hand
+
 ```bash
-sudo pacman -S --needed dpkg fakeroot base-devel vulkan-headers vulkan-icd-loader shaderc
+source bin/activate-hermit
+cargo build --release -p kaji-cli --bin kaji
 ```
 
-**Fedora/RHEL/CentOS:**
-```bash
-sudo dnf install dpkg-dev fakeroot gcc gcc-c++ make libxcb-devel vulkan-headers vulkan-loader glslc
-```
+The binary is `target/release/kaji`. The `Justfile` wraps the same build in
+`just release-binary`, and `just release-lean` builds the lean variant. The
+[README](README.md#build-variants) describes the build variants and which system
+packages each one has been verified with. Embedded local inference
+(`--features local-inference`) additionally needs `clang`.
 
-**openSUSE:**
-```bash
-sudo zypper install dpkg fakeroot gcc gcc-c++ make vulkan-headers vulkan-loader glslc
-```
+## Android / Termux
 
-**Android / Termux:**
-
-Kaji publishes no prebuilt binaries. To build from source in Termux:
+Not verified. The `portable-default` feature set of `kaji-cli` leaves out
+`system-keyring` (D-Bus Secret Service), which is not available on Android:
 
 ```bash
 pkg install rust cmake protobuf clang build-essential
 cargo build --release -p kaji-cli --bin kaji --no-default-features --features portable-default
 ```
-
-> **Note:** The musl/portable build disables `local-inference` (V8) and
-> `system-keyring` (D-Bus SecretService) since neither is available on Android.
-
-Original PR: https://github.com/aaif-goose/goose/pull/3890
-
-### Development Tools
-
-- **Rust**: Install via [rustup](https://rustup.rs/)
-- **Node.js**: Version 22.9.0 or later (use [nvm](https://github.com/nvm-sh/nvm) for version management)
-- **pnpm**: Version 10 or later (managed via Hermit, or install globally)
-- **just**: Install via `cargo install just` after Rust is installed. More [info](https://github.com/casey/just#packages)
-
-## Build Process
-
-### 1. Clone and Setup
-```bash
-git clone https://github.com/aaif-goose/goose.git
-cd kaji
-```
-
-### 2. Build
-
-Build Kaji CLI:
-
-```bash
-cargo build --release -p kaji-cli --bin kaji
-```
-
-This command should give you a list of possible packages in the
-workspace:
-
-```bash
-cargo test -p
-```
-
-### 3. Prepare the Desktop Application
-```bash
-cd ui/desktop
-pnpm install
-
-# Copy the kaji binary to the expected location
-mkdir -p src/bin
-cp ../../target/release/kaji src/bin/
-```
-
-### 4. Build the Application
-
-#### Option A: ZIP Distribution (Recommended)
-Works on all Linux distributions:
-```bash
-pnpm run make --targets=@electron-forge/maker-zip
-```
-
-Output: `out/make/zip/linux/x64/kaji-linux-x64-{version}.zip`
-
-#### Option B: DEB Package
-For Debian/Ubuntu systems:
-```bash
-pnpm run make --targets=@electron-forge/maker-deb
-```
-
-Output: `out/make/deb/x64/kaji_{version}_amd64.deb`
-
-#### Option C: Both Formats
-```bash
-pnpm run make
-```
-
-### 5. Run the Application
-
-#### From Build Directory
-```bash
-./out/kaji-linux-x64/kaji
-```
-
-#### Install DEB Package (if built)
-```bash
-sudo dpkg -i out/make/deb/x64/kaji_*.deb
-```
-
-## Troubleshooting
-
-### Common Issues
-
-#### Missing System Dependencies
-If you see errors about missing `dpkg`, `fakeroot`, Vulkan headers, or `glslc`:
-```bash
-# Install the missing packages for your distribution (see Prerequisites above)
-```
-
-#### GLib Warnings
-You may see warnings like:
-```
-GLib-GObject: instance has no handler with id
-```
-These are harmless and don't affect functionality. To suppress them, create a launcher script:
-
-```bash
-#!/bin/bash
-cd /path/to/kaji/ui/desktop/out/kaji-linux-x64
-./kaji 2>&1 | grep -v "GLib-GObject" | grep -v "browser_main_loop"
-```
-
-#### Kaji Binary Not Found
-If you see "Kaji binary not found", ensure you've:
-1. Built the Rust binary: `cargo build --release -p kaji-cli --bin kaji`
-2. Copied it to the right location: `cp ../../target/release/kaji src/bin/`
-3. Rebuilt the application: `pnpm run make`
-
-### Distribution-Specific Notes
-
-#### Arch/Manjaro
-- The RPM maker is disabled by default as it's not compatible with Arch-based systems
-- Use the ZIP distribution method for maximum compatibility
-
-#### Flatpak
-Flatpak builds are supported via CI. To build locally:
-```bash
-# Install flatpak and flatpak-builder
-sudo apt install flatpak flatpak-builder
-
-# Add Flathub remote
-flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-
-# Build with Electron Forge
-pnpm run make --targets=@electron-forge/maker-flatpak
-```
-
-Output: `out/make/flatpak/x86_64/*.flatpak`
-
-#### Snap
-Building as Snap packages is not currently supported but may be added in the future.
-
-## Development Workflow
-
-For active development:
-
-1. **Backend changes**: Rebuild with `cargo build --release -p kaji-cli --bin kaji` and copy the binary
-2. **Frontend changes**: Use `pnpm run start` for hot reload during development
-3. **Full rebuild**: Run the complete build process above
-
-## Creating System Integration
-
-### Desktop Entry
-Create `~/.local/share/applications/kaji.desktop`:
-```ini
-[Desktop Entry]
-Name=kaji AI Agent
-Comment=Local AI agent for development tasks
-Exec=/path/to/kaji/ui/desktop/out/kaji-linux-x64/kaji %U
-Icon=/path/to/kaji/ui/desktop/out/kaji-linux-x64/resources/app.asar.unpacked/src/images/icon.png
-Terminal=false
-Type=Application
-Categories=Development;Utility;
-StartupNotify=true
-MimeType=x-scheme-handler/kaji
-```
-
-### System-wide Installation
-To install system-wide:
-```bash
-sudo cp -r out/kaji-linux-x64 /opt/kaji
-sudo ln -s /opt/kaji/kaji /usr/local/bin/kaji-gui
-```
-
-## Contributing
-
-When contributing changes that affect the Linux build process, please:
-
-1. Test on multiple distributions if possible
-2. Update this documentation
-3. Update `ui/desktop/README.md` if needed
-4. Consider CI/CD implications for automated builds

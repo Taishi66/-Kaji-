@@ -1,60 +1,28 @@
 # Building and Running kaji with Docker
 
-This guide covers building Docker images for kaji CLI for production use, CI/CD pipelines, and local development.
+This guide covers building a Docker image for the kaji CLI from this repository
+and running it. kaji publishes no prebuilt images; build the image locally.
 
-## Quick Start
-
-### Using Pre-built Images
-
-The easiest way to use kaji with Docker is to pull the pre-built image from GitHub Container Registry:
-
-```bash
-# Pull the latest image
-docker pull ghcr.io/aaif-kaji/kaji:latest
-
-# Run kaji CLI
-docker run --rm ghcr.io/aaif-kaji/kaji:latest --version
-
-# Run with LLM configuration
-docker run --rm \
-  -e KAJI_PROVIDER=openai \
-  -e KAJI_MODEL=gpt-4o \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  ghcr.io/aaif-kaji/kaji:latest run -t "Hello, world!"
-```
-
-## Building from Source
+## Building the Image
 
 ### Prerequisites
 
 - Docker 20.10 or later
 - Docker Buildx (for multi-platform builds)
-- Git
+- A checkout of this repository
 
-### Build the Image
+### Build
 
-1. Clone the repository:
-```bash
-git clone https://github.com/aaif-goose/goose.git
-cd kaji
-```
+From the repository root:
 
-2. Build the Docker image:
 ```bash
 docker build -t kaji:local .
 ```
 
-The build process:
-- Uses a multi-stage build to minimize final image size
-- Compiles with optimizations (LTO, stripping, size optimization)
-- Results in a ~340MB image containing the `kaji` CLI binary
-
-### Build Options
-
-For a development build with debug symbols:
-```bash
-docker build --build-arg CARGO_PROFILE_RELEASE_STRIP=false -t kaji:dev .
-```
+The root `Dockerfile`:
+- Uses a multi-stage build: a Rust build stage and a Debian Bookworm slim runtime stage
+- Builds `kaji-cli` in release mode with LTO, `opt-level = "z"` and stripping
+- Copies the `kaji` binary to `/usr/local/bin/kaji` in the runtime image
 
 For multi-platform builds:
 ```bash
@@ -89,28 +57,24 @@ docker run --rm \
   kaji:local run -t "Analyze the code in this directory"
 ```
 
-Interactive session mode with Databricks:
+Interactive session:
 ```bash
 docker run -it --rm \
-  -e KAJI_PROVIDER=databricks \
-  -e KAJI_MODEL=databricks-dbrx-instruct \
-  -e DATABRICKS_HOST="$DATABRICKS_HOST" \
-  -e DATABRICKS_TOKEN="$DATABRICKS_TOKEN" \
+  -e KAJI_PROVIDER=openai \
+  -e KAJI_MODEL=gpt-4o \
+  -e OPENAI_API_KEY=$OPENAI_API_KEY \
   kaji:local session
 ```
 
-
-
 ### Docker Compose
 
-Create a `docker-compose.yml`:
+Build the image first (`docker build -t kaji:local .`), then create a
+`docker-compose.yml`:
 
 ```yaml
-version: '3.8'
-
 services:
   kaji:
-    image: ghcr.io/aaif-kaji/kaji:latest
+    image: kaji:local
     environment:
       - KAJI_PROVIDER=${KAJI_PROVIDER:-openai}
       - KAJI_MODEL=${KAJI_MODEL:-gpt-4o}
@@ -128,42 +92,45 @@ volumes:
 
 Run with:
 ```bash
-docker-compose run --rm kaji session
+docker compose run --rm kaji session
 ```
 
 ## Configuration
 
 ### Environment Variables
 
-The Docker image accepts all standard kaji environment variables:
+The image accepts the standard kaji environment variables:
 
-- `KAJI_PROVIDER`: LLM provider (openai, anthropic, google, etc.)
-- `KAJI_MODEL`: Model to use (gpt-4o, claude-sonnet-4, etc.)
-- Provider-specific API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.)
+- `KAJI_PROVIDER`: LLM provider id (for example `openai` or `anthropic`)
+- `KAJI_MODEL`: model id
+- Provider-specific API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.)
 
 ### Persistent Configuration
 
 Mount the configuration directory to persist settings:
 ```bash
-docker run --rm \
+docker run --rm -it \
   -v ~/.config/kaji:/home/kaji/.config/kaji \
   kaji:local configure
 ```
 
 ### Installing Additional Tools
 
-The image runs as a non-root user by default. To install additional packages:
+The image runs as the non-root user `kaji` by default. To install additional
+packages, run as root:
 
 ```bash
-# Run as root to install packages
 docker run --rm \
   -u root \
   --entrypoint bash \
   kaji:local \
   -c "apt-get update && apt-get install -y vim && kaji --version"
+```
 
-# Or create a custom Dockerfile
-FROM ghcr.io/aaif-kaji/kaji:latest
+Or extend the image with your own Dockerfile:
+
+```dockerfile
+FROM kaji:local
 USER root
 RUN apt-get update && apt-get install -y \
     vim \
@@ -172,61 +139,14 @@ RUN apt-get update && apt-get install -y \
 USER kaji
 ```
 
-## CI/CD Integration
-
-### GitHub Actions
-
-```yaml
-jobs:
-  analyze:
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/aaif-kaji/kaji:latest
-      env:
-        KAJI_PROVIDER: openai
-        KAJI_MODEL: gpt-4o
-        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run kaji analysis
-        run: |
-          kaji run -t "Review this codebase for security issues"
-```
-
-### GitLab CI
-
-```yaml
-analyze:
-  image: ghcr.io/aaif-kaji/kaji:latest
-  variables:
-    KAJI_PROVIDER: openai
-    KAJI_MODEL: gpt-4o
-  script:
-    - kaji run -t "Generate documentation for this project"
-```
-
 ## Image Details
 
-### Size and Optimization
-
-- **Base image**: Debian Bookworm Slim (minimal runtime dependencies)
-- **Final size**: ~340MB
-- **Optimizations**: Link-Time Optimization (LTO), binary stripping, size optimization
-- **Binary included**: `/usr/local/bin/kaji` (32MB)
-
-### Security
-
-- Runs as non-root user `kaji` (UID 1000)
-- Minimal attack surface with only essential runtime dependencies
-- Regular security updates via automated builds
-
-### Included Tools
-
-The image includes essential tools for kaji operation:
-- `git` - Version control operations
-- `curl` - HTTP requests
-- `ca-certificates` - SSL/TLS support
-- Basic shell utilities
+- **Base image**: Debian Bookworm slim
+- **Binary**: `/usr/local/bin/kaji`
+- **User**: non-root `kaji` (UID 1000), home `/home/kaji`, config directory
+  `/home/kaji/.config/kaji`
+- **Runtime packages**: `ca-certificates`, `libssl3`, `libdbus-1-3`, `libgomp1`,
+  `libxcb1`, `curl`, `git`
 
 ## Troubleshooting
 
@@ -234,9 +154,9 @@ The image includes essential tools for kaji operation:
 
 If you encounter permission errors when mounting volumes:
 ```bash
-# Ensure the mounted directory is accessible
 docker run --rm \
   -v $(pwd):/workspace \
+  -w /workspace \
   -u $(id -u):$(id -g) \
   kaji:local run -t "List files"
 ```
@@ -244,7 +164,7 @@ docker run --rm \
 ### API Key Issues
 
 If API keys aren't being recognized:
-1. Ensure environment variables are properly set
+1. Ensure environment variables are set in the shell that runs `docker`
 2. Check that quotes are handled correctly in your shell
 3. Use `docker run --env-file .env` for multiple environment variables
 
@@ -252,7 +172,6 @@ If API keys aren't being recognized:
 
 For accessing local services from within the container:
 ```bash
-# Use host network mode
 docker run --rm --network host kaji:local
 ```
 
@@ -275,48 +194,7 @@ docker run --rm \
   kaji:local
 ```
 
-### Multi-stage Development
-
-For development with hot reload:
-```bash
-# Mount source code
-docker run --rm \
-  -v $(pwd):/usr/src/kaji \
-  -w /usr/src/kaji \
-  rust:1.82-bookworm \
-  cargo watch -x run
-```
-
-## Building for Production
-
-For production deployments:
-
-1. Use specific image tags instead of `latest`
-2. Use secrets management for API keys
-3. Set up logging and monitoring
-4. Configure resource limits and auto-scaling
-
-Example production Dockerfile:
-```dockerfile
-FROM ghcr.io/aaif-kaji/kaji:v1.6.0
-# Add any additional tools needed for your use case
-USER root
-RUN apt-get update && apt-get install -y your-tools && rm -rf /var/lib/apt/lists/*
-USER kaji
-```
-
-## Contributing
-
-When contributing Docker-related changes:
-
-1. Test builds on multiple platforms (amd64, arm64)
-2. Verify image size remains reasonable
-3. Update this documentation
-4. Consider CI/CD implications
-5. Test with various LLM providers
-
 ## Related Documentation
 
-- [kaji in Docker Tutorial](documentation/docs/tutorials/kaji-in-docker.md) - Step-by-step tutorial
-- [Installation Guide](https://goose-docs.ai/docs/getting-started/installation) - All installation methods
-- [Configuration Guide](https://goose-docs.ai/docs/guides/config-files) - Detailed configuration options
+- [README.md](README.md) - native install with `./install.sh`
+- [BUILDING_LINUX.md](BUILDING_LINUX.md) - building on Linux

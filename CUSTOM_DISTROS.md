@@ -46,7 +46,7 @@ kaji's architecture is designed for extensibility. Organizations can create "rem
 | What You Want | Where to Look | Complexity |
 |---------------|---------------|------------|
 | Preconfigure a model/provider | `config.yaml`, `init-config.yaml`, environment variables | Low |
-| Add custom AI providers | `crates/kaji/src/providers/declarative/` | Low |
+| Add custom AI providers | `crates/kaji-providers/src/declarative/` | Low |
 | Bundle custom MCP extensions | `config.yaml` extensions section (desktop-side bundled-extension catalog planned for the future Tauri client, not yet implemented) | Medium |
 | Modify system prompts | `crates/kaji/src/prompts/` | Low |
 | Customize desktop branding | Not applicable — desktop app not yet implemented (Tauri v2 planned) | Medium |
@@ -58,10 +58,7 @@ kaji's architecture is designed for extensibility. Organizations can create "rem
 
 ### 1. Fork and Clone
 
-```bash
-git clone https://github.com/YOUR_ORG/goose.git
-cd kaji
-```
+Fork this repository and clone your fork.
 
 ### 2. Choose Your Customization Strategy
 
@@ -71,7 +68,7 @@ cd kaji
 
 ### 3. Build and Distribute
 
-See [BUILDING_LINUX.md](BUILDING_LINUX.md) (stale — describes the removed Electron desktop) for historical build instructions.
+Build and install with `./install.sh` from the repository root (see the [README](README.md#start)). [BUILDING_LINUX.md](BUILDING_LINUX.md) covers building by hand and [BUILDING_DOCKER.md](BUILDING_DOCKER.md) covers a container image.
 
 ## Important Considerations
 
@@ -133,7 +130,7 @@ export OLLAMA_HOST=http://localhost:11434  # Or your hosted instance
 ### Technical Details
 
 - Provider configuration: `crates/kaji/src/config/base.rs`
-- Ollama provider implementation: `crates/kaji/src/providers/ollama.rs`
+- Ollama provider implementation: `crates/kaji-providers/src/ollama.rs`
 - Config precedence: Environment variables → config.yaml → defaults
 
 ---
@@ -236,71 +233,24 @@ extensions:
 
 ---
 
-## D. Custom Branding and UI
+## D. Custom Branding
 
-> **Stale.** This section describes the Electron desktop app (`ui/desktop/`), which has been
-> removed from the repo. The desktop target is now Tauri v2 on ACP, not yet implemented — see
-> AGENTS.md. Kept for historical reference until the new client ships its own branding hooks.
+**Goal**: Present kaji under your organization's identity.
 
-**Goal**: Rebrand the desktop application with your organization's identity.
+There is no desktop application to rebrand: the Electron desktop inherited from
+goose has been removed, and the planned Tauri v2 client on ACP is not
+implemented yet (see AGENTS.md).
 
-### Steps
-
-1. **Replace visual assets** in `ui/desktop/src/images/`:
-   - `icon.png`, `icon.ico`, `icon.icns` - Application icons
-   - Update splash screens and logos as needed
-
-2. **Modify application metadata** in `ui/desktop/forge.config.ts`:
-
-```typescript
-// forge.config.ts
-module.exports = {
-  packagerConfig: {
-    name: 'YourCompany AI Assistant',
-    executableName: 'yourcompany-ai',
-    icon: 'src/images/your-icon',
-    // ...
-  },
-  // ...
-};
-```
-
-3. **Update the system prompt** to reflect your branding in `crates/kaji/src/prompts/system.md`:
+To change how the agent presents itself, update the system prompt in
+`crates/kaji/src/prompts/system.md`:
 
 ```markdown
 You are an AI assistant called [YourName], created by [YourCompany].
 ...
 ```
 
-4. **Customize UI components** in `ui/desktop/src/` (React/TypeScript):
-   - Color schemes in CSS/Tailwind config
-   - Component text and labels
-   - Feature visibility
-
-5. **Align packaging and updater names** when rebranding:
-   - Update static branding metadata in `ui/desktop/package.json` (`productName`, description) and Linux desktop templates (`ui/desktop/forge.deb.desktop`, `ui/desktop/forge.rpm.desktop`)
-
-   - Set build/release environment variables consistently:
-     - `GITHUB_OWNER` and `GITHUB_REPO` for publisher + updater repository lookup
-     - `KAJI_BUNDLE_NAME` for bundle/debug scripts and updater asset naming (defaults to `Kaji`)
-
-Example:
-
-```bash
-export GITHUB_OWNER="your-org"
-export GITHUB_REPO="your-kaji-fork"
-export KAJI_BUNDLE_NAME="InsightStream-kaji"
-```
-
-6. **Use this branding consistency checklist** before release:
-   - Application metadata (`forge.config.ts`, `package.json`, `index.html`) uses your distro name
-   - Release artifact names and updater lookup names are consistent
-   - Desktop launchers (Linux `.desktop` templates) point to the same executable name produced by packaging
-
 ### Technical Details
 
-- Electron config: `ui/desktop/forge.config.ts`
-- UI entry point: `ui/desktop/src/renderer.tsx`
 - System prompts: `crates/kaji/src/prompts/`
 
 ---
@@ -330,7 +280,7 @@ ws://localhost:3284/acp?token=a-long-random-secret
 
 For browser clients served from a non-loopback origin, pass the exact UI origin with `--allowed-origin`. When you pass `--allowed-origin`, it replaces the default loopback origin allowlist, so include every origin the client needs.
 
-For the ACP protocol and client flow, see [Agent Client Protocol clients](documentation/docs/guides/acp-clients.md).
+For the ACP protocol and client flow, see the [Agent Client Protocol site](https://agentclientprotocol.com/).
 
 ### Option 2: Agent Client Protocol (ACP) over stdio
 
@@ -403,7 +353,7 @@ client.send_request("session/prompt", {
 - `session/notification` with `toolCallUpdate` - Tool status/result updates
 - `requestPermission` - Agent requests user confirmation for sensitive operations
 
-For the full ACP specification, see the [Agent Client Protocol documentation](https://github.com/anthropics/anthropic-cookbook/tree/main/misc/agent_client_protocol).
+For the full ACP specification, see the [Agent Client Protocol site](https://agentclientprotocol.com/).
 
 ### Technical Details
 
@@ -504,14 +454,14 @@ For providers with unique APIs, implement the Provider trait:
 
 1. Create a new file in `crates/kaji/src/providers/`
 2. Implement the `Provider` trait from `base.rs`
-3. Register in `crates/kaji/src/providers/factory.rs`
+3. Register it in `crates/kaji/src/providers/init.rs`
 
 ### Technical Details
 
 - Declarative providers: `crates/kaji/src/config/declarative_providers.rs`
 - Provider trait: `crates/kaji/src/providers/base.rs`
-- Provider registration: `crates/kaji/src/providers/factory.rs`
-- Example providers: `crates/kaji/src/providers/declarative/*.json`
+- Provider registration: `crates/kaji/src/providers/init.rs`
+- Example providers: `crates/kaji-providers/src/declarative/definitions/*.json`
 
 ---
 
@@ -811,7 +761,7 @@ prompt: |
 
 ### Technical Details
 
-- Subagent tool: `crates/kaji/src/agents/subagent_tool.rs`
+- Subagent tool: `crates/kaji/src/agents/subagent_execution_tool/`
 - Subagent execution: `crates/kaji/src/agents/subagent_handler.rs`
 - Recipe sub_recipes field: `crates/kaji/src/recipe/mod.rs` (SubRecipe struct)
 - Template rendering: `crates/kaji/src/recipe/template_recipe.rs`
