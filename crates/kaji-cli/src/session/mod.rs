@@ -1555,6 +1555,9 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 }
+                            } else if !interactive && is_max_turns_question(&message) {
+                                // A script cannot answer it; the stop is reported on stderr.
+                                self.messages.push(message.clone());
                             } else {
                                 self.messages.push(message.clone());
 
@@ -2341,6 +2344,11 @@ fn approval_needed_refusal(mode: KajiMode, tool_name: &str) -> String {
 /// What a headless session answers for a tool it cannot ask anyone about: a
 /// connector write is refused, whatever the mode; anything else keeps the
 /// historical auto-allow of Auto mode.
+/// The question kaji itself adds when a turn reaches its limit.
+fn is_max_turns_question(message: &Message) -> bool {
+    message.as_concat_text() == kaji::agents::state_machine::MAX_TURNS_MESSAGE
+}
+
 fn headless_confirmation(tool_name: &str) -> Permission {
     if kaji::config::connectors::is_confirmed_write(tool_name) {
         Permission::DenyOnce

@@ -242,6 +242,11 @@ fn a_run_that_reaches_max_turns_says_so_and_fails_with_its_own_code() {
         );
         assert_eq!(output.status.code(), Some(3), "engine {engine}: {output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("--max-turns"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("Would you like me to continue"),
+            "engine {engine}: a script gets no question to answer: {stdout}"
+        );
     }
 }
 
