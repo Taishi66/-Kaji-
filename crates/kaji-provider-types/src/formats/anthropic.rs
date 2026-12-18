@@ -14,6 +14,7 @@ use rmcp::model::{
 };
 use rmcp::object as json_object;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
@@ -208,7 +209,7 @@ fn format_messages_with_options(
                         Ok(tool_call) => {
                             content.push(json!({
                                 TYPE_FIELD: TOOL_USE_TYPE,
-                                ID_FIELD: tool_request.id,
+                                ID_FIELD: anthropic_tool_id(&tool_request.id),
                                 NAME_FIELD: tool_call.name,
                                 INPUT_FIELD: args_to_input_value(tool_call.arguments.clone())
                             }));
@@ -220,7 +221,7 @@ fn format_messages_with_options(
                             // placeholder tool_use with the same id to keep history valid.
                             content.push(json!({
                                 TYPE_FIELD: TOOL_USE_TYPE,
-                                ID_FIELD: tool_request.id,
+                                ID_FIELD: anthropic_tool_id(&tool_request.id),
                                 NAME_FIELD: "unparseable_tool_call",
                                 INPUT_FIELD: json!({})
                             }));
@@ -319,14 +320,14 @@ fn format_messages_with_options(
 
                             content.push(json!({
                                 TYPE_FIELD: TOOL_RESULT_TYPE,
-                                TOOL_USE_ID_FIELD: tool_response.id,
+                                TOOL_USE_ID_FIELD: anthropic_tool_id(&tool_response.id),
                                 CONTENT_FIELD: content_value
                             }));
                         }
                         Err(tool_error) => {
                             content.push(json!({
                                 TYPE_FIELD: TOOL_RESULT_TYPE,
-                                TOOL_USE_ID_FIELD: tool_response.id,
+                                TOOL_USE_ID_FIELD: anthropic_tool_id(&tool_response.id),
                                 CONTENT_FIELD: format!("Error: {}", tool_error),
                                 IS_ERROR_FIELD: true
                             }));
@@ -376,7 +377,7 @@ fn format_messages_with_options(
                     if let Ok(tool_call) = &tool_request.tool_call {
                         content.push(json!({
                             TYPE_FIELD: TOOL_USE_TYPE,
-                            ID_FIELD: tool_request.id,
+                            ID_FIELD: anthropic_tool_id(&tool_request.id),
                             NAME_FIELD: tool_call.name,
                             INPUT_FIELD: args_to_input_value(tool_call.arguments.clone())
                         }));
@@ -428,6 +429,27 @@ fn format_messages_with_options(
     }
 
     anthropic_messages
+}
+
+/// Anthropic only accepts tool ids matching `^[a-zA-Z0-9_-]+$`. A history
+/// carried over from another provider can hold ids it would refuse
+/// (`functions.shell:0`, or none at all): those are rewritten the same way on
+/// the `tool_use` and on its `tool_result`, so the pair still matches. The hash
+/// of the original id keeps two ids that differ only by a refused character
+/// apart.
+pub fn anthropic_tool_id(id: &str) -> Cow<'_, str> {
+    let accepted = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !id.is_empty() && id.chars().all(accepted) {
+        return Cow::Borrowed(id);
+    }
+    let kept: String = id
+        .chars()
+        .map(|c| if accepted(c) { c } else { '_' })
+        .collect();
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Cow::Owned(format!("toolu_{kept}_{hash:016x}"))
 }
 
 fn anthropic_flavored_input_schema(input_schema: Arc<JsonObject>) -> Arc<JsonObject> {
@@ -2582,5 +2604,47 @@ mod tests {
             let request_messages = req["messages"].as_array().unwrap();
             assert_eq!(breakpoints(request_messages), vec![(0, 1)]);
         }
+    }
+
+    /// Ids minted by another provider are rewritten the same way on the
+    /// `tool_use` and its `tool_result`; ids Anthropic accepts pass unchanged.
+    #[test]
+    fn tool_ids_from_another_provider_are_rewritten_on_both_sides() {
+        let accepted = |id: &str| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        let result = || {
+            Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("ok"),
+            ]))
+        };
+        let mut messages = vec![Message::user().with_text("start")];
+        for id in ["functions.shell:0", "functions.shell_0", "", "toolu_01AbC"] {
+            messages.push(
+                Message::assistant().with_tool_request(id, Ok(CallToolRequestParams::new("shell"))),
+            );
+            messages.push(Message::user().with_tool_response(id, result()));
+        }
+
+        let formatted = format_messages(&messages);
+
+        let pairs: Vec<(String, String)> = formatted
+            .windows(2)
+            .filter_map(|pair| {
+                let used = pair[0]["content"][0]["id"].as_str()?;
+                let answered = pair[1]["content"][0]["tool_use_id"].as_str()?;
+                Some((used.to_string(), answered.to_string()))
+            })
+            .collect();
+        assert_eq!(pairs.len(), 4);
+        for (used, answered) in &pairs {
+            assert_eq!(used, answered);
+            assert!(accepted(used), "{used:?}");
+        }
+        assert_eq!(pairs[3].0, "toolu_01AbC");
+        assert_ne!(pairs[0].0, pairs[1].0);
     }
 }
