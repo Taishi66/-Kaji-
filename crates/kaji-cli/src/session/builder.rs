@@ -13,6 +13,7 @@ use kaji::session::session_manager::SessionType;
 use kaji::session::EnabledExtensionsState;
 use rustyline::EditMode;
 use std::collections::BTreeSet;
+use std::io::IsTerminal;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -747,13 +748,20 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
             &effective_provider_name,
             &effective_model_name,
             &Some(session_id),
-            matches!(
-                session_config.output_format.as_str(),
-                "json" | "stream-json"
+            banner_to_stderr(
+                &session_config.output_format,
+                session_config.interactive,
+                std::io::stdout().is_terminal(),
             ),
         );
     }
     session
+}
+
+/// Stdout carries what a script reads: the banner goes there only for an
+/// interactive session on a terminal.
+fn banner_to_stderr(output_format: &str, interactive: bool, stdout_is_terminal: bool) -> bool {
+    matches!(output_format, "json" | "stream-json") || !interactive || !stdout_is_terminal
 }
 
 fn provider_setup_error(error: &anyhow::Error) -> String {
@@ -779,6 +787,15 @@ mod tests {
     use tempfile::TempDir;
 
     const TEAM_FILE: &str = "/etc/kaji/team.yaml";
+
+    #[test]
+    fn the_banner_reaches_stdout_only_for_an_interactive_terminal_session() {
+        assert!(!banner_to_stderr("text", true, true));
+        assert!(banner_to_stderr("text", false, true), "kaji run");
+        assert!(banner_to_stderr("text", true, false), "piped");
+        assert!(banner_to_stderr("json", true, true));
+        assert!(banner_to_stderr("stream-json", false, false));
+    }
 
     fn resumed() -> SessionBuilderConfig {
         SessionBuilderConfig {

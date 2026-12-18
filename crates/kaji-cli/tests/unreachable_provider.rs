@@ -35,6 +35,19 @@ fn run_against_closed_ollama(root: &Path, engine: &str, port: u16) -> Output {
 }
 
 #[test]
+fn the_session_banner_stays_off_stdout_in_text_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let run = run_against_closed_ollama(root.path(), "1", closed_port());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !stdout.contains("kaji is ready"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("kaji is ready"), "stderr:\n{stderr}");
+}
+
+#[test]
 fn a_closed_local_port_fails_fast_on_stderr_with_the_setting_to_fix() {
     for engine in ["0", "1"] {
         let root = tempfile::tempdir().unwrap();
