@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[cfg(feature = "aws-providers")]
 use super::bedrock::BedrockProvider;
@@ -52,11 +52,20 @@ use anyhow::Result;
 use tokio::sync::OnceCell;
 
 static REGISTRY: OnceCell<RwLock<ProviderRegistry>> = OnceCell::const_new();
+static TLS_CONFIG_ERROR: OnceLock<String> = OnceLock::new();
 
 async fn init_registry() -> RwLock<ProviderRegistry> {
-    let tls_config =
-        crate::config::tls::provider_tls_config_from_config(crate::config::Config::global())
-            .expect("failed to load provider TLS config");
+    let tls_config = match crate::config::tls::provider_tls_config_from_config(
+        crate::config::Config::global(),
+    ) {
+        Ok(tls_config) => tls_config,
+        Err(error) => {
+            // The catalog stays usable (metadata, secret keys to scrub from
+            // shells); only creating a provider reports the TLS error.
+            let _ = TLS_CONFIG_ERROR.set(format!("{error:#}"));
+            None
+        }
+    };
     let mut registry = ProviderRegistry::new(tls_config).with_providers(|registry| {
         use super::inventory::registrations;
 
@@ -269,7 +278,13 @@ pub async fn refresh_custom_providers() -> Result<()> {
 }
 
 pub async fn get_from_registry(name: &str) -> Result<ProviderEntry> {
-    let guard = get_registry().await.read().unwrap();
+    let registry = get_registry().await;
+    if let Some(error) = TLS_CONFIG_ERROR.get() {
+        return Err(anyhow::anyhow!(
+            "Invalid provider TLS configuration: {error}"
+        ));
+    }
+    let guard = registry.read().unwrap();
     guard
         .entries
         .get(name)
