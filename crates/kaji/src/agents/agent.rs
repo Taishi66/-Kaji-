@@ -3861,7 +3861,7 @@ impl Agent {
                     })
                     .or_else(|| inference.clone());
                 let mut stream = crate::agents::reply_parts::stream_routed_response(
-                    self.provider().await?,
+                    provider.clone(),
                     routed
                         .as_ref()
                         .map_or_else(|| model_config.clone(), |call| call.model_config.clone()),
@@ -3889,7 +3889,7 @@ impl Agent {
                     None
                 } else {
                     crate::context_mgmt::maybe_summarize_tool_pairs(
-                        self.provider().await?,
+                        provider.clone(),
                         model_config.clone(),
                         session_config.id.clone(),
                         conversation.clone(),
@@ -4544,7 +4544,7 @@ impl Agent {
                             );
 
                             match compact_messages(
-                                self.provider().await?.as_ref(),
+                                provider.as_ref(),
                                 &model_config,
                                 &session_config.id,
                                 &conversation,
