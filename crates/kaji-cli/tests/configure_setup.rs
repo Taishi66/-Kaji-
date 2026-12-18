@@ -20,8 +20,10 @@ use kaji_cli::commands::configure::rows::{
     ModelChoice, ModelFacts, ProviderChoice, ProviderGroup, ProviderInfo, ProviderKind, Readiness,
     Suggestion, ValueChoice, MANUAL_MODEL_LABEL, RECOMMENDED_PROVIDERS,
 };
+use kaji_cli::commands::configure::wizard::{ready_screen, Effect, Input, Wizard};
 use kaji_cli::commands::configure::{
-    first_run_gate, key_suggestions, load_inventory, setup_complete, FirstRun, SetupEnd,
+    asks_advanced_settings, first_run_gate, key_suggestions, load_inventory, saved_outro,
+    setup_complete, takes_running_address, FirstRun, SetupEnd,
 };
 use kaji_cli::commands::doctor::{not_set_up_report, SetupFacts};
 
@@ -898,4 +900,76 @@ fn a_custom_endpoint_created_in_this_setup_is_known_to_the_transaction() {
     txn.created_provider(dir.path().join("custom_x.json"), "CUSTOM_X_API_KEY");
     assert!(txn.created_secret("CUSTOM_X_API_KEY"));
     assert!(!txn.created_secret("OPENAI_API_KEY"));
+}
+
+/// Enter presses from `kaji` to the first prompt with Ollama found running:
+/// one per wizard screen, plus the questions the provider step still asks.
+async fn first_run_keystrokes(first_run: bool) -> usize {
+    let inventory = load_inventory().await;
+    let ollama = inventory.metadata("ollama").expect("ollama is registered");
+    let running = Readiness::Running {
+        address: "localhost:11434".to_string(),
+        models: 3,
+    };
+    let settings = ollama
+        .config_keys
+        .iter()
+        .filter(|key| key.primary && !key.oauth_flow && !key.secret)
+        .filter(|key| !takes_running_address(first_run, &key.name, Some(&running)))
+        .count();
+    let has_advanced = ollama
+        .config_keys
+        .iter()
+        .any(|key| !key.primary && !key.oauth_flow);
+    let advanced = usize::from(has_advanced && asks_advanced_settings(first_run, Some(&running)));
+
+    let screens = [
+        Input::ProviderChosen("ollama".to_string()),
+        Input::ModelTested {
+            model: "qwen3:8b".to_string(),
+            effort: None,
+        },
+        Input::ModeChosen(kaji::config::KajiMode::SmartApprove),
+        Input::IntegrationsDone(Vec::new()),
+        Input::Confirm,
+    ];
+    let mut state = Wizard::new();
+    let mut effects = Vec::new();
+    for input in screens.iter().cloned() {
+        (state, effects) = state.next(input);
+    }
+    assert!(
+        effects.contains(&Effect::StartSession),
+        "the last Enter starts the session: {effects:?}"
+    );
+    screens.len() + settings + advanced
+}
+
+#[tokio::test]
+async fn a_running_local_server_reaches_the_first_prompt_in_five_keystrokes() {
+    assert_eq!(
+        first_run_keystrokes(false).await,
+        7,
+        "address and advanced settings asked"
+    );
+    let keystrokes = first_run_keystrokes(true).await;
+    assert_eq!(keystrokes, 5);
+    assert!(keystrokes <= 8);
+}
+
+#[test]
+fn save_and_start_starts_kaji_in_the_same_process() {
+    assert_eq!(
+        render_plain(&ready_screen(true)),
+        "\
+◆  Ready · Save these settings and start kaji?
+│  ● Save and start kaji
+│  ○ Quit without saving anything
+│  ○ ← Back
+└"
+    );
+    assert_eq!(
+        saved_outro("/home/dev/.config/kaji/config.yaml", true),
+        "Saved to /home/dev/.config/kaji/config.yaml. Starting kaji; run 'kaji configure' to change anything."
+    );
 }

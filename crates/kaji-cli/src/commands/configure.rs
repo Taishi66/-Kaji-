@@ -187,7 +187,9 @@ fn bail_without_terminal() -> anyhow::Result<()> {
     )
 }
 
-pub async fn handle_configure() -> anyhow::Result<()> {
+/// `kaji configure`. True when its first-run setup ended on "Save and start
+/// kaji": the caller starts the session in the same process.
+pub async fn handle_configure() -> anyhow::Result<bool> {
     if !std::io::stdin().is_terminal() {
         bail_without_terminal()?;
     }
@@ -196,9 +198,12 @@ pub async fn handle_configure() -> anyhow::Result<()> {
     let config = Config::global();
 
     if !config.exists() {
-        handle_first_time_setup(config, false).await.map(|_| ())
+        let end = handle_first_time_setup(config, true).await?;
+        Ok(end == SetupEnd::Started
+            && setup_complete(config)
+            && required_personal_items(config).await.is_empty())
     } else {
-        handle_existing_config().await
+        handle_existing_config().await.map(|()| false)
     }
 }
 
@@ -1239,11 +1244,38 @@ fn store_secret(
     Ok(())
 }
 
+/// Which provider settings a screen asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeysAsked {
+    /// `kaji configure` on an existing setup: every setting.
+    Settings,
+    FirstRun,
+    /// Only what the team file leaves to the developer.
+    TeamFirstRun,
+}
+
 struct KeyContext<'a> {
     provider_name: &'a str,
     display_name: &'a str,
     readiness: Option<&'a Readiness>,
     columns: usize,
+    first_run: bool,
+}
+
+/// In the first run, the address a local server answers on right now is
+/// taken without a question: Enter on it was the only sensible answer.
+pub fn takes_running_address(
+    first_run: bool,
+    key_name: &str,
+    readiness: Option<&Readiness>,
+) -> bool {
+    first_run && is_address_key(key_name) && matches!(readiness, Some(Readiness::Running { .. }))
+}
+
+/// "Configure advanced settings?" is left out of the first run when a local
+/// server already answers; `kaji configure` still offers them.
+pub fn asks_advanced_settings(first_run: bool, readiness: Option<&Readiness>) -> bool {
+    !(first_run && matches!(readiness, Some(Readiness::Running { .. })))
 }
 
 async fn configure_single_key(
@@ -1363,6 +1395,24 @@ async fn configure_single_key(
         found_command.as_deref(),
     );
 
+    if let Some(address) = running_address.filter(|_| {
+        saved.is_none()
+            && !reenter
+            && takes_running_address(context.first_run, &key.name, context.readiness)
+    }) {
+        let value = suggestions
+            .iter()
+            .map(|suggestion| suggestion.value.clone())
+            .find(|value| detect::display_address(&detect::ollama_base_url(value)) == address)
+            .unwrap_or_else(|| format!("http://{address}"));
+        let _ = cliclack::log::info(format!(
+            "{} answers on {address}: kaji uses it",
+            context.display_name
+        ));
+        config.set_param(&key.name, &value)?;
+        return Ok(());
+    }
+
     let prompt = key_prompt(context.display_name, key);
     let value = if suggestions.is_empty() {
         let prompt = if key.required {
@@ -1471,13 +1521,16 @@ async fn configure_provider_keys(
     detection: &rows::Detection,
     reenter: bool,
     columns: usize,
-    only_missing: bool,
+    asked: KeysAsked,
 ) -> anyhow::Result<()> {
+    let only_missing = asked == KeysAsked::TeamFirstRun;
+    let first_run = asked != KeysAsked::Settings;
     let context = KeyContext {
         provider_name: &metadata.name,
         display_name: &metadata.display_name,
         readiness: detection.readiness(&metadata.name),
         columns,
+        first_run,
     };
     let primary: Vec<&ConfigKey> = metadata
         .config_keys
@@ -1536,6 +1589,7 @@ async fn configure_provider_keys(
         .filter(|key| !key.primary && !key.oauth_flow)
         .collect();
     if !advanced.is_empty()
+        && asks_advanced_settings(first_run, context.readiness)
         && cliclack::confirm("Would you like to configure advanced settings?")
             .initial_value(false)
             .interact()?
@@ -1928,7 +1982,13 @@ async fn setup_provider(
     let view = StepView::plain(columns, visible);
     loop {
         configure_provider_keys(
-            config, &mut txn, metadata, detection, reenter, columns, false,
+            config,
+            &mut txn,
+            metadata,
+            detection,
+            reenter,
+            columns,
+            KeysAsked::Settings,
         )
         .await?;
         match choose_and_test_model(config, &mut txn, inventory, provider_name, &view).await? {
@@ -2216,7 +2276,11 @@ async fn wizard_screen(
                 detection,
                 draft.reenter_key,
                 columns,
-                state.team_mode(),
+                if state.team_mode() {
+                    KeysAsked::TeamFirstRun
+                } else {
+                    KeysAsked::FirstRun
+                },
             )
             .await?;
             Ok(Input::ProviderChosen(provider))

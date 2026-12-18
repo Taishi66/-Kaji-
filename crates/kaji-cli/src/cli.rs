@@ -2483,16 +2483,35 @@ where
     })
 }
 
-async fn handle_default_session() -> Result<()> {
+/// Entries a person types to talk to kaji: without a provider they open the
+/// first-run setup instead of failing. `kaji run`, the other scripted entries
+/// and a session without a terminal keep their error naming `kaji configure`.
+fn opens_first_run_setup(command: &Option<Command>, terminal: bool) -> bool {
+    match command {
+        None => true,
+        Some(Command::Session { command, .. }) => terminal && command.is_none(),
+        #[cfg(feature = "tui")]
+        Some(Command::Tui { .. }) => terminal,
+        _ => false,
+    }
+}
+
+/// Runs the first-run setup when it is needed; false when no session may
+/// start after it (setup left, or settings saved without a working model).
+async fn first_run_allows_session() -> Result<bool> {
     match first_run_gate(Config::global(), first_run_setup).await? {
-        FirstRun::NotNeeded | FirstRun::Continue => {}
-        FirstRun::Stop => return Ok(()),
+        FirstRun::NotNeeded | FirstRun::Continue => Ok(true),
+        FirstRun::Stop => Ok(false),
         FirstRun::Blocked(items) => {
             eprintln!("{}", blocked_message(&items));
             std::process::exit(1);
         }
     }
+}
 
+/// The session `kaji` opens: the full-screen interface on a terminal, the
+/// line interface otherwise.
+async fn start_default_session() -> Result<()> {
     #[cfg(feature = "telemetry")]
     if get_telemetry_choice().is_none() {
         configure_telemetry_consent_dialog()?;
@@ -2561,6 +2580,11 @@ pub async fn cli() -> anyhow::Result<()> {
         "CLI command executed"
     );
 
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if opens_first_run_setup(&cli.command, terminal) && !first_run_allows_session().await? {
+        return Ok(());
+    }
+
     match cli.command {
         Some(Command::Completion { shell, bin_name }) => {
             let mut cmd = Cli::command();
@@ -2574,7 +2598,11 @@ pub async fn cli() -> anyhow::Result<()> {
             ..
         }) => {
             refuse_broken_team_file()?;
-            handle_configure().await
+            if handle_configure().await? {
+                start_default_session().await
+            } else {
+                Ok(())
+            }
         }
         Some(Command::Configure {
             check,
@@ -2790,13 +2818,35 @@ pub async fn cli() -> anyhow::Result<()> {
                 }
             }
         }
-        None => handle_default_session().await,
+        None => start_default_session().await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opens_setup(args: &[&str], terminal: bool) -> bool {
+        let cli = Cli::try_parse_from(args).expect("parse failed");
+        opens_first_run_setup(&cli.command, terminal)
+    }
+
+    #[test]
+    fn every_interactive_entry_opens_the_first_run_setup() {
+        assert!(opens_setup(&["kaji"], true));
+        assert!(opens_setup(&["kaji", "session"], true));
+        assert!(opens_setup(&["kaji", "tui"], true));
+        assert!(opens_setup(&["kaji", "tui", "--resume"], true));
+    }
+
+    #[test]
+    fn scripted_entries_keep_their_error() {
+        assert!(!opens_setup(&["kaji", "run", "-t", "hi"], true));
+        assert!(!opens_setup(&["kaji", "session", "list"], true));
+        assert!(!opens_setup(&["kaji", "session"], false));
+        assert!(!opens_setup(&["kaji", "tui"], false));
+        assert!(!opens_setup(&["kaji", "configure", "--check"], true));
+    }
 
     #[tokio::test]
     async fn resume_skips_sessions_that_never_received_a_message() {
