@@ -4,6 +4,7 @@ pub mod editor;
 mod elicitation;
 pub(crate) mod fresh;
 mod input;
+pub mod model_switch;
 mod output;
 mod paste;
 pub mod streaming_buffer;
@@ -871,6 +872,7 @@ impl CliSession {
         Ok(())
     }
 
+    #[cfg(test)]
     fn model_switch_refusal(&self, provider: &str, model: &str) -> Option<String> {
         self.agent
             .check_model_switch(provider, model)
@@ -879,19 +881,17 @@ impl CliSession {
     }
 
     async fn handle_model(&mut self, options: input::ModelCommandOptions) -> Result<()> {
-        let provider = self.agent.provider().await?;
-        let current_provider_name = provider.get_name().to_string();
-        let current_model_config = self
-            .agent
-            .model_config_for_session(&self.session_id)
-            .await?;
-        let current_model_name = current_model_config.model_name.clone();
-
         if options.provider.is_none() && options.model.is_none() {
+            let provider = self.agent.provider().await?;
+            let current_model_config = self
+                .agent
+                .model_config_for_session(&self.session_id)
+                .await?;
             output::kaji_mode_message(&format!(
                 "Current session model: '{}' (provider '{}')\n\
                  Tip: use '/model <name>' to switch model, or '/model --provider <name> [model]' to switch provider.",
-                current_model_name, current_provider_name
+                current_model_config.model_name,
+                provider.get_name()
             ));
             return Ok(());
         }
@@ -901,36 +901,8 @@ impl CliSession {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target_provider_name = requested_provider.unwrap_or(&current_provider_name);
-
         if options.provider.is_some() && requested_provider.is_none() {
             output::render_error("Provider name is required after '--provider'.");
-            return Ok(());
-        }
-
-        let target_entry = match kaji::providers::get_from_registry(target_provider_name).await {
-            Ok(entry) => entry,
-            Err(_) => {
-                output::render_error(&format!(
-                    "Unknown provider '{}'. Use tab-completion to see available providers.",
-                    target_provider_name
-                ));
-                return Ok(());
-            }
-        };
-
-        if target_provider_name.ends_with("-acp") {
-            output::render_error(
-                "Session model switching is not supported for ACP providers in the CLI.",
-            );
-            return Ok(());
-        }
-
-        if provider.manages_own_context() {
-            output::render_error(&format!(
-                "Session model or provider switching is not supported for provider '{}' because it manages its own conversation context.",
-                current_provider_name
-            ));
             return Ok(());
         }
 
@@ -943,114 +915,46 @@ impl CliSession {
             return Ok(());
         }
 
-        let target_model_name = match options.model.as_deref().map(str::trim) {
-            Some(m) if !m.is_empty() => m.to_string(),
-            _ => {
-                if target_provider_name == current_provider_name {
-                    current_model_name.clone()
-                } else {
-                    let known: Vec<&str> = target_entry
-                        .metadata()
-                        .known_models
-                        .iter()
-                        .map(|m| m.name.as_str())
-                        .collect();
-                    if known.contains(&current_model_name.as_str()) {
-                        current_model_name.clone()
-                    } else {
-                        target_entry.metadata().default_model.clone()
-                    }
-                }
-            }
+        let request = model_switch::SwitchRequest {
+            provider: requested_provider.map(str::to_string),
+            model: options.model.clone(),
         };
-
-        if let Some(refusal) = self.model_switch_refusal(target_provider_name, &target_model_name) {
-            output::render_error(&refusal);
-            return Ok(());
-        }
-
-        let new_model_config = build_switched_model_config(
-            target_provider_name,
-            &target_model_name,
-            &current_model_config,
-        )?;
-
-        let configured_effort = Config::global().get_kaji_thinking_effort();
-        let new_effort = new_model_config.thinking_effort().or(configured_effort);
-        let current_effort = current_model_config.thinking_effort().or(configured_effort);
-        let provider_unchanged = target_provider_name == current_provider_name;
-        if provider_unchanged
-            && new_model_config.model_name == current_model_config.model_name
-            && new_effort == current_effort
+        let switch = match model_switch::prepare(&self.agent, &self.session_id, request, None).await
         {
-            output::kaji_mode_message(&format!(
-                "Session already using model '{}' for provider '{}'",
-                current_model_name, current_provider_name
-            ));
-            return Ok(());
-        }
-
-        if let Some(model_info) = target_entry
-            .metadata()
-            .known_models
-            .iter()
-            .find(|m| m.name == target_model_name)
-        {
-            if model_info.context_limit < current_model_config.context_limit.unwrap_or(0) {
-                eprintln!(
-                    "{}",
-                    console::style(format!(
-                        "Warning: '{}' has a smaller context window ({} tokens) than the current session ({} tokens). \
-                        You may need to use /compact.",
-                        target_model_name,
-                        model_info.context_limit,
-                        current_model_config.context_limit.unwrap_or(0)
-                    ))
-                    .yellow()
-                );
-            }
-        }
-
-        let extensions = self.agent.get_extension_configs().await;
-        let new_provider = match kaji::providers::create(target_provider_name, extensions).await {
-            Ok(p) => p,
-            Err(e) => {
-                output::render_error(&format!(
-                    "Cannot switch to provider '{}': {}\n\
-                         Set credentials via `kaji configure` or the appropriate environment variable.\n\
-                         Session continues with current provider '{}'.",
-                    target_provider_name, e, current_provider_name
-                ));
+            Err(refusal) => {
+                output::render_error(&refusal);
                 return Ok(());
             }
+            Ok(model_switch::Prepared::Unchanged(message)) => {
+                output::kaji_mode_message(&message);
+                return Ok(());
+            }
+            Ok(model_switch::Prepared::Switch(switch)) => switch,
         };
 
-        if new_provider.manages_own_context() {
+        for note in &switch.notes {
+            eprintln!("{}", console::style(format!("Warning: {note}")).yellow());
+        }
+
+        if let Err(error) = model_switch::apply(&self.agent, &self.session_id, &switch).await {
             output::render_error(&format!(
-                "Session provider switching is not supported for '{}' because it manages its own conversation context.",
-                target_provider_name
+                "Model not switched: {error:#}. Session continues with '{}' (provider '{}').",
+                switch.from_model, switch.from_provider
             ));
             return Ok(());
         }
-
-        self.agent
-            .update_provider(new_provider, new_model_config, &self.session_id)
-            .await?;
-
-        let mode = self.agent.kaji_mode().await;
-        self.agent.update_kaji_mode(mode, &self.session_id).await?;
 
         self.update_completion_cache().await?;
 
-        if provider_unchanged {
+        if switch.to_provider == switch.from_provider {
             output::kaji_mode_message(&format!(
                 "Session model switched from '{}' to '{}' for provider '{}'",
-                current_model_name, target_model_name, current_provider_name
+                switch.from_model, switch.to_model, switch.from_provider
             ));
         } else {
             output::kaji_mode_message(&format!(
                 "Session switched from provider '{}' / model '{}' to provider '{}' / model '{}'",
-                current_provider_name, current_model_name, target_provider_name, target_model_name
+                switch.from_provider, switch.from_model, switch.to_provider, switch.to_model
             ));
         }
         Ok(())
