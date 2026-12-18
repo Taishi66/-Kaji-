@@ -559,7 +559,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         && signed
         && family.provider != target.provider()
         && scenario != EmptyAssistant;
-    let responses_empty_id = target == Target::OpenAiResponses && scenario == EmptyId;
     #[cfg(feature = "aws-providers")]
     let bedrock_ids = target == Target::Bedrock
         && (matches!(scenario, PunctuatedIds | EmptyId | LongId)

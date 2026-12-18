@@ -14,6 +14,7 @@ use futures::Stream;
 use rmcp::model::{object, CallToolRequestParams, ContentBlock, Role, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -392,6 +393,12 @@ pub enum ContentBlockPart {
     },
 }
 
+/// The Responses API refuses an empty `call_id`; one carried over from a
+/// provider that left it empty is rewritten on the call and its output alike.
+fn responses_call_id(id: &str) -> Cow<'_, str> {
+    crate::formats::rewrite_tool_id(id, "call_", |_| true, usize::MAX)
+}
+
 fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
     let answered: HashSet<&str> = messages
         .iter()
@@ -451,7 +458,7 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
                             );
                             input_items.push(json!({
                                 "type": "function_call",
-                                "call_id": request.id,
+                                "call_id": responses_call_id(&request.id),
                                 "name": sanitized_name,
                                 "arguments": arguments_str
                             }));
@@ -462,14 +469,14 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
                             // error result, or by the error here when none follows.
                             input_items.push(json!({
                                 "type": "function_call",
-                                "call_id": request.id,
+                                "call_id": responses_call_id(&request.id),
                                 "name": "unparseable_tool_call",
                                 "arguments": "{}"
                             }));
                             if !answered.contains(request.id.as_str()) {
                                 input_items.push(json!({
                                     "type": "function_call_output",
-                                    "call_id": request.id,
+                                    "call_id": responses_call_id(&request.id),
                                     "output": format!("Error: {}", e.message)
                                 }));
                             }
@@ -551,7 +558,7 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
 
                             input_items.push(json!({
                                 "type": "function_call_output",
-                                "call_id": response.id,
+                                "call_id": responses_call_id(&response.id),
                                 "output": output
                             }));
                         }
@@ -562,7 +569,7 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
                             );
                             input_items.push(json!({
                                 "type": "function_call_output",
-                                "call_id": response.id,
+                                "call_id": responses_call_id(&response.id),
                                 "output": format!("Error: {}", error_data.message)
                             }));
                         }
@@ -591,7 +598,7 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
 
                             input_items.push(json!({
                                 "type": "function_call",
-                                "call_id": request.id,
+                                "call_id": responses_call_id(&request.id),
                                 "name": sanitized_name,
                                 "arguments": arguments_str
                             }));
@@ -599,7 +606,7 @@ fn add_message_items(input_items: &mut Vec<Value>, messages: &[Message]) {
                         Err(e) => {
                             input_items.push(json!({
                                 "type": "function_call_output",
-                                "call_id": request.id,
+                                "call_id": responses_call_id(&request.id),
                                 "output": format!("Error: {}", e.message)
                             }));
                         }
