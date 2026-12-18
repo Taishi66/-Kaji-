@@ -411,3 +411,44 @@ fn a_cancelled_turn_counts_as_interrupted_and_its_cut_tool_call_is_not_a_failure
     assert_eq!(measures.tool_calls, 1);
     assert_eq!(measures.tool_failures, 0);
 }
+
+#[test]
+fn a_turn_that_ends_on_a_provider_failure_is_not_ok() {
+    let failure = serde_json::to_value(kaji_providers::errors::ProviderError::NetworkError(
+        "Could not connect".to_string(),
+    ))
+    .unwrap();
+    let events = vec![
+        event(1, 1_000, "turn_start", json!({})),
+        event(1, 1_100, "llm_request", json!({})),
+        event(
+            1,
+            1_200,
+            "llm_response",
+            json!({ "finish": "error", "error_kind": failure }),
+        ),
+        event(1, 1_300, "turn_end", json!({})),
+        event(2, 2_000, "turn_start", json!({})),
+        event(2, 2_100, "llm_request", json!({})),
+        event(
+            2,
+            2_200,
+            "llm_response",
+            json!({ "finish": "error", "error_kind": failure }),
+        ),
+        event(2, 2_300, "llm_request", json!({})),
+        event(2, 2_400, "llm_response", json!({ "finish": "stop" })),
+        event(2, 2_500, "turn_end", json!({})),
+    ];
+
+    let measures = measure_events(&events);
+
+    assert_eq!(measures.turns_failed, 1);
+    assert_eq!(measures.provider_failures, 2);
+    let outcomes: Vec<&str> = measures
+        .turn_detail
+        .iter()
+        .map(|turn| turn.outcome.as_str())
+        .collect();
+    assert_eq!(outcomes, vec!["error (network)", "ok"]);
+}

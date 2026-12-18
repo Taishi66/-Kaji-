@@ -293,6 +293,7 @@ pub fn measure_events(events: &[SessionEvent]) -> SessionMeasures {
     let mut tool_of_call: HashMap<String, String> = HashMap::new();
     let mut tools: BTreeMap<String, ToolMeasure> = BTreeMap::new();
     let mut routes: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut unanswered_failure: HashMap<i64, String> = HashMap::new();
 
     for event in events {
         let turn = turns.entry(event.turn_seq).or_insert_with(|| TurnMeasure {
@@ -309,8 +310,15 @@ pub fn measure_events(events: &[SessionEvent]) -> SessionMeasures {
                     .get(&event.turn_seq)
                     .map(|start| event.ts_ms.saturating_sub(*start));
                 let payload = payload(event);
-                turn.outcome = match payload.get("kind").and_then(Value::as_str) {
-                    Some(kind) => format!("error ({})", tool_label(kind)),
+                // A loop that turns a provider failure into an error message
+                // ends the turn cleanly: the failure is then the last answer.
+                let kind = payload
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| unanswered_failure.remove(&event.turn_seq));
+                turn.outcome = match kind {
+                    Some(kind) => format!("error ({})", tool_label(&kind)),
                     None if payload.get("outcome").and_then(Value::as_str) == Some("cancelled") => {
                         "interrupted".to_string()
                     }
@@ -319,8 +327,24 @@ pub fn measure_events(events: &[SessionEvent]) -> SessionMeasures {
             }
             "llm_request" => turn.provider_calls += 1,
             "llm_response" => {
-                if payload(event).get("finish").and_then(Value::as_str) == Some("error") {
+                let response = payload(event);
+                if response.get("finish").and_then(Value::as_str) == Some("error") {
                     measures.provider_failures += 1;
+                    let kind = response
+                        .get("error_kind")
+                        .and_then(|kind| {
+                            serde_json::from_value::<kaji_providers::errors::ProviderError>(
+                                kind.clone(),
+                            )
+                            .ok()
+                        })
+                        .map_or_else(
+                            || "provider".to_string(),
+                            |error| error.kind().as_str().to_string(),
+                        );
+                    unanswered_failure.insert(event.turn_seq, kind);
+                } else {
+                    unanswered_failure.remove(&event.turn_seq);
                 }
             }
             "model_route" => {
