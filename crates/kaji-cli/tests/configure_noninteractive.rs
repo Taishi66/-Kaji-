@@ -523,6 +523,45 @@ fn check_and_print_effective_report_the_locked_telemetry_the_exporter_uses() {
 }
 
 #[test]
+fn print_effective_shows_the_extra_model_calls_off_unless_turned_on() {
+    let machine = Machine::new(fake_server());
+    let text = stdout(&machine.run(&["configure", "--print-effective"]));
+    assert_eq!(
+        squeezed_line(&text, "KAJI_TOOL_PAIR_SUMMARIZATION "),
+        "KAJI_TOOL_PAIR_SUMMARIZATION false default"
+    );
+    assert_eq!(
+        squeezed_line(&text, "KAJI_MEMORY_CURATION "),
+        "KAJI_MEMORY_CURATION false default"
+    );
+
+    let team = std::fs::read_to_string(&machine.team_file)
+        .unwrap()
+        .replace(
+            "locked:\n",
+            "locked:\n  KAJI_TOOL_PAIR_SUMMARIZATION: true\n  KAJI_MEMORY_CURATION: false\n",
+        );
+    std::fs::write(&machine.team_file, team).unwrap();
+    let output = machine
+        .command(&["configure", "--print-effective"])
+        .env("KAJI_MEMORY_CURATION", "true")
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    assert_eq!(
+        squeezed_line(&text, "KAJI_TOOL_PAIR_SUMMARIZATION "),
+        "KAJI_TOOL_PAIR_SUMMARIZATION true team (locked)",
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(
+        squeezed_line(&text, "KAJI_MEMORY_CURATION "),
+        "KAJI_MEMORY_CURATION false team (locked)",
+        "a locked value wins over the environment"
+    );
+}
+
+#[test]
 fn check_and_print_effective_tell_saved_telemetry_from_the_environment() {
     let machine = Machine::new(fake_server());
     let output = machine.run(&[

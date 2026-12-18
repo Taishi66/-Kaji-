@@ -30,11 +30,15 @@ pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.6;
 
 pub(crate) const TOOLCALL_SUMMARIZATION_BATCH_SIZE: usize = 10;
 
+/// Off by default: each summary is an extra model call, which a local model
+/// pays in minutes and a metered one in requests. Replay ignores the setting.
 pub(crate) fn tool_pair_summarization_enabled() -> bool {
     Config::global()
-        .get_param::<bool>("KAJI_TOOL_PAIR_SUMMARIZATION")
-        .unwrap_or(true)
+        .get_param::<bool>(TOOL_PAIR_SUMMARIZATION_KEY)
+        .unwrap_or(false)
 }
+
+pub const TOOL_PAIR_SUMMARIZATION_KEY: &str = "KAJI_TOOL_PAIR_SUMMARIZATION";
 
 const CONVERSATION_CONTINUATION_TEXT: &str =
     "Your context was compacted. The previous message contains a summary of the conversation so far.

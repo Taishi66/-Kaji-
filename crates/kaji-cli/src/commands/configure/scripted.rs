@@ -695,6 +695,12 @@ const ALWAYS_SHOWN: [&str; 6] = [
     "otel_exporter_otlp_endpoint",
 ];
 
+/// Extra model calls kaji makes only when a setting turns them on.
+const OFF_BY_DEFAULT: [&str; 2] = [
+    kaji::context_mgmt::TOOL_PAIR_SUMMARIZATION_KEY,
+    kaji::kaji::MEMORY_CURATION_KEY,
+];
+
 /// Every setting with its value and where it comes from; secrets show as
 /// set or not set only.
 pub fn print_effective(config: &Config, secret_names: &[String], format: Format) -> Outcome {
@@ -748,6 +754,11 @@ pub fn print_effective(config: &Config, secret_names: &[String], format: Format)
                     None if ALWAYS_SHOWN.contains(&setting.key) => {
                         rows.push((setting.key.to_string(), Value::Null, "not set".to_string()))
                     }
+                    None if OFF_BY_DEFAULT.contains(&setting.key) => rows.push((
+                        setting.key.to_string(),
+                        Value::Bool(false),
+                        "default".to_string(),
+                    )),
                     None => {}
                 }
             }

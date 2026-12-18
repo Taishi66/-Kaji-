@@ -967,6 +967,9 @@ mod tests {
             Config::global()
                 .set_param("KAJI_TOOL_CALL_CUTOFF", 2)
                 .unwrap();
+            Config::global()
+                .set_param("KAJI_TOOL_PAIR_SUMMARIZATION", true)
+                .unwrap();
 
             let temp_dir = tempfile::tempdir()?;
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("data")));
@@ -1122,6 +1125,9 @@ mod tests {
 
             // Clean up the config override
             Config::global().delete("KAJI_TOOL_CALL_CUTOFF").unwrap();
+            Config::global()
+                .delete("KAJI_TOOL_PAIR_SUMMARIZATION")
+                .unwrap();
 
             Ok(())
         }

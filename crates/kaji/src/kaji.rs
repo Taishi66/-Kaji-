@@ -603,6 +603,17 @@ pub async fn run_curation(
     }
 }
 
+pub const MEMORY_CURATION_KEY: &str = "KAJI_MEMORY_CURATION";
+
+/// Off by default: the background curator is a model call of its own, which
+/// competes with the turn on a local model and is billed on a metered one.
+/// `kaji memory curate` still runs on demand.
+pub fn memory_curation_enabled() -> bool {
+    crate::config::Config::global()
+        .get_param::<bool>(MEMORY_CURATION_KEY)
+        .unwrap_or(false)
+}
+
 /// End-of-turn curation trigger, called by both agent loops once the memory
 /// block has been spliced. Spawns [`run_curation`] when the journal is due;
 /// otherwise it costs one indexed read and returns.
@@ -616,7 +627,7 @@ pub fn maybe_spawn_curation(
     session_id: String,
     working_dir: PathBuf,
 ) {
-    if !curation_due(&session_id, now_secs()) {
+    if !memory_curation_enabled() || !curation_due(&session_id, now_secs()) {
         return;
     }
     tokio::spawn(run_curation(

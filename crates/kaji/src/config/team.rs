@@ -256,6 +256,16 @@ pub const TEAM_SETTINGS: &[Setting] = &[
         "fast tier of the model cascade",
     ),
     setting(
+        crate::context_mgmt::TOOL_PAIR_SUMMARIZATION_KEY,
+        SettingKind::Bool,
+        "summarize old tool calls with extra model calls",
+    ),
+    setting(
+        crate::kaji::MEMORY_CURATION_KEY,
+        SettingKind::Bool,
+        "background memory curation with extra model calls",
+    ),
+    setting(
         "ANTHROPIC_HOST",
         SettingKind::Url,
         "Anthropic-compatible gateway",

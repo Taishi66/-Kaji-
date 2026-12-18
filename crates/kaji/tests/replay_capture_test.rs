@@ -920,10 +920,12 @@ const SEEDED_PAIRS: usize = 14;
 /// c'est de la conversation persistée, donc du hash du tour suivant.
 async fn run_tool_pair_summarization_turn(
     state_machine: Option<&str>,
+    summarization: Option<&str>,
 ) -> Result<(Vec<SessionEvent>, Vec<Message>)> {
     let memory_dir = tempfile::tempdir()?;
     let _guard = env_lock::lock_env([
         ("KAJI_STATE_MACHINE", state_machine),
+        ("KAJI_TOOL_PAIR_SUMMARIZATION", summarization),
         (
             "KAJI_MEMORY_DIR",
             Some(memory_dir.path().to_str().expect("utf8 temp path")),
@@ -1005,7 +1007,8 @@ async fn run_tool_pair_summarization_turn(
 /// sous la clé qui l'adresse — l'id de l'appel d'outil résumé.
 async fn assert_tool_pair_summary_is_captured(state_machine: Option<&str>) -> Result<()> {
     let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
-    let (events, conversation) = run_tool_pair_summarization_turn(state_machine).await?;
+    let (events, conversation) =
+        run_tool_pair_summarization_turn(state_machine, Some("true")).await?;
 
     assert!(
         conversation.iter().any(|message| message
@@ -1040,6 +1043,41 @@ async fn assert_tool_pair_summary_is_captured(state_machine: Option<&str>) -> Re
     }
 
     Ok(())
+}
+
+/// Unset, the setting keeps every pair as it is: no extra model call, no
+/// summary journaled.
+async fn assert_tool_pairs_are_kept_by_default(state_machine: Option<&str>) -> Result<()> {
+    let label = format!("KAJI_STATE_MACHINE={state_machine:?}");
+    let (events, conversation) = run_tool_pair_summarization_turn(state_machine, None).await?;
+
+    assert!(
+        payloads(&events, "tool_pair_summary").is_empty(),
+        "{label}: no summary without KAJI_TOOL_PAIR_SUMMARIZATION: {:?}",
+        kinds(&events)
+    );
+    let hidden_pairs = conversation
+        .iter()
+        .filter(|message| {
+            message
+                .id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("msg-request-"))
+                && !message.is_agent_visible()
+        })
+        .count();
+    assert_eq!(hidden_pairs, 0, "{label}: every seeded pair stays visible");
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_pairs_are_kept_by_default_on_the_legacy_loop() -> Result<()> {
+    assert_tool_pairs_are_kept_by_default(None).await
+}
+
+#[tokio::test]
+async fn tool_pairs_are_kept_by_default_on_the_state_machine_loop() -> Result<()> {
+    assert_tool_pairs_are_kept_by_default(Some("1")).await
 }
 
 #[tokio::test]

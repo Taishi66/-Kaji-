@@ -7,9 +7,9 @@ use kaji::config::permission::PermissionManager;
 use kaji::config::KajiMode;
 use kaji::conversation::message::{Message, MessageMetadata};
 use kaji::kaji::{
-    curation_due, fact_index_path, ingest_turn, latest_user_instruction, migrate_legacy_txt_memory,
-    project_facts_dir, run_curation, splice_memory_block, user_facts_dir, SessionMemory,
-    CURATE_DEBOUNCE_SECS, CURATE_MIN_PENDING,
+    curation_due, fact_index_path, ingest_turn, latest_user_instruction, maybe_spawn_curation,
+    memory_curation_enabled, migrate_legacy_txt_memory, project_facts_dir, run_curation,
+    splice_memory_block, user_facts_dir, SessionMemory, CURATE_DEBOUNCE_SECS, CURATE_MIN_PENDING,
 };
 use kaji::providers::base::{stream_from_single_message, MessageStream, Provider};
 use kaji::session::session_manager::SessionType;
@@ -425,6 +425,49 @@ async fn run_curation_writes_facts_and_stamps_only_on_success() {
         "a successful run stamps the batch as curated"
     );
 
+    drop(guard);
+}
+
+/// The end-of-turn trigger spends a model call; without
+/// `KAJI_MEMORY_CURATION` it leaves a due journal alone.
+#[tokio::test]
+async fn the_curation_trigger_stays_off_unless_turned_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guard = env_lock::lock_env([
+        ("KAJI_PATH_ROOT", Some(tmp.path().to_str().unwrap())),
+        ("KAJI_MEMORY_DIR", None),
+        ("KAJI_MEMORY_CURATION", None),
+    ]);
+    assert!(!memory_curation_enabled());
+
+    let session = "curation-off-session";
+    let working_dir = tmp.path().join("workspace");
+    std::fs::create_dir_all(&working_dir).unwrap();
+    let mut mem = SessionMemory::load(session);
+    for i in 0..CURATE_MIN_PENDING {
+        mem.ingest(&format!("journal entry number {i} about the proxy"));
+    }
+    drop(mem);
+
+    maybe_spawn_curation(
+        Arc::new(ScriptedProvider {
+            reply: "[]".to_string(),
+        }),
+        "scripted-curator".to_string(),
+        ModelConfig::new("main-model"),
+        session.to_string(),
+        working_dir,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        SessionMemory::load(session).uncurated(50).len(),
+        CURATE_MIN_PENDING,
+        "no curation ran: the batch is still pending"
+    );
+    drop(guard);
+
+    let guard = env_lock::lock_env([("KAJI_MEMORY_CURATION", Some("true"))]);
+    assert!(memory_curation_enabled());
     drop(guard);
 }
 
