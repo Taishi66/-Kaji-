@@ -100,13 +100,14 @@ pub(crate) fn validate_skill_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-const DEFAULT_KAJI_DOCS_ROOT: &str = "https://goose-docs.ai";
+const KAJI_DOCS_ROOT_UNSET: &str = "not set";
 const KAJI_DOCS_ROOT_PLACEHOLDER: &str = "{{KAJI_DOCS_ROOT}}";
 
 /// Substitute the `{{KAJI_DOCS_ROOT}}` placeholder in the builtin
 /// `kaji-doc-guide` skill with the resolved docs root. Resolution is
-/// deterministic: the configured `KAJI_DOCS_ROOT` if set, otherwise the
-/// canonical online docs root.
+/// deterministic: the configured `KAJI_DOCS_ROOT` if set, otherwise
+/// `not set`, which the skill body maps to the repository's own docs since
+/// kaji has no documentation website.
 fn resolve_docs_root_placeholder(skill: &SourceEntry, content: &str, docs_root: &str) -> String {
     if skill.name != "kaji-doc-guide" || skill.source_type != SourceType::BuiltinSkill {
         return content.to_string();
@@ -154,7 +155,7 @@ fn truncate_content_for_budget(skill_name: &str, content: &str, limit: usize) ->
 fn loaded_skill_context(skill: &SourceEntry, content: &str) -> Result<String> {
     let docs_root = Config::global()
         .get_kaji_docs_root()?
-        .unwrap_or_else(|| DEFAULT_KAJI_DOCS_ROOT.to_string());
+        .unwrap_or_else(|| KAJI_DOCS_ROOT_UNSET.to_string());
     let content = resolve_docs_root_placeholder(skill, content, &docs_root);
 
     let title = format!("{} ({})", skill.name, skill.source_type);

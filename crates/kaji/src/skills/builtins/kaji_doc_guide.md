@@ -13,11 +13,20 @@ Do NOT use this skill for:
 - General coding tasks unrelated to kaji
 - Running existing recipes (just run them directly)
 
-The docs root for this session is `{{KAJI_DOCS_ROOT}}`. It may be a local
-filesystem path or an HTTP(S) URL. When it is a local path read files with the
-shell/file tools; when it is not set or is an HTTP(S) URL fetch them from the
-canonical location which is https://goose-docs.ai. Everything below refers to
-this docs root as `<docs-root>`.
+kaji has no documentation website. Do not consult the sites of other projects
+as if they documented kaji: field names, commands and defaults may differ.
+
+The docs root for this session is `{{KAJI_DOCS_ROOT}}` (configured with
+`KAJI_DOCS_ROOT`). It may be a local filesystem path or an HTTP(S) URL. When it
+is a local path read files with the shell/file tools; when it is an HTTP(S) URL
+fetch them. Everything below refers to this docs root as `<docs-root>`.
+
+When the docs root is `not set`, there is no doc map: the documentation lives in
+the kaji repository, in `README.md` and the `docs/` directory, and the source
+code is the final reference for fields and commands. If the current working
+directory is a kaji checkout, read those files directly and skip the doc-map
+lookup in step 1; otherwise tell the user that you could not find the kaji
+documentation and that `KAJI_DOCS_ROOT` can point at it.
 
 ## Steps (COMPLETE ALL BEFORE RESPONDING)
 1. **Read official docs**
@@ -58,6 +67,5 @@ this docs root as `<docs-root>`.
 
 5. **List documentation links**
    - Only include docs actually used
-   - Always link to the canonical site `https://goose-docs.ai/`, even if you read the docs from a local path. Never expose local filesystem paths.
-   - Remove `.md` suffix from URLs
-   - Example: If you read `docs/guides/sessions/session-management.md`, list it as `https://goose-docs.ai/docs/guides/sessions/session-management`
+   - When the docs root is an HTTP(S) URL, link to the pages under it
+   - Otherwise list the paths relative to the docs root or the repository root (for example `docs/telemetry.md`). Never expose absolute local filesystem paths.
