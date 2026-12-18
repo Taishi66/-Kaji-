@@ -752,7 +752,7 @@ pub(crate) async fn stream_routed_response(
             &tools,
         );
         record
-            .record_llm_request(
+            .record_scoped_llm_request(
                 turn_seq,
                 call_idx,
                 &request_hash,

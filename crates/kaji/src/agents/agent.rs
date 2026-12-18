@@ -2545,6 +2545,7 @@ impl Agent {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_state_machine(
         &self,
         provider: Arc<dyn Provider>,

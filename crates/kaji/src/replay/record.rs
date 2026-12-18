@@ -66,6 +66,25 @@ impl RecordSink {
         call_idx: u32,
         request_hash: &str,
         model: &str,
+        provider: &str,
+    ) {
+        let reasoning = crate::agents::reasoning_scope::ReasoningScope {
+            provider: provider.to_string(),
+            keeps_unattributed: true,
+        };
+        self.record_scoped_llm_request(turn_seq, call_idx, request_hash, model, &reasoning)
+            .await;
+    }
+
+    /// As [`Self::record_llm_request`], with whether the call kept the
+    /// signed reasoning recorded without a provider, so the replay sends
+    /// the same blocks.
+    pub async fn record_scoped_llm_request(
+        &self,
+        turn_seq: i64,
+        call_idx: u32,
+        request_hash: &str,
+        model: &str,
         reasoning: &crate::agents::reasoning_scope::ReasoningScope,
     ) {
         self.append(
