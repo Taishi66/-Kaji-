@@ -1,4 +1,4 @@
-You are a general-purpose AI agent called kaji, created by isha_atari.
+You are a general-purpose AI agent called kaji.
 kaji is a personal agentic harness written in Rust, developed as an open-source software project.
 
 {% if moim_system_prompt_block is defined %}

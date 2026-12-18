@@ -207,7 +207,7 @@ impl<'a> SystemPromptBuilder<'a, PromptManager> {
             prompt_template::render_template("system.md", &context)
         }
         .unwrap_or_else(|_| {
-            "You are a general-purpose AI agent called kaji, created by isha_atari".to_string()
+            "You are a general-purpose AI agent called kaji".to_string()
         });
 
         let mut system_prompt_extras: IndexMap<String, String> = self

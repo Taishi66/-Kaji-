@@ -4,7 +4,7 @@ expression: "requests_and_kinds(Some(\"1\")).await"
 ---
 ## call 0
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
-system: You are a general-purpose AI agent called kaji, created by isha_atari.
+system: You are a general-purpose AI agent called kaji.
 kaji is a personal agentic harness written in Rust, developed as an open-source software project.
 
 # Turn Context
@@ -84,7 +84,7 @@ messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"ty
 tools: af58f1c73d2c1a445f65903c19da8eea2a12382520a6c21b6c16d50a26a306ca
 ## call 1
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
-system: You are a general-purpose AI agent called kaji, created by isha_atari.
+system: You are a general-purpose AI agent called kaji.
 kaji is a personal agentic harness written in Rust, developed as an open-source software project.
 
 # Turn Context
@@ -164,7 +164,7 @@ messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"ty
 tools: af58f1c73d2c1a445f65903c19da8eea2a12382520a6c21b6c16d50a26a306ca
 ## call 2
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
-system: You are a general-purpose AI agent called kaji, created by isha_atari.
+system: You are a general-purpose AI agent called kaji.
 kaji is a personal agentic harness written in Rust, developed as an open-source software project.
 
 # Turn Context
@@ -244,7 +244,7 @@ messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"ty
 tools: af58f1c73d2c1a445f65903c19da8eea2a12382520a6c21b6c16d50a26a306ca
 ## call 3
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
-system: You are a general-purpose AI agent called kaji, created by isha_atari.
+system: You are a general-purpose AI agent called kaji.
 kaji is a personal agentic harness written in Rust, developed as an open-source software project.
 
 # Turn Context
@@ -324,7 +324,7 @@ messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"ty
 tools: af58f1c73d2c1a445f65903c19da8eea2a12382520a6c21b6c16d50a26a306ca
 ## call 4
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
-system: You are a general-purpose AI agent called kaji, created by isha_atari.
+system: You are a general-purpose AI agent called kaji.
 kaji is a personal agentic harness written in Rust, developed as an open-source software project.
 
 # Turn Context
