@@ -438,18 +438,12 @@ fn format_messages_with_options(
 /// of the original id keeps two ids that differ only by a refused character
 /// apart.
 pub fn anthropic_tool_id(id: &str) -> Cow<'_, str> {
-    let accepted = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if !id.is_empty() && id.chars().all(accepted) {
-        return Cow::Borrowed(id);
-    }
-    let kept: String = id
-        .chars()
-        .map(|c| if accepted(c) { c } else { '_' })
-        .collect();
-    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    Cow::Owned(format!("toolu_{kept}_{hash:016x}"))
+    super::rewrite_tool_id(
+        id,
+        "toolu_",
+        |c| c.is_ascii_alphanumeric() || c == '_' || c == '-',
+        usize::MAX,
+    )
 }
 
 fn anthropic_flavored_input_schema(input_schema: Arc<JsonObject>) -> Arc<JsonObject> {

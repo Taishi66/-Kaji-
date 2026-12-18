@@ -559,8 +559,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         && signed
         && family.provider != target.provider()
         && scenario != EmptyAssistant;
-    let chat_ids = matches!(target, Target::OpenAiChat | Target::OpenRouter)
-        && matches!(scenario, EmptyId | LongId);
     let databricks_ids = target == Target::Databricks && matches!(scenario, EmptyId | LongId);
     let responses_empty_id = target == Target::OpenAiResponses && scenario == EmptyId;
     let google_unparseable = matches!(target, Target::Google | Target::VertexGoogle)
@@ -580,12 +578,7 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
                 ));
     #[cfg(not(feature = "aws-providers"))]
     let bedrock_ids = false;
-    foreign_signature
-        || chat_ids
-        || databricks_ids
-        || responses_empty_id
-        || google_unparseable
-        || bedrock_ids
+    foreign_signature || databricks_ids || responses_empty_id || google_unparseable || bedrock_ids
 }
 
 #[test]

@@ -193,6 +193,15 @@ fn extract_content_and_signature(
     }
 }
 
+/// Chat completions refuses an empty tool call id or one longer than 40
+/// characters; such ids, carried over from another provider, are rewritten
+/// on the call and on its result alike.
+pub fn chat_tool_id(id: &str) -> Cow<'_, str> {
+    super::rewrite_tool_id(id, "call_", |_| true, CHAT_TOOL_ID_MAX_LEN)
+}
+
+const CHAT_TOOL_ID_MAX_LEN: usize = 40;
+
 pub fn format_messages(messages: &[Message], image_format: &ImageFormat) -> Vec<Value> {
     format_messages_with_options(
         messages,
@@ -298,7 +307,7 @@ pub fn format_messages_with_options(
                             .or_insert(json!([]));
 
                         let mut tool_call_json = json!({
-                            "id": request.id,
+                            "id": chat_tool_id(&request.id),
                             "type": "function",
                             "function": {
                                 "name": sanitized_name,
@@ -329,7 +338,7 @@ pub fn format_messages_with_options(
                             .entry("tool_calls")
                             .or_insert(json!([]));
                         tool_calls.as_array_mut().unwrap().push(json!({
-                            "id": request.id,
+                            "id": chat_tool_id(&request.id),
                             "type": "function",
                             "function": {
                                 "name": "unparseable_tool_call",
@@ -379,7 +388,7 @@ pub fn format_messages_with_options(
                             output.push(json!({
                                 "role": "tool",
                                 "content": tool_response_content,
-                                "tool_call_id": response.id
+                                "tool_call_id": chat_tool_id(&response.id)
                             }));
                             // Then add any image messages that need to follow
                             output.extend(image_messages);
@@ -389,7 +398,7 @@ pub fn format_messages_with_options(
                             output.push(json!({
                                 "role": "tool",
                                 "content": format!("The tool call returned the following error:\n{}", e),
-                                "tool_call_id": response.id
+                                "tool_call_id": chat_tool_id(&response.id)
                             }));
                         }
                     }
@@ -424,7 +433,7 @@ pub fn format_messages_with_options(
                             .or_insert(json!([]));
 
                         tool_calls.as_array_mut().unwrap().push(json!({
-                            "id": request.id,
+                            "id": chat_tool_id(&request.id),
                             "type": "function",
                             "function": {
                                 "name": sanitized_name,
@@ -436,7 +445,7 @@ pub fn format_messages_with_options(
                         output.push(json!({
                             "role": "tool",
                             "content": format!("Error: {}", e),
-                            "tool_call_id": request.id
+                            "tool_call_id": chat_tool_id(&request.id)
                         }));
                     }
                 },
