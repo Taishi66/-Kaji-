@@ -194,6 +194,7 @@ fn the_user_file_overrides_defaults_but_not_locked_values() {
         ("KAJI_PROVIDER", None),
         ("LITELLM_HOST", None),
         ("KAJI_MODE", None),
+        ("OLLAMA_HOST", None),
     ]);
     let (_dir, config) = config_with(
         TEAM_FILE,
