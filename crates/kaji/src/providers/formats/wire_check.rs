@@ -383,6 +383,7 @@ pub(crate) fn databricks_violations(request: &Value, own_signature: &str) -> Vec
 /// blank text block, every tool use answered by the next message and every
 /// tool result answering the previous one, and reasoning signed by this
 /// server only (all assumed from the public API reference).
+#[cfg(feature = "aws-providers")]
 pub(crate) fn converse_violations(
     messages: &[(String, Vec<ConverseBlock>)],
     own_signature: &str,
@@ -452,6 +453,7 @@ pub(crate) fn converse_violations(
     violations
 }
 
+#[cfg(feature = "aws-providers")]
 #[derive(Debug, Clone)]
 pub(crate) enum ConverseBlock {
     Text(String),
