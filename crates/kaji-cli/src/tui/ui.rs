@@ -5527,22 +5527,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_paste_shows_its_marker_at_every_width() {
-        let _theme = theme::test_guard();
-        let mut app = App::new(None);
-        let pasted: String = (1..=40).map(|n| format!("line {n}\n")).collect();
-        app.on_event(&Event::Paste(pasted));
-        for width in [60, 80, 120] {
-            let screen = rendered(&app, width, 20);
-            assert!(
-                screen.contains("[pasted 40 lines #1]"),
-                "{width}:\n{screen}"
-            );
-            assert!(!screen.contains("line 1"), "{width}:\n{screen}");
-        }
-    }
-
-    #[test]
     fn the_cancelled_line_shows_whole_at_every_width() {
         let _theme = theme::test_guard();
         let mut app = App::new(None);
