@@ -256,6 +256,7 @@ mod tests {
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::new(),
             model_routes: Default::default(),
+            reasoning_scopes: Default::default(),
             clock_reads: HashMap::new(),
             condense_turns: HashSet::new(),
             condense_summaries: HashMap::new(),

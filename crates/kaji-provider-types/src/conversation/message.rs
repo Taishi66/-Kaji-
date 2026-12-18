@@ -174,11 +174,18 @@ pub struct ActionRequired {
 pub struct ThinkingContentBlock {
     pub thinking: String,
     pub signature: String,
+    /// The provider that issued the block: a signature only verifies there.
+    /// `None` for blocks recorded before provenance was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RedactedThinkingContentBlock {
     pub data: String,
+    /// The provider that issued the block, as on [`ThinkingContentBlock`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -552,11 +559,15 @@ impl MessageContentBlock {
         MessageContentBlock::Thinking(ThinkingContentBlock {
             thinking: thinking.into(),
             signature: signature.into(),
+            provider: None,
         })
     }
 
     pub fn redacted_thinking<S: Into<String>>(data: S) -> Self {
-        MessageContentBlock::RedactedThinking(RedactedThinkingContentBlock { data: data.into() })
+        MessageContentBlock::RedactedThinking(RedactedThinkingContentBlock {
+            data: data.into(),
+            provider: None,
+        })
     }
 
     pub fn frontend_tool_request<S: Into<String>>(

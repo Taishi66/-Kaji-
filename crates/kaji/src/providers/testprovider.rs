@@ -105,6 +105,12 @@ impl TestProvider {
                             result.is_error = None;
                             result.result_type = None;
                         }
+                        MessageContent::Thinking(ref mut thinking) => {
+                            thinking.provider = None;
+                        }
+                        MessageContent::RedactedThinking(ref mut redacted) => {
+                            redacted.provider = None;
+                        }
                         _ => {}
                     }
                 }

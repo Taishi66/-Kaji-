@@ -16,6 +16,7 @@ use super::wire_check::{
     anthropic_violations, databricks_violations, google_violations, openai_violations,
     responses_violations, snowflake_violations, toolless_violations,
 };
+use crate::agents::reasoning_scope::ReasoningScope;
 use crate::conversation::message::{Message, ProviderMetadata};
 use kaji_providers::formats::{anthropic, databricks, openai, openai_responses, snowflake};
 use kaji_providers::images::ImageFormat;
@@ -202,14 +203,14 @@ impl Target {
 
     /// The messages of a call, as the agent loops hand them to this target.
     fn outbound(self, history: &[Message]) -> Vec<Message> {
-        let (view, _) = crate::agents::reply_parts::provider_view_messages(history);
-        if self.model().toolshim {
-            crate::providers::toolshim::convert_tool_messages_to_text(view.messages())
-                .messages()
-                .clone()
-        } else {
-            view.messages().clone()
-        }
+        let reasoning = ReasoningScope {
+            provider: self.provider().to_string(),
+            keeps_unattributed: true,
+        };
+        crate::agents::reply_parts::outbound_messages(history, &reasoning, self.model().toolshim)
+            .0
+            .messages()
+            .clone()
     }
 }
 
@@ -345,8 +346,16 @@ impl Family {
         }
     }
 
+    /// An assistant turn as the loop stores it: reasoning carries the
+    /// provider that streamed it.
     fn assistant(self) -> Message {
-        self.reasoned(Message::assistant())
+        let mut message = self.reasoned(Message::assistant());
+        ReasoningScope {
+            provider: self.provider.to_string(),
+            keeps_unattributed: true,
+        }
+        .stamp(&mut message);
+        message
     }
 
     fn call(self, message: Message, id: &str, amount: i64) -> Message {
@@ -543,23 +552,8 @@ impl Scenario {
 /// Cells still red, each tied to an open defect. Shrinks with every fix;
 /// a cell that turns red, or turns green without leaving this list, fails
 /// the matrix.
-fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
-    use Scenario::*;
-    let signed = matches!(
-        family.reasoning,
-        Reasoning::Signed | Reasoning::SignedAndRedacted
-    );
-    let checks_signatures = matches!(
-        target,
-        Target::Anthropic | Target::VertexAnthropic | Target::Databricks
-    );
-    #[cfg(feature = "aws-providers")]
-    let checks_signatures = checks_signatures || target == Target::Bedrock;
-    let foreign_signature = checks_signatures
-        && signed
-        && family.provider != target.provider()
-        && scenario != EmptyAssistant;
-    foreign_signature || databricks_ids || responses_empty_id || google_unparseable || bedrock_ids
+fn known_red(_target: Target, _family: &Family, _scenario: Scenario) -> bool {
+    false
 }
 
 #[test]

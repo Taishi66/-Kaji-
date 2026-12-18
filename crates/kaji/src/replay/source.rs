@@ -130,6 +130,15 @@ impl ReplaySource {
             .cloned()
     }
 
+    /// The reasoning scope the call about to be made was sent under. Read
+    /// before `Provider::stream`, which takes the call index.
+    pub fn reasoning_scope(&self) -> Option<crate::agents::reasoning_scope::ReasoningScope> {
+        self.cursor
+            .reasoning_scopes
+            .get(&(self.turn(), self.position.call()))
+            .cloned()
+    }
+
     /// L'estampille d'horloge que le prompt système portait à
     /// l'enregistrement. Le tour n'en lit qu'une.
     pub fn clock_read(&self) -> Option<String> {
@@ -279,6 +288,7 @@ mod tests {
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::new(),
             model_routes: Default::default(),
+            reasoning_scopes: Default::default(),
             clock_reads: HashMap::from([(2, vec!["2026-08-27 09:00 +00:00".to_string()])]),
             condense_turns: HashSet::from([3]),
             condense_summaries: HashMap::from([(

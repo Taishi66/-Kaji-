@@ -2553,6 +2553,7 @@ impl Agent {
         max_turns: Option<u32>,
         cancel: CancellationToken,
         steer_queue: SteerQueue,
+        keeps_unattributed_reasoning: bool,
     ) -> StateMachine<'_> {
         let max_turns = max_turns.unwrap_or_else(|| {
             Config::global()
@@ -2659,7 +2660,8 @@ impl Agent {
             .with_replay(self.is_replay())
             .with_replay_source(self.replay_source())
             .with_model_lock(self.config.model_lock.clone())
-            .with_cascade_switch(self.cascade_switch.clone()),
+            .with_cascade_switch(self.cascade_switch.clone())
+            .with_unattributed_reasoning(keeps_unattributed_reasoning),
         );
         let mut command_handlers = operations.clone();
         command_handlers.push(inference.clone());
@@ -2753,6 +2755,7 @@ impl Agent {
             .await
             .unwrap_or_else(|_| model_config.context_limit());
         let steer_queue = self.steer_queue(&session_id).await;
+        let keeps_unattributed_reasoning = !self.provider_switched(&session_id).await;
         let machine = self.create_state_machine(
             provider,
             model_config,
@@ -2760,6 +2763,7 @@ impl Agent {
             session_config.max_turns,
             cancel.clone(),
             steer_queue,
+            keeps_unattributed_reasoning,
         );
         let reply_span = tracing::Span::current();
         reply_span.record("gen_ai.request.model", model_config_name.as_str());
@@ -3610,6 +3614,7 @@ impl Agent {
 
         let provider = self.provider().await?;
         let provider_name = provider.get_name().to_string();
+        let keeps_unattributed_reasoning = !self.provider_switched(&session_config.id).await;
         let requested_model = model_config.model_name.clone();
         let inference = provider
             .fetch_model_info(&requested_model)
@@ -3876,6 +3881,7 @@ impl Agent {
                     call_ctx,
                     crate::telemetry_metrics::AgentLoop::Legacy,
                     routed.as_ref(),
+                    keeps_unattributed_reasoning,
                 ).await?;
                 last_assistant_text.clear();
 
@@ -4986,6 +4992,20 @@ impl Agent {
         crate::config::check_model_switch(self.config.model_lock.as_ref(), provider, model)
     }
 
+    /// Whether the session ever moved to another provider: signed reasoning
+    /// recorded without provenance then stays home (`reasoning_scope`). An
+    /// unreadable journal counts as a move.
+    pub(crate) async fn provider_switched(&self, session_id: &str) -> bool {
+        self.config
+            .session_manager
+            .has_event_kind(
+                session_id,
+                crate::agents::reasoning_scope::PROVIDER_SWITCH_EVENT,
+            )
+            .await
+            .unwrap_or(true)
+    }
+
     pub async fn update_provider(
         &self,
         provider: Arc<dyn Provider>,
@@ -5028,6 +5048,34 @@ impl Agent {
                 .unwrap_or(model_config),
             Err(_) => model_config,
         };
+
+        let previous_provider = self
+            .config
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .ok()
+            .and_then(|session| session.provider_name);
+        if !self.is_replay()
+            && previous_provider
+                .as_ref()
+                .is_some_and(|previous| *previous != provider_name)
+        {
+            let recorded = self
+                .config
+                .session_manager
+                .append_event(
+                    session_id,
+                    0,
+                    crate::agents::reasoning_scope::PROVIDER_SWITCH_EVENT,
+                    &serde_json::json!({ "from": previous_provider, "to": provider_name })
+                        .to_string(),
+                )
+                .await;
+            if let Err(error) = recorded {
+                warn!(%error, "Failed to record the provider switch");
+            }
+        }
 
         let mut current_provider = self.provider.lock().await;
         *current_provider = Some(provider);

@@ -881,6 +881,11 @@ impl SessionManager {
         self.storage.sessions_with_event_kind(kind).await
     }
 
+    /// Whether the journal of `session_id` holds at least one event of `kind`.
+    pub async fn has_event_kind(&self, session_id: &str, kind: &str) -> Result<bool> {
+        self.storage.has_event_kind(session_id, kind).await
+    }
+
     /// Journalise l'événement `log_meta` (une fois par session) — idempotent.
     pub async fn append_log_meta_if_absent(&self, session_id: &str) -> Result<()> {
         self.storage.append_log_meta_if_absent(session_id).await
@@ -3189,6 +3194,17 @@ impl SessionStorage {
         )
         .bind(kind)
         .fetch_all(pool)
+        .await?)
+    }
+
+    async fn has_event_kind(&self, session_id: &str, kind: &str) -> Result<bool> {
+        let pool = self.pool().await?;
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ? AND kind = ?)",
+        )
+        .bind(session_id)
+        .bind(kind)
+        .fetch_one(pool)
         .await?)
     }
 

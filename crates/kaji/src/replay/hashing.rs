@@ -15,8 +15,10 @@ struct NormalizedRequest<'a> {
 /// SHA-256 hex de la requête telle que le provider la reçoit, sous forme
 /// normalisée : tout ce qui varie d'un enregistrement à son rejeu sans changer
 /// ce que le modèle lit est écarté — `Message::id`, `Message::created`,
-/// `MessageMetadata`, le `_meta` de routage des `ToolRequest` et les drapeaux
-/// de `CallToolResult` que les providers ne renvoient pas tous.
+/// `MessageMetadata`, le `_meta` de routage des `ToolRequest`, les drapeaux
+/// de `CallToolResult` que les providers ne renvoient pas tous, et la
+/// provenance des blocs de raisonnement, que le rejeu d'un journal antérieur
+/// estampille sans que l'enregistrement l'ait vue.
 ///
 /// Clé de vérification du replay strict : l'écart entre le hash journalisé dans
 /// `llm_request` et celui de la requête reconstruite arrête le rejeu
@@ -65,6 +67,12 @@ fn normalized_messages(messages: &[Message]) -> Vec<(Role, Vec<MessageContent>)>
                     }) => {
                         result.is_error = None;
                         result.result_type = None;
+                    }
+                    MessageContent::Thinking(ref mut thinking) => {
+                        thinking.provider = None;
+                    }
+                    MessageContent::RedactedThinking(ref mut redacted) => {
+                        redacted.provider = None;
                     }
                     _ => {}
                 }

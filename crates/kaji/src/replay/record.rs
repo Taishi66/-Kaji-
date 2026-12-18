@@ -66,7 +66,7 @@ impl RecordSink {
         call_idx: u32,
         request_hash: &str,
         model: &str,
-        provider: &str,
+        reasoning: &crate::agents::reasoning_scope::ReasoningScope,
     ) {
         self.append(
             turn_seq,
@@ -76,7 +76,8 @@ impl RecordSink {
                 "call_idx": call_idx,
                 "request_hash": request_hash,
                 "model": model,
-                "provider": provider,
+                "provider": reasoning.provider,
+                "keeps_unattributed_reasoning": reasoning.keeps_unattributed,
             }),
         )
         .await;

@@ -94,6 +94,10 @@ pub struct EventCursor {
     /// Exact key, like `toolshim_messages`: a call without one ran the
     /// session's model.
     pub model_routes: HashMap<(i64, u32), crate::agents::cascade::RecordedRoute>,
+    /// The provider each call went to and whether it kept the signed
+    /// reasoning recorded without provenance, read off its `llm_request`.
+    /// Absent for a call logged without a provider.
+    pub reasoning_scopes: HashMap<(i64, u32), crate::agents::reasoning_scope::ReasoningScope>,
     pub clock_reads: HashMap<i64, Vec<String>>,
     pub condense_turns: HashSet<i64>,
     /// Le résumé que l'appel LLM de compaction a rendu. Cet appel passe par
@@ -250,6 +254,7 @@ impl EventCursor {
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::new(),
             model_routes: HashMap::new(),
+            reasoning_scopes: HashMap::new(),
             clock_reads: HashMap::new(),
             condense_turns: HashSet::new(),
             condense_summaries: HashMap::new(),
@@ -318,6 +323,18 @@ impl EventCursor {
                         continue;
                     };
                     hashes.insert(key, hash.to_string());
+                    if let Some(provider) = payload.get("provider").and_then(Value::as_str) {
+                        cursor.reasoning_scopes.insert(
+                            key,
+                            crate::agents::reasoning_scope::ReasoningScope {
+                                provider: provider.to_string(),
+                                keeps_unattributed: payload
+                                    .get("keeps_unattributed_reasoning")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                            },
+                        );
+                    }
                 }
                 "llm_response" => {
                     let Some(key) = call_key(event, &payload) else {

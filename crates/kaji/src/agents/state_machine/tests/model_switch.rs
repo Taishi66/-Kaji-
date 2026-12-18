@@ -19,7 +19,7 @@ use crate::agents::mcp_client::McpClientTrait;
 use crate::agents::{Agent, AgentConfig, AgentEvent, ExtensionConfig, KajiPlatform, SessionConfig};
 use crate::config::permission::PermissionManager;
 use crate::config::KajiMode;
-use crate::conversation::message::Message;
+use crate::conversation::message::{Message, MessageContent};
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{stream_from_single_message, MessageStream, Provider};
@@ -61,6 +61,7 @@ struct SwitchProvider {
     total_tokens: i32,
     requests: Mutex<Vec<Request>>,
     violations: Mutex<Vec<String>>,
+    signatures: Mutex<Vec<String>>,
 }
 
 impl SwitchProvider {
@@ -88,6 +89,7 @@ impl SwitchProvider {
             total_tokens,
             requests: Mutex::new(Vec::new()),
             violations: Mutex::new(Vec::new()),
+            signatures: Mutex::new(Vec::new()),
         })
     }
 
@@ -117,6 +119,11 @@ impl SwitchProvider {
     fn violations(&self) -> Vec<String> {
         self.violations.lock().unwrap().clone()
     }
+
+    /// The signed reasoning this provider was sent, in every request.
+    fn signatures(&self) -> Vec<String> {
+        self.signatures.lock().unwrap().clone()
+    }
 }
 
 #[async_trait::async_trait]
@@ -142,6 +149,18 @@ impl Provider for SwitchProvider {
                 usage,
             ));
         }
+        self.signatures.lock().unwrap().extend(
+            messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|content| match content {
+                    MessageContent::Thinking(thinking) if !thinking.signature.is_empty() => {
+                        Some(thinking.signature.clone())
+                    }
+                    MessageContent::RedactedThinking(redacted) => Some(redacted.data.clone()),
+                    _ => None,
+                }),
+        );
         let compaction = system_prompt.contains(COMPACTION_MARKER);
         self.requests.lock().unwrap().push(Request {
             model: model_config.model_name.clone(),
@@ -440,10 +459,9 @@ async fn anthropic_history_reaches_an_openai_model_after_resume_in_both_engines(
 }
 
 /// A Gemini thought signature rides on the thinking block exactly as an
-/// Anthropic signature does, and nothing records which provider issued it:
-/// after a switch it is sent to Anthropic, which cannot verify it.
+/// Anthropic signature does: the block records the provider that streamed it,
+/// and after a switch it stays out of the requests to Anthropic.
 #[tokio::test]
-#[ignore = "design: thinking blocks carry no provenance; a foreign signature reaches Anthropic"]
 async fn a_foreign_thinking_signature_never_reaches_anthropic_in_both_engines() -> Result<()> {
     for state_machine in [None, Some("1")] {
         let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
@@ -477,6 +495,68 @@ async fn a_foreign_thinking_signature_never_reaches_anthropic_in_both_engines() 
         turn(&session, "and now?").await?;
 
         assert_eq!(second.violations(), Vec::<String>::new(), "{engine}");
+    }
+    Ok(())
+}
+
+/// A session recorded before reasoning kept its provider: its signed blocks
+/// still go to the provider the session always had, and stay out of the
+/// requests once the session moves to another provider, even one speaking
+/// the same wire.
+#[tokio::test]
+async fn unattributed_signed_reasoning_stays_home_after_a_switch_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let engine = format!("engine={state_machine:?}");
+        let home = SwitchProvider::new(
+            "scripted-anthropic",
+            Some(Wire::Anthropic),
+            [],
+            text("answered at home"),
+        );
+        let other = SwitchProvider::new(
+            "scripted-anthropic-elsewhere",
+            Some(Wire::Anthropic),
+            [],
+            text("answered elsewhere"),
+        );
+        let session = new_session(KajiMode::Auto, home.clone(), "home-model").await?;
+        let manager = &session.agent.config.session_manager;
+        manager
+            .add_message(&session.session_id, &Message::user().with_text("earlier"))
+            .await?;
+        manager
+            .add_message(
+                &session.session_id,
+                &Message::assistant()
+                    .with_thinking("old reasoning", ANTHROPIC_SIGNATURE)
+                    .with_redacted_thinking("old-redacted")
+                    .with_text("earlier answer"),
+            )
+            .await?;
+
+        turn(&session, "still here?").await?;
+        assert_eq!(
+            home.signatures(),
+            vec![ANTHROPIC_SIGNATURE, "old-redacted"],
+            "{engine}"
+        );
+        assert!(!session.agent.provider_switched(&session.session_id).await);
+
+        session
+            .agent
+            .update_provider(
+                other.clone(),
+                ModelConfig::new("elsewhere-model"),
+                &session.session_id,
+            )
+            .await?;
+        let shown = turn(&session, "and now?").await?;
+
+        assert!(session.agent.provider_switched(&session.session_id).await);
+        assert_eq!(other.signatures(), Vec::<String>::new(), "{engine}");
+        assert_eq!(other.violations(), Vec::<String>::new(), "{engine}");
+        assert!(shown.contains("answered elsewhere"), "{engine}: {shown}");
     }
     Ok(())
 }

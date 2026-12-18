@@ -12,6 +12,7 @@ use super::super::agents::Agent;
 use super::gen_ai_telemetry;
 #[cfg(feature = "code-mode")]
 use crate::agents::platform_extensions::code_execution;
+use crate::agents::reasoning_scope::ReasoningScope;
 use crate::config::{Config, KajiMode};
 use crate::conversation::message::{
     Message, MessageContent, MessageUsage, SystemNotificationType, ToolRequest,
@@ -441,6 +442,22 @@ fn maybe_shorten_tool_descriptions(mut tools: Vec<Tool>) -> Vec<Tool> {
     tools
 }
 
+/// The messages of one call as its provider receives them: the signed
+/// reasoning that provider cannot verify left out, then
+/// [`provider_view_messages`], then the toolshim's text form of tool exchanges.
+pub(crate) fn outbound_messages(
+    messages: &[Message],
+    reasoning: &ReasoningScope,
+    toolshim: bool,
+) -> (Conversation, crate::context_mgmt::condense::CondenseStats) {
+    let (view, stats) = provider_view_messages(&reasoning.retain(messages));
+    if toolshim {
+        (convert_tool_messages_to_text(view.messages()), stats)
+    } else {
+        (view, stats)
+    }
+}
+
 /// The conversation exactly as it leaves for the provider: agent-visible
 /// projection, conversation repair, condensed tool-results, then
 /// consecutive-message merging. Shared by the send path below and
@@ -612,6 +629,7 @@ pub(crate) async fn stream_response_from_provider(
         call_ctx,
         agent_loop,
         None,
+        true,
     )
     .await
 }
@@ -631,7 +649,8 @@ pub(crate) async fn stream_response_from_provider(
         replay,
         call_ctx,
         agent_loop,
-        route
+        route,
+        keeps_unattributed_reasoning
     ),
     fields(
         session.id = %session_id,
@@ -667,15 +686,22 @@ pub(crate) async fn stream_routed_response(
     call_ctx: Option<(i64, u32)>,
     agent_loop: crate::telemetry_metrics::AgentLoop,
     route: Option<&crate::agents::cascade::RoutedCall>,
+    keeps_unattributed_reasoning: bool,
 ) -> Result<MessageStream, ProviderError> {
     let config = model_config.clone();
+    let reasoning = replay
+        .and_then(ReplaySource::reasoning_scope)
+        .unwrap_or_else(|| ReasoningScope {
+            provider: provider.get_name().to_string(),
+            keeps_unattributed: keeps_unattributed_reasoning,
+        });
 
     if let Some(route) = route {
         let span = tracing::Span::current();
         span.record("kaji.cascade.tier", route.tier.word());
         span.record("kaji.cascade.reason", route.reason.as_str());
     }
-    let (filtered_messages, stats) = provider_view_messages(messages);
+    let (messages_for_provider, stats) = outbound_messages(messages, &reasoning, config.toolshim);
     if stats.results_touched > 0 {
         tracing::debug!(
             results = stats.results_touched,
@@ -687,12 +713,6 @@ pub(crate) async fn stream_routed_response(
         crate::context_mgmt::condense::record_totals(&stats);
     }
 
-    // Convert tool messages to text if toolshim is enabled
-    let messages_for_provider = if config.toolshim {
-        convert_tool_messages_to_text(filtered_messages.messages())
-    } else {
-        filtered_messages
-    };
     let span = tracing::Span::current();
     let capture_message_content = gen_ai_telemetry::capture_message_content();
     if capture_message_content {
@@ -737,7 +757,7 @@ pub(crate) async fn stream_routed_response(
                 call_idx,
                 &request_hash,
                 &model_config.model_name,
-                provider.get_name(),
+                &reasoning,
             )
             .await;
     }
@@ -789,7 +809,7 @@ pub(crate) async fn stream_routed_response(
             let mut first_content_at: Option<std::time::Instant> = None;
 
             while let Some(result) = stream.next().await {
-                let (msg_opt, usage_opt) = match result {
+                let (mut msg_opt, usage_opt) = match result {
                     Ok(chunk) => chunk,
                     Err(error) => {
                         record_llm_failure(&record, call_ctx, &error).await;
@@ -800,6 +820,9 @@ pub(crate) async fn stream_routed_response(
                         Err(error)?
                     }
                 };
+                if let Some(msg) = msg_opt.as_mut() {
+                    reasoning.stamp(msg);
+                }
                 if record.is_some() {
                     chunks.push(json!([&msg_opt, &usage_opt]));
                 }
@@ -857,7 +880,8 @@ pub(crate) async fn stream_routed_response(
                         processed
                     }
                 };
-                let processed = named_by(processed, &idgen);
+                let mut processed = named_by(processed, &idgen);
+                reasoning.stamp(&mut processed);
                 if capture_message_content {
                     let output_messages = gen_ai_telemetry::output_message_json(&processed);
                     span.record("gen_ai.output.messages", output_messages.as_str());
@@ -873,7 +897,7 @@ pub(crate) async fn stream_routed_response(
             let mut active_mergeable_assistant_id: Option<String> = None;
             let mut output_message: Option<Message> = None;
             while let Some(result) = stream.next().await {
-                let (message, mut usage) = match result {
+                let (mut message, mut usage) = match result {
                     Ok(chunk) => chunk,
                     Err(error) => {
                         record_llm_failure(&record, call_ctx, &error).await;
@@ -884,6 +908,9 @@ pub(crate) async fn stream_routed_response(
                         Err(error)?
                     }
                 };
+                if let Some(message) = message.as_mut() {
+                    reasoning.stamp(message);
+                }
                 if record.is_some() {
                     chunks.push(json!([&message, &usage]));
                 }
@@ -1350,6 +1377,7 @@ mod tests {
             tool_manifests: HashMap::new(),
             toolshim_messages: HashMap::from([((1, 0), Message::assistant().with_text(JOURNALED))]),
             model_routes: Default::default(),
+            reasoning_scopes: Default::default(),
             clock_reads: HashMap::new(),
             condense_turns: HashSet::new(),
             condense_summaries: HashMap::new(),

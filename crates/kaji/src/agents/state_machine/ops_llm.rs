@@ -156,6 +156,7 @@ pub struct InferenceRunner<'a> {
     cascade_switch: crate::agents::cascade::SessionSwitch,
     /// Resolved at the reply's first call, as the legacy loop does.
     cascade_policy: tokio::sync::OnceCell<Option<crate::agents::cascade::CascadePolicy>>,
+    keeps_unattributed_reasoning: bool,
 }
 
 /// The agent-visible conversation as the provider sees it: tool requests left
@@ -223,7 +224,15 @@ impl<'a> InferenceRunner<'a> {
             model_lock: crate::config::ModelLock::of(crate::config::Config::global()),
             cascade_switch: Default::default(),
             cascade_policy: Default::default(),
+            keeps_unattributed_reasoning: true,
         }
+    }
+
+    /// Whether signed reasoning recorded without provenance may go out:
+    /// only while the session never moved to another provider.
+    pub fn with_unattributed_reasoning(mut self, keeps: bool) -> Self {
+        self.keeps_unattributed_reasoning = keeps;
+        self
     }
 
     pub fn with_cascade_switch(mut self, switch: crate::agents::cascade::SessionSwitch) -> Self {
@@ -717,6 +726,7 @@ impl Inference for InferenceRunner<'_> {
                 call_ctx,
                 crate::telemetry_metrics::AgentLoop::StateMachine,
                 routed.as_ref(),
+                self.keeps_unattributed_reasoning,
             )
             .await;
 
