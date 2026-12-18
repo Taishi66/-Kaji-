@@ -1048,6 +1048,10 @@ fn editor_mode_arg(arg: &str) -> Option<&str> {
     head.eq_ignore_ascii_case("mode").then(|| rest.trim())
 }
 
+/// Past this many lines a paste is folded into a `[pasted N lines #k]`
+/// marker in the composer; the whole text is sent on Enter.
+const PASTE_FOLD_LINES: usize = 10;
+
 /// A pasted block lands on one line: the composer and the finder query are
 /// both single-line, and dropping the newlines outright would glue the last
 /// word of one line onto the first of the next.
@@ -1155,6 +1159,8 @@ pub struct App {
     /// KAJI_CASCADE is set or /cascade was used.
     pub cascade: Option<&'static str>,
     pub input: String,
+    /// Long pastes folded in the composer: the marker shown, the text sent.
+    pastes: Vec<(String, String)>,
     /// Position du caret dans `input`, en chars depuis le début. Tout chemin
     /// qui touche `input` la repositionne explicitement — un caret laissé
     /// derrière insérerait au milieu du prompt suivant. Écrire `input`
@@ -1464,6 +1470,7 @@ impl App {
             turn_model: None,
             cascade: None,
             input: String::new(),
+            pastes: Vec::new(),
             input_cursor: 0,
             arg_completion: None,
             chat: Vec::new(),
@@ -3659,6 +3666,17 @@ impl App {
     /// so it expands like a typed mention; anything else lands verbatim. The
     /// composer is single-line, so newlines collapse into spaces.
     fn insert_pasted(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = normalized.trim_end_matches('\n').lines().count();
+        if lines > PASTE_FOLD_LINES {
+            self.exit_history_navigation();
+            self.reset_palette_selection();
+            let marker = format!("[pasted {lines} lines #{}]", self.pastes.len() + 1);
+            self.input_insert(&marker);
+            self.pastes.push((marker, normalized));
+            self.reset_mention_state();
+            return;
+        }
         let flattened = flatten_newlines(text);
         if flattened.is_empty() {
             return;
@@ -3767,6 +3785,15 @@ impl App {
     fn take_input(&mut self) -> String {
         self.input_cursor = 0;
         std::mem::take(&mut self.input)
+    }
+
+    /// The text a line sends: each folded paste marker back to its text.
+    fn unfold_pastes(&self, line: &str) -> String {
+        self.pastes
+            .iter()
+            .fold(line.to_string(), |text, (marker, content)| {
+                text.replacen(marker.as_str(), content, 1)
+            })
     }
 
     /// Décalage en octets du caret — `String::insert_str`/`remove` les
@@ -4960,9 +4987,7 @@ impl App {
                     && slash_line::command_word(self.input.trim()).is_none() =>
             {
                 let typed = self.input.trim();
-                let text = slash_line::escaped_message(typed)
-                    .unwrap_or(typed)
-                    .to_string();
+                let text = self.unfold_pastes(slash_line::escaped_message(typed).unwrap_or(typed));
                 self.clear_input();
                 self.reset_mention_state();
                 if text.is_empty() {
@@ -5011,7 +5036,7 @@ impl App {
                 } else {
                     self.push_history(&text);
                     if let Some(message) = slash_line::escaped_message(&text) {
-                        return Action::Submit(message.to_string());
+                        return Action::Submit(self.unfold_pastes(message));
                     }
                     if let Some(arg) = restore_command_arg(&text) {
                         if arg.is_empty() {
@@ -5082,7 +5107,7 @@ impl App {
                     if let Some(cmd) = find_command(&text) {
                         cmd.run(self)
                     } else {
-                        Action::Submit(text)
+                        Action::Submit(self.unfold_pastes(&text))
                     }
                 }
             }
@@ -8496,6 +8521,44 @@ mod tests {
         assert_eq!(app.on_event(&key(KeyCode::Tab)), Action::None);
         assert_eq!(app.input, "/spec");
         assert_eq!(app.driver, PassDriver::Idle, "rien n'a été exécuté");
+    }
+
+    fn forty_lines() -> String {
+        (1..=40).map(|n| format!("line {n}\n")).collect()
+    }
+
+    #[test]
+    fn a_long_paste_is_folded_and_sent_whole_only_on_enter() {
+        let mut app = App::new(None);
+        assert_eq!(app.on_event(&Event::Paste(forty_lines())), Action::None);
+        assert_eq!(app.input, "[pasted 40 lines #1]");
+        assert!(app.chat.is_empty(), "nothing is sent before Enter");
+        type_text(&mut app, " explain");
+        let Action::Submit(sent) = app.on_event(&key(KeyCode::Enter)) else {
+            panic!("Enter sends the message");
+        };
+        assert_eq!(sent, format!("{} explain", forty_lines()));
+        assert!(
+            sent.starts_with("line 1\nline 2\n"),
+            "the lines keep their breaks"
+        );
+    }
+
+    #[test]
+    fn a_long_paste_during_a_turn_is_queued_whole() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        app.on_event(&Event::Paste(forty_lines()));
+        assert_eq!(app.steer_len(), 0, "nothing is queued before Enter");
+        app.on_event(&key(KeyCode::Enter));
+        assert_eq!(app.next_steer(), Some(forty_lines()));
+    }
+
+    #[test]
+    fn a_short_paste_stays_inline() {
+        let mut app = App::new(None);
+        app.on_event(&Event::Paste("one\ntwo\nthree".to_string()));
+        assert_eq!(app.input, "one two three");
     }
 
     #[test]
