@@ -566,6 +566,12 @@ impl SessionManager {
         self.storage.delete_session(id).await
     }
 
+    /// Deletes a session nobody used: no message the user sees and no model
+    /// call. Returns whether it was deleted.
+    pub async fn delete_if_unused(&self, id: &str) -> Result<bool> {
+        self.storage.delete_if_unused(id).await
+    }
+
     pub async fn get_insights(&self) -> Result<SessionInsights> {
         self.storage
             .get_insights(&[SessionType::User, SessionType::Scheduled])
@@ -2509,6 +2515,45 @@ impl SessionStorage {
             .await
     }
 
+    async fn delete_if_unused(&self, session_id: &str) -> Result<bool> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let used = sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.session_id = ? AND {}) \
+             OR EXISTS(SELECT 1 FROM usage_ledger WHERE session_id = ?)",
+            user_visible_message_sql("m.metadata_json")
+        ))
+        .bind(session_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if used {
+            return Ok(false);
+        }
+        let deleted = Self::delete_session_rows(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    async fn delete_session_rows(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        session_id: &str,
+    ) -> Result<bool> {
+        sqlx::query("DELETE FROM messages WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM usage_ledger WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
     async fn delete_session(&self, session_id: &str) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2523,21 +2568,7 @@ impl SessionStorage {
             return Err(anyhow::anyhow!("Session not found"));
         }
 
-        sqlx::query("DELETE FROM messages WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query("DELETE FROM usage_ledger WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query("DELETE FROM sessions WHERE id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
+        Self::delete_session_rows(&mut tx, session_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6326,6 +6357,40 @@ mod tests {
             it.event_count, 3,
             "1 turn_start + 2 message, aucun turn_end"
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_session_without_conversation_or_model_call_is_deleted_as_unused() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+
+        let empty = new_session(&sm).await;
+        sm.append_event(&empty, 1, "turn_start", r#"{"query_preview":"q"}"#)
+            .await
+            .unwrap();
+        sm.add_message(
+            &empty,
+            &Message::user()
+                .with_text("<turn-context>frozen</turn-context>")
+                .with_visibility(false, true),
+        )
+        .await
+        .unwrap();
+        assert!(sm.delete_if_unused(&empty).await.unwrap());
+        assert!(sm.get_session(&empty, false).await.is_err());
+        assert!(!sm.delete_if_unused(&empty).await.unwrap());
+
+        let talked = new_session(&sm).await;
+        add_user_message(&sm, &talked).await;
+        assert!(!sm.delete_if_unused(&talked).await.unwrap());
+        assert!(sm.get_session(&talked, false).await.is_ok());
+
+        let billed = new_session(&sm).await;
+        seed_ledger(&sm, &billed, &message_usage(10, 5, 0.01, false))
+            .await
+            .unwrap();
+        assert!(!sm.delete_if_unused(&billed).await.unwrap());
+        assert!(sm.get_session(&billed, false).await.is_ok());
     }
 
     #[tokio::test]

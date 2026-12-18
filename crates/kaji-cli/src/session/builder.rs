@@ -13,7 +13,6 @@ use kaji::session::session_manager::SessionType;
 use kaji::session::EnabledExtensionsState;
 use rustyline::EditMode;
 use std::collections::BTreeSet;
-use std::process;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -258,7 +257,7 @@ fn resolve_provider_and_model(
         .or_else(|| config.get_kaji_provider().ok())
         .unwrap_or_else(|| {
             output::render_error("No provider configured. Run 'kaji configure' first.");
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
 
     let model_name = session_config
@@ -269,7 +268,7 @@ fn resolve_provider_and_model(
         .or_else(|| config.get_kaji_model().ok())
         .unwrap_or_else(|| {
             output::render_error("No model configured. Run 'kaji configure' first.");
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
 
     let resumed_saved_model = session_config.resume
@@ -288,7 +287,7 @@ fn resolve_provider_and_model(
             kaji::model_config::model_config_from_user_config(&provider_name, &model_name)
                 .unwrap_or_else(|e| {
                     output::render_error(&format!("Failed to create model configuration: {}", e));
-                    process::exit(1);
+                    super::fresh::exit_startup(1);
                 });
         if let Some(temp) = recipe_settings.and_then(|s| s.temperature) {
             config = config.with_temperature(Some(temp));
@@ -300,7 +299,7 @@ fn resolve_provider_and_model(
         kaji::model_config::locked_session_choice(lock, &provider_name, &model_config)
             .unwrap_or_else(|e| {
                 output::render_error(&format!("Failed to create model configuration: {}", e));
-                process::exit(1);
+                super::fresh::exit_startup(1);
             });
     let Some((locked_provider, locked_model_config)) = locked_choice else {
         return Ok(ResolvedProviderConfig {
@@ -363,7 +362,7 @@ async fn resolve_session_id(
     if session_config.no_session {
         let working_dir = std::env::current_dir().unwrap_or_else(|e| {
             output::render_error(&format!("Could not get working directory: {}", e));
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
         let session = session_manager
             .create_session(
@@ -375,7 +374,7 @@ async fn resolve_session_id(
             .await
             .unwrap_or_else(|e| {
                 output::render_error(&format!("Could not create session: {}", e));
-                process::exit(1);
+                super::fresh::exit_startup(1);
             });
         session.id
     } else if session_config.resume {
@@ -387,7 +386,7 @@ async fn resolve_session_id(
                         "Cannot resume session {} - no such session exists",
                         style(session_id).cyan()
                     ));
-                    process::exit(1);
+                    super::fresh::exit_startup(1);
                 }
             }
         } else {
@@ -398,7 +397,7 @@ async fn resolve_session_id(
                 Ok(sessions) if !sessions.is_empty() => sessions[0].id.clone(),
                 _ => {
                     output::render_error("Cannot resume - no previous sessions found");
-                    process::exit(1);
+                    super::fresh::exit_startup(1);
                 }
             }
         }
@@ -415,12 +414,12 @@ async fn handle_resumed_session_workdir(agent: &Agent, session_id: &str, interac
         .await
         .unwrap_or_else(|e| {
             output::render_error(&format!("Failed to read session metadata: {}", e));
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
 
     let current_workdir = std::env::current_dir().unwrap_or_else(|e| {
         output::render_error(&format!("Failed to get current working directory: {}", e));
-        process::exit(1);
+        super::fresh::exit_startup(1);
     });
     if current_workdir == session.working_dir {
         return;
@@ -439,7 +438,7 @@ async fn handle_resumed_session_workdir(agent: &Agent, session_id: &str, interac
         .interact()
         .unwrap_or_else(|e| {
             output::render_error(&format!("Failed to get user input: {}", e));
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
 
         if change_workdir {
@@ -548,7 +547,7 @@ async fn configure_session_prompts(
                 "Failed to read system prompt file '{}': {}",
                 path, e
             ));
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
         session.agent.override_system_prompt(override_prompt).await;
     }
@@ -596,7 +595,7 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     )
     .unwrap_or_else(|locked| {
         output::render_error(&locked.to_string());
-        process::exit(1);
+        super::fresh::exit_startup(1);
     });
     if let Some(notice) = &resolved.notice {
         eprintln!("{}", style(format!("warning: {notice}")).yellow());
@@ -620,7 +619,7 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
             Ok(exts) => exts,
             Err(e) => {
                 output::render_error(&format!("Failed to collect extensions: {}", e));
-                process::exit(1);
+                super::fresh::exit_startup(1);
             }
         };
 
@@ -639,11 +638,11 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
             {
                 let fallback_provider = config.get_kaji_provider().unwrap_or_else(|_| {
                     output::render_error("No provider configured. Run 'kaji configure' first.");
-                    process::exit(1);
+                    super::fresh::exit_startup(1);
                 });
                 let fallback_model = config.get_kaji_model().unwrap_or_else(|_| {
                     output::render_error("No model configured. Run 'kaji configure' first.");
-                    process::exit(1);
+                    super::fresh::exit_startup(1);
                 });
                 eprintln!(
                     "{}",
@@ -661,7 +660,7 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
                                 "Failed to create model configuration: {}",
                                 e
                             ));
-                            process::exit(1);
+                            super::fresh::exit_startup(1);
                         });
                 match create(&fallback_provider, extensions_for_provider.clone()).await {
                     Ok(provider) => (
@@ -672,13 +671,13 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
                     ),
                     Err(e2) => {
                         output::render_error(&provider_setup_error(&e2));
-                        process::exit(1);
+                        super::fresh::exit_startup(1);
                     }
                 }
             }
             Err(e) => {
                 output::render_error(&provider_setup_error(&e));
-                process::exit(1);
+                super::fresh::exit_startup(1);
             }
         };
     tracing::info!("🤖 Using model: {}", effective_model_name);
@@ -688,7 +687,7 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
         .await
         .unwrap_or_else(|e| {
             output::render_error(&format!("Failed to initialize agent: {}", e));
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
 
     agent
@@ -696,7 +695,7 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
         .await
         .unwrap_or_else(|e| {
             output::render_error(&format!("Failed to set session mode: {}", e));
-            process::exit(1);
+            super::fresh::exit_startup(1);
         });
 
     if let Some(recipe) = session_config.recipe.clone() {

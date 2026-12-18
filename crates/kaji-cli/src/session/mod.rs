@@ -2,6 +2,7 @@ mod builder;
 mod completion;
 pub mod editor;
 mod elicitation;
+pub(crate) mod fresh;
 mod input;
 mod output;
 mod paste;

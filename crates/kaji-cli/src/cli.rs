@@ -485,6 +485,7 @@ pub(crate) async fn get_or_create_session_id(
                     kaji_mode,
                 )
                 .await?;
+            crate::session::fresh::remember(&session.id);
             return Ok(Some(session.id));
         };
 
@@ -502,6 +503,7 @@ pub(crate) async fn get_or_create_session_id(
                 kaji_mode,
             )
             .await?;
+        crate::session::fresh::remember(&session.id);
 
         if has_user_provided_name {
             session_manager
@@ -1978,6 +1980,7 @@ async fn handle_interactive_session(
 
     let result = session.interactive(None).await;
     log_session_completion(&session, session_start, session_type, result.is_ok()).await;
+    crate::session::fresh::discard_if_unused().await;
     result
 }
 
@@ -2189,7 +2192,7 @@ async fn handle_run_command(
         eprintln!("{}", console::style(format!("kaji: {notice}")).yellow());
     }
 
-    if run_behavior.interactive {
+    let result = if run_behavior.interactive {
         session.interactive(input_config.contents).await
     } else if let Some(contents) = input_config.contents {
         let session_start = std::time::Instant::now();
@@ -2209,7 +2212,9 @@ async fn handle_run_command(
         Err(anyhow::anyhow!(
             "no text provided for prompt in headless mode"
         ))
-    }
+    };
+    crate::session::fresh::discard_if_unused().await;
+    result
 }
 
 async fn handle_gateway_command(command: GatewayCommand) -> Result<()> {
@@ -2525,7 +2530,9 @@ async fn handle_default_session() -> Result<()> {
         stats: false,
     })
     .await;
-    session.interactive(None).await
+    let result = session.interactive(None).await;
+    crate::session::fresh::discard_if_unused().await;
+    result
 }
 
 pub async fn cli() -> anyhow::Result<()> {

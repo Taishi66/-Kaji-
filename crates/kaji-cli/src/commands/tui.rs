@@ -27,5 +27,7 @@ pub async fn handle_tui(
     // `Agent::wire_checkpoint_store`'s doc comment for why other
     // `build_session` callers (kaji run, doctor, review, ...) skip it.
     agent.wire_checkpoint_store(&session_id).await;
-    crate::tui::run(agent, session_id, conversation, spec, resume).await
+    let result = crate::tui::run(agent, session_id, conversation, spec, resume).await;
+    crate::session::fresh::discard_if_unused().await;
+    result
 }
