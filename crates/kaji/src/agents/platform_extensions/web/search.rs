@@ -55,7 +55,7 @@ fn client() -> reqwest::Client {
         once_cell::sync::Lazy::new(|| search_client(reqwest::Client::builder().no_proxy()));
     static PROXIED: once_cell::sync::Lazy<reqwest::Client> =
         once_cell::sync::Lazy::new(|| search_client(reqwest::Client::builder()));
-    match ProxyMode::from_settings() {
+    match ProxyMode::current() {
         ProxyMode::Off => DIRECT.clone(),
         ProxyMode::Env => PROXIED.clone(),
     }

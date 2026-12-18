@@ -86,4 +86,7 @@ pub enum WebError {
 
     #[error("web_fetch: {0}")]
     Transport(String),
+
+    #[error("KAJI_WEB_PROXY is set to '{0}' — accepted values: off, env (web requests refused until it is corrected)")]
+    InvalidProxySetting(String),
 }

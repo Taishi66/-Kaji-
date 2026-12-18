@@ -266,7 +266,7 @@ impl ProxyMode {
     /// d'environnement, sinon la valeur par défaut de l'équipe. Jamais le
     /// fichier de configuration de l'utilisateur : comme `KAJI_WEB_ALLOW_HOSTS`,
     /// ce réglage affaiblit la garde, et un agent outillé peut écrire ce fichier.
-    pub fn from_settings() -> Self {
+    pub fn from_settings() -> Result<Self, WebError> {
         let config = crate::config::Config::global();
         let team_value = config
             .team()
@@ -279,20 +279,93 @@ impl ProxyMode {
         )
     }
 
-    /// Une valeur illisible laisse la connexion directe : elle n'ouvre rien.
-    pub fn resolve(locked: Option<String>, env: Option<String>, team: Option<String>) -> Self {
+    /// Le réglage courant ; une valeur illisible laisse la connexion directe.
+    /// Les outils la refusent avant toute requête (`from_settings`), ce repli
+    /// ne sert qu'aux chemins qui n'ont pas d'erreur à rendre.
+    pub fn current() -> Self {
+        Self::from_settings().unwrap_or_default()
+    }
+
+    pub fn resolve(
+        locked: Option<String>,
+        env: Option<String>,
+        team: Option<String>,
+    ) -> Result<Self, WebError> {
         match locked.or(env).or(team).as_deref().map(str::trim) {
-            None | Some("") | Some("off") => Self::Off,
-            Some("env") => Self::Env,
-            Some(other) => {
-                tracing::warn!(
-                    "{PROXY_ENV}: unknown value '{other}' — accepted values: off, env; \
-                     web requests stay direct"
-                );
-                Self::Off
-            }
+            None | Some("") | Some("off") => Ok(Self::Off),
+            Some("env") => Ok(Self::Env),
+            Some(other) => Err(WebError::InvalidProxySetting(other.to_string())),
         }
     }
+}
+
+/// Le proxy système qu'emprunterait une requête vers `url` : `https_proxy`,
+/// `HTTPS_PROXY` (ou leurs pendants `http`), puis `all_proxy`, `ALL_PROXY`.
+/// `None` quand aucun n'est posé ou que `NO_PROXY` couvre l'hôte : le saut se
+/// fait alors en direct, résolu et épinglé par la garde comme en
+/// `ProxyMode::Off`. Kaji ne se connecte donc jamais en direct sans épinglage ;
+/// une entrée de `NO_PROXY` que ce lecteur ne reconnaîtrait pas envoie la
+/// requête au proxy, jamais en direct.
+pub fn system_proxy_for(url: &Url, target: &Target) -> Option<String> {
+    proxy_for(|name| std::env::var(name).ok(), url.scheme(), target)
+}
+
+fn proxy_for(
+    lookup: impl Fn(&str) -> Option<String>,
+    scheme: &str,
+    target: &Target,
+) -> Option<String> {
+    let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+    let (lower, upper) = match scheme {
+        "https" => ("https_proxy", "HTTPS_PROXY"),
+        _ => ("http_proxy", "HTTP_PROXY"),
+    };
+    let proxy = set(lower)
+        .or_else(|| set(upper))
+        .or_else(|| set("all_proxy"))
+        .or_else(|| set("ALL_PROXY"))?;
+    let bypass = set("no_proxy").or_else(|| set("NO_PROXY"));
+    if bypass.is_some_and(|list| no_proxy_covers(&list, target)) {
+        return None;
+    }
+    Some(proxy.trim().to_string())
+}
+
+fn no_proxy_covers(list: &str, target: &Target) -> bool {
+    let host = target
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    list.split(',').map(str::trim).any(|entry| {
+        if entry == "*" {
+            return true;
+        }
+        if let Some(ip) = target.literal_ip {
+            if let Some((net, prefix)) = entry.split_once('/') {
+                return match (net.parse::<IpAddr>(), prefix.parse::<u8>()) {
+                    (Ok(net), Ok(prefix)) if prefix <= if net.is_ipv4() { 32 } else { 128 } => {
+                        in_net(ip, net, prefix)
+                    }
+                    _ => false,
+                };
+            }
+            if let Ok(entry_ip) = entry
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+            {
+                return entry_ip == ip;
+            }
+        }
+        let domain = entry
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -342,7 +415,7 @@ impl FetchPolicy {
             Err(_) => Self::strict(),
         };
         Self {
-            proxy: ProxyMode::from_settings(),
+            proxy: ProxyMode::current(),
             ..policy
         }
     }
@@ -899,30 +972,122 @@ mod tests {
     fn the_proxy_mode_defaults_to_direct_and_reads_off_and_env() {
         let value = |text: &str| Some(text.to_string());
         assert_eq!(FetchPolicy::strict().proxy, ProxyMode::Off);
-        assert_eq!(ProxyMode::resolve(None, None, None), ProxyMode::Off);
-        assert_eq!(ProxyMode::resolve(None, value("env"), None), ProxyMode::Env);
-        assert_eq!(ProxyMode::resolve(None, None, value("env")), ProxyMode::Env);
         assert_eq!(
-            ProxyMode::resolve(None, value("off"), value("env")),
+            ProxyMode::resolve(None, None, None).unwrap(),
             ProxyMode::Off
         );
         assert_eq!(
-            ProxyMode::resolve(None, value("socks"), None),
+            ProxyMode::resolve(None, value("env"), None).unwrap(),
+            ProxyMode::Env
+        );
+        assert_eq!(
+            ProxyMode::resolve(None, None, value("env")).unwrap(),
+            ProxyMode::Env
+        );
+        assert_eq!(
+            ProxyMode::resolve(None, value("off"), value("env")).unwrap(),
             ProxyMode::Off
         );
+    }
+
+    #[test]
+    fn an_unknown_proxy_mode_is_refused_with_the_accepted_values() {
+        for text in ["on", "socks", "true", "ENV"] {
+            let error = ProxyMode::resolve(None, Some(text.to_string()), None).unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, WebError::InvalidProxySetting(_)));
+            assert!(message.contains(PROXY_ENV), "{message}");
+            assert!(message.contains(&format!("'{text}'")), "{message}");
+            assert!(message.contains("off, env"), "{message}");
+        }
     }
 
     #[test]
     fn a_locked_proxy_mode_wins_over_the_environment() {
         let value = |text: &str| Some(text.to_string());
         assert_eq!(
-            ProxyMode::resolve(value("off"), value("env"), None),
+            ProxyMode::resolve(value("off"), value("env"), None).unwrap(),
             ProxyMode::Off
         );
         assert_eq!(
-            ProxyMode::resolve(value("env"), value("off"), None),
+            ProxyMode::resolve(value("env"), value("off"), None).unwrap(),
             ProxyMode::Env
         );
+    }
+
+    fn proxy_with(vars: &[(&str, &str)], url: &str) -> Option<String> {
+        let url = Url::parse(url).unwrap();
+        let target = check_url(&url, &FetchPolicy::strict()).unwrap();
+        proxy_for(
+            |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            },
+            url.scheme(),
+            &target,
+        )
+    }
+
+    #[test]
+    fn without_a_proxy_variable_the_hop_stays_direct_and_pinned() {
+        assert_eq!(proxy_with(&[], "https://example.com/"), None);
+        assert_eq!(
+            proxy_with(&[("HTTPS_PROXY", " ")], "https://example.com/"),
+            None
+        );
+        assert_eq!(
+            proxy_with(
+                &[("HTTP_PROXY", "http://proxy.test:3128")],
+                "https://example.com/"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_proxy_follows_the_scheme_then_all_proxy() {
+        let vars = [
+            ("HTTPS_PROXY", "http://secure.test:3128"),
+            ("http_proxy", "http://plain.test:3128"),
+        ];
+        assert_eq!(
+            proxy_with(&vars, "https://example.com/").as_deref(),
+            Some("http://secure.test:3128")
+        );
+        assert_eq!(
+            proxy_with(&vars, "http://example.com/").as_deref(),
+            Some("http://plain.test:3128")
+        );
+        assert_eq!(
+            proxy_with(
+                &[("ALL_PROXY", "http://all.test:3128")],
+                "http://example.com/"
+            )
+            .as_deref(),
+            Some("http://all.test:3128")
+        );
+    }
+
+    #[test]
+    fn no_proxy_sends_the_hop_direct_through_the_pinned_path() {
+        let with = |no_proxy: &str, url: &str| {
+            proxy_with(
+                &[
+                    ("HTTPS_PROXY", "http://proxy.test:3128"),
+                    ("NO_PROXY", no_proxy),
+                ],
+                url,
+            )
+        };
+        assert_eq!(with("*", "https://example.com/"), None);
+        assert_eq!(with("example.com", "https://www.example.com/"), None);
+        assert_eq!(with(".example.com", "https://example.com/"), None);
+        assert_eq!(with("10.0.0.0/8", "https://10.1.2.3/"), None);
+        assert_eq!(with("::1", "https://[::1]/"), None);
+        assert!(with("example.com", "https://notexample.com/").is_some());
+        assert!(with("10.0.0.0/8", "https://11.1.2.3/").is_some());
+        assert!(with("10.0.0.0/40", "https://10.1.2.3/").is_some());
     }
 
     #[test]

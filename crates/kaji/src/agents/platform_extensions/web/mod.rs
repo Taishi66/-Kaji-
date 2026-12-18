@@ -151,6 +151,7 @@ impl WebClient {
 
     async fn handle_search(arguments: Option<JsonObject>) -> Result<String, WebError> {
         let params: WebSearchParams = parse(arguments)?;
+        guard::ProxyMode::from_settings()?;
         let count = clamp_count(params.count);
         let backend = backend_from_config()?;
         let results = backend.search(params.query.trim(), count).await?;
@@ -159,6 +160,7 @@ impl WebClient {
 
     async fn handle_fetch(arguments: Option<JsonObject>) -> Result<String, WebError> {
         let params: WebFetchParams = parse(arguments)?;
+        guard::ProxyMode::from_settings()?;
         run_fetch(
             params.url.trim(),
             params.mode.unwrap_or_default(),

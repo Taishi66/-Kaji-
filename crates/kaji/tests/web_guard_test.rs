@@ -338,6 +338,7 @@ fn through_proxy(policy: FetchPolicy) -> FetchPolicy {
 /// sans résolution reste refusé avant le moindre envoi.
 #[tokio::test]
 async fn through_the_proxy_internal_literals_and_localhost_are_refused_before_sending() {
+    let _env = proxy_environment(Some("http://127.0.0.1:9"));
     let policy = through_proxy(FetchPolicy::strict());
     for url in [
         "http://10.0.0.1/",
@@ -365,6 +366,53 @@ async fn through_the_proxy_internal_literals_and_localhost_are_refused_before_se
         refusal("http://example.com:6379/", &policy).await,
         WebError::BlockedPort(6379)
     ));
+}
+
+/// Proxy variables as the test sets them, whatever the machine running it has.
+fn proxy_environment(http_proxy: Option<&str>) -> env_lock::EnvGuard<'static> {
+    env_lock::lock_env([
+        ("HTTP_PROXY", http_proxy),
+        ("HTTPS_PROXY", None),
+        ("ALL_PROXY", None),
+        ("http_proxy", None),
+        ("https_proxy", None),
+        ("all_proxy", None),
+        ("NO_PROXY", None),
+        ("no_proxy", None),
+    ])
+}
+
+/// Le serveur du test sert de proxy HTTP : `example.invalid` ne se résout
+/// nulle part, la réponse ne peut venir que du proxy.
+#[tokio::test]
+async fn through_the_proxy_a_name_goes_to_the_proxy() {
+    let server = server().await;
+    let _env = proxy_environment(Some(&server.base));
+    let policy = through_proxy(FetchPolicy::strict());
+
+    let outcome = fetch_guarded("http://example.invalid/page", &policy)
+        .await
+        .expect("the proxy serves the page");
+
+    assert!(outcome.body.contains("Bonjour"));
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn through_the_proxy_each_redirect_is_checked_again() {
+    let server = server().await;
+    let _env = proxy_environment(Some(&server.base));
+    let policy = through_proxy(FetchPolicy::strict());
+
+    let error = refusal("http://example.invalid/to-private", &policy).await;
+
+    match error {
+        WebError::BlockedAddress { addr, .. } => {
+            assert_eq!(addr, "10.0.0.1".parse::<IpAddr>().unwrap());
+        }
+        other => panic!("the redirect towards a private address must be refused: {other}"),
+    }
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -99,14 +99,18 @@ async fn follow_redirects(
         }
 
         let target = guard::check_url(&current, policy)?;
-        let client = match policy.proxy {
-            ProxyMode::Off => {
+        let proxy = match policy.proxy {
+            ProxyMode::Off => None,
+            ProxyMode::Env => guard::system_proxy_for(&current, &target),
+        };
+        let client = match proxy {
+            None => {
                 let addrs = guard::resolve_target(&target, policy).await?;
                 build_client(&target, &addrs, policy)?
             }
-            ProxyMode::Env => {
+            Some(proxy) => {
                 guard::check_unresolved(&target, policy)?;
-                build_proxied_client(policy)?
+                build_proxied_client(&proxy, policy)?
             }
         };
 
@@ -209,11 +213,16 @@ fn build_client(
         .map_err(|error| WebError::Transport(error.to_string()))
 }
 
-/// Le client d'un saut en `ProxyMode::Env` : proxy système de reqwest
-/// (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`). Pas de `PinnedOnly` ici : le nom
-/// du proxy lui-même doit pouvoir se résoudre.
-fn build_proxied_client(policy: &FetchPolicy) -> Result<reqwest::Client, WebError> {
+/// Le client d'un saut en `ProxyMode::Env` quand un proxy s'applique : ce
+/// proxy-là, explicitement, pour que `NO_PROXY` ne soit lu qu'une fois, par
+/// [`guard::system_proxy_for`] — un saut qui ne passe pas par le proxy prend le
+/// chemin épinglé. Pas de `PinnedOnly` ici : le nom du proxy lui-même doit
+/// pouvoir se résoudre.
+fn build_proxied_client(proxy: &str, policy: &FetchPolicy) -> Result<reqwest::Client, WebError> {
+    let proxy = reqwest::Proxy::all(proxy)
+        .map_err(|error| WebError::Transport(format!("proxy {proxy} — {error}")))?;
     reqwest::Client::builder()
+        .proxy(proxy)
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(policy.timeout)
