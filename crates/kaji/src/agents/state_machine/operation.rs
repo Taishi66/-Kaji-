@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::state_machine::ops_retry::is_empty_response_retry;
 use crate::agents::AgentEvent;
 use crate::conversation::message::{Message, MessageContent, MessageErrorKind};
 use crate::conversation::{effective_role, Conversation, EffectiveRole};
@@ -49,14 +50,18 @@ pub fn last_effective_role(messages: &[Message]) -> Result<EffectiveRole> {
 pub fn assistant_turn_count(messages: &[Message]) -> u32 {
     let mut turns = 0;
     let mut in_assistant_block = false;
+    let mut retried = false;
     for message in messages.iter().rev() {
         if message.role == rmcp::model::Role::Assistant {
             if !in_assistant_block {
-                turns += 1;
+                if !retried {
+                    turns += 1;
+                }
                 in_assistant_block = true;
             }
         } else {
             in_assistant_block = false;
+            retried = is_empty_response_retry(message);
         }
     }
     turns

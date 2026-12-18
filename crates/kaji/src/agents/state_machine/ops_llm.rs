@@ -26,9 +26,21 @@ use kaji_providers::model::ModelConfig;
 use tokio::sync::Mutex;
 use tracing_futures::Instrument;
 
-const EMPTY_RESPONSE_MESSAGE: &str =
-    "The model returned an empty response. Please resend your message to continue.";
+const NAME: &str = "llm";
+const EMPTY_RESPONSE: &str = "empty_response";
 const CANCELLED_TOOL_RESPONSE: &str = "Tool call was cancelled before execution";
+
+/// Whether `message` stands in for a response that carried nothing. The
+/// stand-in is invisible to the agent and the user; it ends the turn like a
+/// reply would, so the operations that act on a finished turn (final-output
+/// nudge, steers, goal, recipe retry) decide what follows, as in the legacy
+/// loop, which drops the empty response and runs the same checks.
+pub(super) fn is_empty_response(message: &Message) -> bool {
+    message
+        .metadata
+        .operation_note(NAME, EMPTY_RESPONSE)
+        .is_some()
+}
 
 fn is_thinking(content: &MessageContent) -> bool {
     matches!(
@@ -279,7 +291,7 @@ impl<'a> InferenceRunner<'a> {
 #[async_trait]
 impl Operation for InferenceRunner<'_> {
     fn name(&self) -> &'static str {
-        "llm"
+        NAME
     }
 
     async fn cancel(
@@ -815,10 +827,10 @@ impl Inference for InferenceRunner<'_> {
                     })
                 });
             if empty_response {
-                let message = Message::assistant().with_text(EMPTY_RESPONSE_MESSAGE);
-                let message = emit.message(message).await;
-                usage_effects.push(message.into());
-                return yielded_with(usage_effects);
+                let mut marker = Message::assistant().with_visibility(false, false);
+                self.set_message_meta(&mut marker, EMPTY_RESPONSE, serde_json::json!(true));
+                usage_effects.push(marker.into());
+                return applied(usage_effects);
             }
 
             let has_recorded_usage = usage_effects

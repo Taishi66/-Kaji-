@@ -11,14 +11,30 @@ use crate::agents::state_machine::operation::{
     applied, ends_turn, messages_since_kickoff, not_applicable, yielded_with, Emitter, Operation,
     OperationResult, SlashCommand, StateEffect,
 };
+use crate::agents::state_machine::ops_llm::is_empty_response;
 use crate::agents::types::RetryConfig;
 use crate::conversation::message::{Message, MessageErrorKind, SystemNotificationType};
 use crate::conversation::Conversation;
 use crate::session::Session;
 use tokio::sync::Mutex;
 
+const NAME: &str = "retry";
 pub(super) const NUDGED: &str = "nudged";
 pub(super) const ATTEMPTS: &str = "attempts";
+const EMPTY_RESPONSE_RETRY: &str = "empty_response_retry";
+pub(super) const MAX_EMPTY_RESPONSE_RETRIES: usize = 3;
+pub(super) const EMPTY_RESPONSE_MESSAGE: &str =
+    "The model returned an empty response. Please resend your message to continue.";
+
+/// Whether `message` asks for an empty response to be sent again. It sits
+/// right after the empty response it retries, which then is no turn of its
+/// own: the legacy loop does not count a retry against the turn budget.
+pub(super) fn is_empty_response_retry(message: &Message) -> bool {
+    message
+        .metadata
+        .operation_note(NAME, EMPTY_RESPONSE_RETRY)
+        .is_some()
+}
 
 fn retry_error(error: &str) -> Message {
     Message::assistant().with_error(
@@ -75,6 +91,36 @@ impl<'a> RetryOperation<'a> {
             .any(|message| self.message_meta(message, NUDGED).is_some())
     }
 
+    /// Without a recipe retry, an empty response is sent again a bounded
+    /// number of times, then the turn ends on a visible message. Retries
+    /// since the last real response count, as the legacy loop resets its
+    /// counter on any response that carried something.
+    async fn retry_empty_response(
+        &self,
+        messages: &[Message],
+        emit: &Emitter,
+    ) -> Result<OperationResult> {
+        if !messages.last().is_some_and(is_empty_response) {
+            return not_applicable();
+        }
+        let retries = messages
+            .iter()
+            .rev()
+            .take_while(|message| {
+                message.role != rmcp::model::Role::Assistant || is_empty_response(message)
+            })
+            .filter(|message| is_empty_response_retry(message))
+            .count();
+        if retries < MAX_EMPTY_RESPONSE_RETRIES {
+            let mut retry = Message::user().with_visibility(false, false);
+            self.set_message_meta(&mut retry, EMPTY_RESPONSE_RETRY, serde_json::json!(true));
+            return applied([retry.into()]);
+        }
+        let message = Message::assistant().with_text(EMPTY_RESPONSE_MESSAGE);
+        let message = emit.message(message).await;
+        applied([message.into()])
+    }
+
     /// Attempts are counted on the kickoff message because a retry replaces the
     /// conversation with everything up to and including it — the only message
     /// that outlives the attempt it belongs to.
@@ -90,7 +136,7 @@ impl<'a> RetryOperation<'a> {
 #[async_trait]
 impl Operation for RetryOperation<'_> {
     fn name(&self) -> &'static str {
-        "retry"
+        NAME
     }
 
     async fn run_command(
@@ -231,7 +277,7 @@ impl Operation for RetryOperation<'_> {
         *self.grind.lock().await = None;
 
         let Some(retry_config) = Self::retry_config(session) else {
-            return not_applicable();
+            return self.retry_empty_response(messages, emit).await;
         };
 
         let retry_timeout = retry_config

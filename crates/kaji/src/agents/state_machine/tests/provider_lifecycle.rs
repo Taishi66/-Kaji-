@@ -4,6 +4,7 @@ use super::calculator_extension::{named_values, value, ADD, ADD_VALUES};
 use super::dummy_api::ProviderFeatures;
 use super::pipeline::MessageKind::{Agent, Error, Thinking, ToolCall, ToolResponse};
 use super::pipeline::{test_pipeline, test_pipeline_with};
+use crate::agents::state_machine::ops_retry::MAX_EMPTY_RESPONSE_RETRIES;
 use crate::agents::AgentEvent;
 use crate::conversation::fix_conversation;
 use crate::conversation::message::{Message, MessageContent, MessageErrorKind};
@@ -190,8 +191,14 @@ async fn provider_lifecycle() -> Result<()> {
     );
 
     api.on("return no choices").no_choices();
+    let calls_before = api.call_count();
     let result = pipeline.run(["return no choices"]).await?;
     result.assert_message(-1, Agent, "model returned an empty response");
+    assert_eq!(
+        api.call_count() - calls_before,
+        1 + MAX_EMPTY_RESPONSE_RETRIES,
+        "an empty response is retried before the turn gives up"
+    );
 
     api.on("after no choices")
         .reply("recovered from no choices");
@@ -199,8 +206,13 @@ async fn provider_lifecycle() -> Result<()> {
     result.assert_message(-1, Agent, "recovered from no choices");
 
     api.on("return an empty reply").reply("");
+    let calls_before = api.call_count();
     let result = pipeline.run(["return an empty reply"]).await?;
     result.assert_message(-1, Agent, "model returned an empty response");
+    assert_eq!(
+        api.call_count() - calls_before,
+        1 + MAX_EMPTY_RESPONSE_RETRIES
+    );
 
     api.on("after empty reply")
         .reply("recovered from empty reply");
