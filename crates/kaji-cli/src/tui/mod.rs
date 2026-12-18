@@ -4,6 +4,7 @@ pub mod argcomplete;
 mod attachments;
 mod chatcache;
 pub mod chrome;
+mod copy;
 pub mod diff;
 mod documents;
 pub mod editors;
@@ -1993,6 +1994,13 @@ async fn event_loop(
                         }
                     }
                     Action::Help => app.open_help(),
+                    Action::Copy(sequence) => {
+                        use std::io::Write;
+                        let mut out = stdout();
+                        if out.write_all(sequence.as_bytes()).and_then(|()| out.flush()).is_err() {
+                            app.push_system("the copy could not be sent to the terminal");
+                        }
+                    }
                     Action::Theme(name) => {
                         if let Err(e) = Config::global().set_param("KAJI_THEME", &name) {
                             app.push_system(&format!("theme applied but not saved: {e}"));

@@ -175,6 +175,7 @@ fn selection_rows(mouse_enabled: bool) -> Vec<(String, String)> {
                 "either",
                 "start kaji with KAJI_MOUSE=0 to select with the plain mouse",
             ),
+            ("/copy", "copies the last reply without the mouse"),
         ]
     } else {
         vec![
@@ -186,6 +187,7 @@ fn selection_rows(mouse_enabled: bool) -> Vec<(String, String)> {
                 "copy",
                 "Ctrl+Shift+C in most Linux terminals, Cmd+C on macOS",
             ),
+            ("/copy", "copies the last reply without the mouse"),
         ]
     };
     rows.into_iter()
@@ -544,6 +546,7 @@ mod tests {
             "show active agents (/forge)",
             "/forge",
             "→ forge",
+            "copies the last reply without the mouse",
         ] {
             assert!(text.contains(needle), "{needle} missing:\n{text}");
         }

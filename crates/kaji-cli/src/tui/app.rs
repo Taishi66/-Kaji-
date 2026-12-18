@@ -2,6 +2,7 @@ use crate::session::model_switch::{ModelList, SwitchRequest};
 use crate::session::slash_line;
 use crate::tui::approval;
 use crate::tui::chatcache::ChatRenderCache;
+use crate::tui::copy;
 use crate::tui::editors::{self, EditMode, EditorSpec, EditorState, Launch, LaunchContext};
 use crate::tui::gitstatus::GitStatus;
 use crate::tui::icons::IconSet;
@@ -543,6 +544,8 @@ pub enum Action {
     /// `x` then `y` in the process panel; only the event loop reaches the
     /// agent.
     ProcessStop(String),
+    /// `/copy`: the terminal sequence that puts the text on the clipboard.
+    Copy(String),
 }
 
 /// The thread's mark of a turn stopped by the user.
@@ -876,6 +879,14 @@ pub const COMMANDS: &[Command] = &[
             app.open_finder();
             Action::None
         },
+    },
+    Command {
+        name: "/copy",
+        aliases: &[],
+        group: CommandGroup::Files,
+        desc: "copy the last reply to the clipboard",
+        shortcut: None,
+        run: |app| app.copy_last_reply(),
     },
     Command {
         name: "/open",
@@ -1227,6 +1238,8 @@ pub struct App {
     /// The main agent's provider accepted the request and stays silent: the
     /// retry under way. Cleared by the next agent event or the end of the turn.
     pub provider_stall: Option<kaji::agents::provider_stall::ProviderStall>,
+    /// What the terminal does with a copy sent by `/copy`.
+    pub clipboard: copy::Terminal,
     /// Mirrors the agent's mode for the header badge, and is what Shift+Tab
     /// cycles: the badge must update on the redraw that follows the keypress,
     /// not after the agent round-trip the event loop then performs.
@@ -1491,6 +1504,7 @@ impl App {
             approval_queue: std::collections::VecDeque::new(),
             last_key_at: None,
             provider_stall: None,
+            clipboard: copy::Terminal::from_env(|name| std::env::var(name).ok()),
             kaji_mode: KajiMode::default(),
             mode_lock: None,
             seal_unfolded_until: None,
@@ -5086,6 +5100,26 @@ impl App {
         self.agent_stream_idx = None;
     }
 
+    fn copy_last_reply(&mut self) -> Action {
+        let Some(reply) = self
+            .chat
+            .iter()
+            .rev()
+            .find(|line| line.sender == Sender::Agent)
+            .map(|line| line.text.clone())
+        else {
+            self.push_system("nothing to copy yet: no reply in this session");
+            return Action::None;
+        };
+        let (send, line) = copy::plan(&reply, self.clipboard);
+        self.push_system(&line);
+        if send {
+            Action::Copy(copy::osc52(&reply))
+        } else {
+            Action::None
+        }
+    }
+
     /// Stops the running turn, and says so in the thread: a pass or a goal
     /// says it itself, a turn still starting gets its own line from the loop.
     fn cancel_turn(&mut self) -> Action {
@@ -8462,6 +8496,38 @@ mod tests {
         assert_eq!(app.on_event(&key(KeyCode::Tab)), Action::None);
         assert_eq!(app.input, "/spec");
         assert_eq!(app.driver, PassDriver::Idle, "rien n'a été exécuté");
+    }
+
+    #[test]
+    fn copy_sends_the_last_reply_to_the_clipboard() {
+        let mut app = App::new(None);
+        app.clipboard = copy::Terminal::Plain;
+        agent_says(&mut app, "m1", "first reply");
+        app.push_user("again");
+        agent_says(&mut app, "m2", "second\nreply");
+        assert_eq!(
+            submit(&mut app, "/copy"),
+            Action::Copy(copy::osc52("second\nreply"))
+        );
+        let line = &app.chat.last().unwrap().text;
+        assert!(
+            line.starts_with("copied the last reply (2 lines)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn copy_without_a_reply_or_a_clipboard_says_why() {
+        let mut app = App::new(None);
+        assert_eq!(submit(&mut app, "/copy"), Action::None);
+        assert_eq!(
+            app.chat.last().map(|line| line.text.as_str()),
+            Some("nothing to copy yet: no reply in this session")
+        );
+        app.clipboard = copy::Terminal::NoClipboard;
+        agent_says(&mut app, "m1", "reply");
+        assert_eq!(submit(&mut app, "/copy"), Action::None);
+        assert!(app.chat.last().unwrap().text.contains("Option+drag"));
     }
 
     #[test]
