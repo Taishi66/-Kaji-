@@ -1,4 +1,5 @@
 use crate::session::model_switch::{ModelList, SwitchRequest};
+use crate::session::slash_line;
 use crate::tui::approval;
 use crate::tui::chatcache::ChatRenderCache;
 use crate::tui::editors::{self, EditMode, EditorSpec, EditorState, Launch, LaunchContext};
@@ -544,6 +545,43 @@ pub enum Action {
     ProcessStop(String),
 }
 
+/// What a command typed during a turn gets when it would change that turn.
+pub const TURN_RUNNING: &str = "a turn is running — press Esc to cancel it first";
+
+/// Commands that leave a running turn alone, so they run at once. `/model`
+/// applies from the next turn; `/restore`, `/goal`, `/workflow`, `/edit` and
+/// `/docker` decide for themselves what they allow mid-turn.
+const DURING_A_TURN: &[&str] = &[
+    "/help",
+    "/ps",
+    "/cost",
+    "/context",
+    "/model",
+    "/quit",
+    "/think",
+    "/spec",
+    "/theme",
+    "/files",
+    "/explorer",
+    "/forge",
+    "/mission",
+    "/copy",
+    "/open",
+    "/editor",
+    "/suggest",
+    "/checkpoints",
+    "/report",
+    "/restore",
+    "/goal",
+    "/workflow",
+    "/edit",
+    "/docker",
+];
+
+fn runs_during_a_turn(name: &str) -> bool {
+    DURING_A_TURN.contains(&name)
+}
+
 /// What a newcomer opening the palette with a bare `/` needs first.
 const FIRST_IN_PALETTE: [&str; 2] = ["/help", "/quit"];
 
@@ -578,8 +616,8 @@ impl CommandGroup {
 }
 
 /// One slash command, as the palette, `/help` and completion show it. The
-/// table below is the only list: anything typed that it does not hold goes
-/// to the agent as a message.
+/// table below is the only list of the interface's own commands; a `/word`
+/// it does not hold goes to the agent only when the agent core answers it.
 pub struct Command {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -714,7 +752,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/quit",
-        aliases: &[],
+        aliases: &["/exit", "/q"],
         group: CommandGroup::Session,
         desc: "quit kaji",
         shortcut: None,
@@ -4897,13 +4935,12 @@ impl App {
             // Every other command/message still gets the queue.
             KeyCode::Enter
                 if (self.turn_active || self.turn_pending)
-                    && restore_command_arg(self.input.trim()).is_none()
-                    && goal_command_arg(self.input.trim()).is_none()
-                    && workflow_command_arg(self.input.trim()).is_none()
-                    && edit_command_arg(self.input.trim()).is_none()
-                    && slash_command_arg(self.input.trim(), "/docker").is_none() =>
+                    && slash_line::command_word(self.input.trim()).is_none() =>
             {
-                let text = self.input.trim().to_string();
+                let typed = self.input.trim();
+                let text = slash_line::escaped_message(typed)
+                    .unwrap_or(typed)
+                    .to_string();
                 self.clear_input();
                 self.reset_mention_state();
                 if text.is_empty() {
@@ -4931,11 +4968,18 @@ impl App {
                 if self.palette_visible() {
                     let matches = self.palette_matches();
                     let cmd = matches[self.palette_selected.min(matches.len() - 1)];
+                    if self.turn_busy() && !runs_during_a_turn(cmd.name) {
+                        self.push_system(TURN_RUNNING);
+                        return Action::None;
+                    }
                     self.clear_input();
                     self.reset_palette_selection();
                     self.reset_mention_state();
                     self.push_history(cmd.name);
                     return cmd.run(self);
+                }
+                if let Some(refusal) = self.refuse_slash_line() {
+                    return refusal;
                 }
                 let text = self.take_input();
                 self.reset_mention_state();
@@ -4944,6 +4988,9 @@ impl App {
                     Action::None
                 } else {
                     self.push_history(&text);
+                    if let Some(message) = slash_line::escaped_message(&text) {
+                        return Action::Submit(message.to_string());
+                    }
                     if let Some(arg) = restore_command_arg(&text) {
                         if arg.is_empty() {
                             self.push_system("/restore <id>: pick an id from this list");
@@ -5029,6 +5076,38 @@ impl App {
         self.last_agent_msg_id = None;
         self.last_thinking_msg_id = None;
         self.agent_stream_idx = None;
+    }
+
+    fn turn_busy(&self) -> bool {
+        self.turn_active || self.turn_pending
+    }
+
+    /// A `/word` line that must not leave the composer: an unknown command,
+    /// or one that would change a running turn. The line stays typed so it
+    /// can be fixed or sent once the turn is over.
+    fn refuse_slash_line(&mut self) -> Option<Action> {
+        let line = self.input.trim().to_string();
+        let word = slash_line::command_word(&line)?;
+        let name = format!("/{word}");
+        let tui_command = COMMANDS.iter().find(|command| command.answers_to(&name));
+        if tui_command.is_none() && !slash_line::agent_core_knows(&line, Some(&self.working_dir)) {
+            let core = slash_line::agent_core_names(Some(&self.working_dir));
+            let names = COMMANDS
+                .iter()
+                .flat_map(|command| {
+                    std::iter::once(command.name).chain(command.aliases.iter().copied())
+                })
+                .chain(core.iter().map(String::as_str));
+            let refusal = slash_line::unknown_command_line(word, names);
+            self.push_system(&refusal);
+            return Some(Action::None);
+        }
+        if self.turn_busy() && !tui_command.is_some_and(|command| runs_during_a_turn(command.name))
+        {
+            self.push_system(TURN_RUNNING);
+            return Some(Action::None);
+        }
+        None
     }
 
     pub fn push_user(&mut self, text: &str) {
@@ -8249,16 +8328,102 @@ mod tests {
     }
 
     #[test]
-    fn palette_enter_without_any_match_submits_the_text_as_is() {
+    fn palette_enter_without_any_match_never_sends_the_unknown_command() {
         let mut app = App::new(None);
         for c in "/xyz".chars() {
             app.on_event(&key(KeyCode::Char(c)));
         }
         assert!(!app.palette_visible(), "aucun match → pas de palette");
+        assert_eq!(app.on_event(&key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input, "/xyz", "the line stays typed, to be fixed");
+        let line = &app.chat.last().expect("refusal line").text;
+        assert!(
+            line.starts_with("unknown command /xyz — closest: /"),
+            "{line}"
+        );
+        assert!(line.contains("/help lists all"), "{line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+    }
+
+    #[test]
+    fn a_typo_in_a_command_names_the_command_it_was_meant_to_be() {
+        let mut app = App::new(None);
+        assert_eq!(submit(&mut app, "/contxt"), Action::None);
+        let line = &app.chat.last().expect("refusal line").text;
+        assert!(line.contains("closest: /context"), "{line}");
+    }
+
+    #[test]
+    fn exit_and_q_quit_like_slash_quit() {
+        for typed in ["/exit", "/q", "/quit"] {
+            let mut app = App::new(None);
+            assert_eq!(submit(&mut app, typed), Action::Quit, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_double_slash_sends_the_line_with_one_slash() {
+        let mut app = App::new(None);
+        assert_eq!(
+            submit(&mut app, "//exit is a command in vim"),
+            Action::Submit("/exit is a command in vim".to_string())
+        );
+    }
+
+    #[test]
+    fn a_pasted_absolute_path_is_a_message_not_a_command() {
+        let mut app = App::new(None);
+        app.on_event(&Event::Paste("/home/user/file.txt".to_string()));
         assert_eq!(
             app.on_event(&key(KeyCode::Enter)),
-            Action::Submit("/xyz".to_string())
+            Action::Submit("/home/user/file.txt".to_string())
         );
+    }
+
+    #[test_case("/context", Action::Context ; "context")]
+    #[test_case("/help", Action::Help ; "help")]
+    #[test_case("/ps", Action::Processes ; "processes")]
+    #[test_case("/cost", Action::Cost(report::CostView::Windows) ; "cost")]
+    #[test_case("/model", Action::ModelProviders ; "model")]
+    fn a_read_only_command_runs_at_once_during_a_turn(typed: &str, expected: Action) {
+        let _theme = theme::test_guard();
+        let mut app = App::new(None);
+        app.turn_active = true;
+        assert_eq!(submit(&mut app, typed), expected);
+        assert_eq!(app.steer_len(), 0, "{typed} is not queued for the model");
+    }
+
+    #[test_case("/compact" ; "agent core command")]
+    #[test_case("/clear" ; "clear")]
+    #[test_case("/status" ; "status")]
+    fn a_command_that_would_change_the_turn_is_refused_during_it(typed: &str) {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        assert_eq!(submit(&mut app, typed), Action::None);
+        assert_eq!(app.steer_len(), 0, "{typed} never reaches the model");
+        assert_eq!(app.input, typed, "the command waits in the composer");
+        assert_eq!(
+            app.chat.last().map(|line| line.text.as_str()),
+            Some(TURN_RUNNING)
+        );
+    }
+
+    #[test]
+    fn an_unknown_command_during_a_turn_is_not_queued() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        assert_eq!(submit(&mut app, "/exti"), Action::None);
+        assert_eq!(app.steer_len(), 0);
+        let line = &app.chat.last().expect("refusal line").text;
+        assert!(line.starts_with("unknown command /exti"), "{line}");
+    }
+
+    #[test]
+    fn an_escaped_command_during_a_turn_is_queued_as_text() {
+        let mut app = App::new(None);
+        app.turn_active = true;
+        assert_eq!(submit(&mut app, "//status of the build?"), Action::None);
+        assert_eq!(app.next_steer().as_deref(), Some("/status of the build?"));
     }
 
     #[test]

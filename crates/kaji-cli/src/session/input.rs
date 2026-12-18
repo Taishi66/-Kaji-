@@ -226,8 +226,58 @@ pub fn get_input(
     // Handle slash commands
     match handle_slash_command(&input) {
         Some(result) => Ok(result),
-        None => Ok(InputResult::Message(input.trim().to_string())),
+        None => Ok(route_other_slash_line(
+            input.trim(),
+            std::env::current_dir().ok().as_deref(),
+        )),
     }
+}
+
+/// Commands this interface answers itself, for suggestions.
+const LINE_COMMANDS: &[&str] = &[
+    "/exit",
+    "/quit",
+    "/q",
+    "/help",
+    "/t",
+    "/r",
+    "/extension",
+    "/builtin",
+    "/prompts",
+    "/prompt",
+    "/mode",
+    "/model",
+    "/effort",
+    "/plan",
+    "/endplan",
+    "/recipe",
+    "/compact",
+    "/clear",
+    "/edit",
+    "/skills",
+];
+
+/// A slash line this interface does not answer: an escaped one goes out with
+/// a single `/`, one the agent core answers goes out as typed, an unknown
+/// command never reaches the model.
+fn route_other_slash_line(line: &str, working_dir: Option<&std::path::Path>) -> InputResult {
+    use super::slash_line;
+    if let Some(message) = slash_line::escaped_message(line) {
+        return InputResult::Message(message.to_string());
+    }
+    let Some(word) = slash_line::command_word(line) else {
+        return InputResult::Message(line.to_string());
+    };
+    if slash_line::agent_core_knows(line, working_dir) {
+        return InputResult::Message(line.to_string());
+    }
+    let core = slash_line::agent_core_names(working_dir);
+    let names = LINE_COMMANDS
+        .iter()
+        .copied()
+        .chain(core.iter().map(String::as_str));
+    println!("{}", slash_line::unknown_command_line(word, names));
+    InputResult::Retry
 }
 
 fn handle_slash_command(input: &str) -> Option<InputResult> {
@@ -255,7 +305,7 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
     const CMD_SKILLS: &str = "/skills";
 
     match input {
-        "/exit" | "/quit" => Some(InputResult::Exit),
+        "/exit" | "/quit" | "/q" => Some(InputResult::Exit),
         "/?" | "/help" => {
             print_help();
             print_editor_help();
@@ -485,7 +535,7 @@ fn help_text() -> String {
 
     format!(
         "Available commands:
-/exit or /quit - Exit the session
+/exit, /quit or /q - Exit the session
 /t - Toggle Light/Dark/Ansi theme
 /t <name> - Set theme directly (light, dark, ansi)
 /r - Toggle full tool output display (show complete tool parameters without truncation)
@@ -701,6 +751,46 @@ mod tests {
 
         // Test unknown commands
         assert!(handle_slash_command("/unknown").is_none());
+    }
+
+    #[test]
+    fn q_exits_like_exit_and_quit() {
+        assert!(matches!(
+            handle_slash_command("/q"),
+            Some(InputResult::Exit)
+        ));
+    }
+
+    #[test]
+    fn an_unknown_slash_command_never_becomes_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            route_other_slash_line("/stauts", Some(dir.path())),
+            InputResult::Retry
+        ));
+    }
+
+    #[test]
+    fn an_agent_core_command_is_sent_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        match route_other_slash_line("/status", Some(dir.path())) {
+            InputResult::Message(text) => assert_eq!(text, "/status"),
+            other => panic!("expected the line as a message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_double_slash_or_a_path_is_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        for (typed, sent) in [
+            ("//help me", "/help me"),
+            ("/home/user/file.txt", "/home/user/file.txt"),
+        ] {
+            match route_other_slash_line(typed, Some(dir.path())) {
+                InputResult::Message(text) => assert_eq!(text, sent),
+                other => panic!("{typed}: expected a message, got {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -79,6 +79,10 @@ fn key_rows(mouse_enabled: bool) -> Vec<(String, String)> {
             "/",
             "the command list — type to narrow it, ↑↓ and Enter to run",
         ),
+        (
+            "//",
+            "send a line that starts with / as text: //exit → /exit",
+        ),
         ("@", "attach a file to the message"),
         ("Enter", "send · Esc interrupts the turn · Ctrl+C quits"),
     ];

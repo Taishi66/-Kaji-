@@ -7,6 +7,7 @@ mod input;
 pub mod model_switch;
 mod output;
 mod paste;
+pub mod slash_line;
 pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;

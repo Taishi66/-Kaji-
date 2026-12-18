@@ -136,7 +136,7 @@ pub async fn list_models(provider: &dyn Provider, timeout: Duration) -> ModelLis
     ModelList::new(&name, ModelSource::Known, known_models(&name).await)
 }
 
-fn edit_distance(a: &[char], b: &[char]) -> usize {
+pub(crate) fn edit_distance(a: &[char], b: &[char]) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.iter().enumerate() {
         let mut diagonal = i;
