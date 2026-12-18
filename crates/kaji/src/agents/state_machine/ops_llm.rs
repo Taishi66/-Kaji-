@@ -252,14 +252,27 @@ impl<'a> InferenceRunner<'a> {
         self.turn_recorder.clone()
     }
 
-    async fn error_outcome(&self, err: &ProviderError, emit: &Emitter) -> Vec<StateEffect> {
+    async fn error_outcome(
+        &self,
+        err: &ProviderError,
+        mut effects: Vec<StateEffect>,
+        emit: &Emitter,
+    ) -> Result<OperationResult> {
         #[cfg(feature = "telemetry")]
         crate::posthog::emit_error(err.telemetry_type(), &err.to_string());
         tracing::Span::current().record("error.type", err.telemetry_type());
         tracing::error!("LLM provider error: {err}");
+        if let ProviderError::CreditsExhausted { top_up_url, .. } = err {
+            emit.message(crate::agents::reply_parts::credits_exhausted_notification(
+                top_up_url.as_deref(),
+            ))
+            .await;
+            return yielded_with(effects);
+        }
         let message = Message::from_provider_error(err);
         let message = emit.message(message).await;
-        vec![message.into()]
+        effects.push(message.into());
+        applied(effects)
     }
 }
 
@@ -704,8 +717,7 @@ impl Inference for InferenceRunner<'_> {
                         emit.message(notice).await;
                         return applied(usage_effects);
                     }
-                    usage_effects.extend(self.error_outcome(&err, emit).await);
-                    return applied(usage_effects);
+                    return self.error_outcome(&err, usage_effects, emit).await;
                 }
             };
 
@@ -761,8 +773,7 @@ impl Inference for InferenceRunner<'_> {
                                     }
                                 }
                                 usage_effects.extend(accumulator.into_iter().map(StateEffect::from));
-                                usage_effects.extend(self.error_outcome(&err, emit).await);
-                                return applied(usage_effects);
+                                return self.error_outcome(&err, usage_effects, emit).await;
                             }
                         };
                         if let Some(usage) = usage_opt {

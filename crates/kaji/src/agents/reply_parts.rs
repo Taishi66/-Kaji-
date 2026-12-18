@@ -13,7 +13,9 @@ use super::gen_ai_telemetry;
 #[cfg(feature = "code-mode")]
 use crate::agents::platform_extensions::code_execution;
 use crate::config::{Config, KajiMode};
-use crate::conversation::message::{Message, MessageContent, MessageUsage, ToolRequest};
+use crate::conversation::message::{
+    Message, MessageContent, MessageUsage, SystemNotificationType, ToolRequest,
+};
 use crate::conversation::{fix_conversation, merge_consecutive_messages_for_request, Conversation};
 #[cfg(test)]
 use crate::providers::base::stream_from_single_message;
@@ -562,6 +564,21 @@ pub(crate) async fn estimated_usage(
     )
     .await?;
     Ok(usage)
+}
+
+/// What both agent loops show when the provider reports exhausted credits:
+/// the CLI and ACP render this notification, `top_up_url` included.
+pub(crate) fn credits_exhausted_notification(top_up_url: Option<&str>) -> Message {
+    let user_msg = if top_up_url.is_some() {
+        "Please add credits to your account, then resend your message to continue."
+    } else {
+        "Please check your account with your provider to add more credits, then resend your message to continue."
+    };
+    Message::assistant().with_system_notification_with_data(
+        SystemNotificationType::CreditsExhausted,
+        user_msg,
+        json!({ "top_up_url": top_up_url }),
+    )
 }
 
 /// [`stream_routed_response`] outside the model cascade.

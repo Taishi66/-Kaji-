@@ -16,6 +16,7 @@ mod delegate_approval;
 mod dummy_api;
 mod event_stream;
 mod hooks_lifecycle;
+mod loop_parity;
 mod memory_lifecycle;
 mod mode_lock;
 mod pipeline;
