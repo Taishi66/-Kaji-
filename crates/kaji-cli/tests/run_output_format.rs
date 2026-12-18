@@ -244,3 +244,20 @@ fn a_run_that_reaches_max_turns_says_so_and_fails_with_its_own_code() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("--max-turns"));
     }
 }
+
+#[test]
+fn approve_mode_is_refused_before_the_model_is_called() {
+    for engine in ENGINES {
+        let (output, requests) = run_kaji_with(Reply::Text, "text", engine, &[], "approve");
+        assert_eq!(requests, 0, "engine {engine}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "engine {engine}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("\"approve\""), "engine {engine}: {stderr}");
+        assert!(
+            stderr.contains("KAJI_MODE=auto"),
+            "engine {engine}: {stderr}"
+        );
+        assert!(stderr.contains("kaji session"), "engine {engine}: {stderr}");
+        assert!(!stderr.contains("KajiMode"), "engine {engine}: {stderr}");
+    }
+}

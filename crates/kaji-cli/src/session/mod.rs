@@ -1293,6 +1293,13 @@ impl CliSession {
 
     /// Process a single message and exit
     pub async fn headless(&mut self, prompt: String) -> Result<()> {
+        if let Some(refusal) =
+            unattended_approval_refusal(Config::global().get_kaji_mode().unwrap_or_default())
+        {
+            let error = anyhow::anyhow!(refusal);
+            self.emit_machine_readable_error(&error).await?;
+            return Err(error);
+        }
         if let Some(notice) = self.agent.cascade_notice(&self.session_id).await {
             eprintln!("{}", console::style(format!("cascade: {notice}")).yellow());
         }
@@ -1443,9 +1450,8 @@ impl CliSession {
                                         cancel_token_clone.cancel();
                                         drop(stream);
                                         return Err(anyhow::anyhow!(
-                                            "Tool approval required in non-interactive mode with KajiMode::{kaji_mode}. \
-                                             This is an invalid configuration — Approve/SmartApprove modes require an \
-                                             interactive terminal. Use KajiMode::Auto for headless sessions."
+                                            "{}",
+                                            approval_needed_refusal(kaji_mode, &tool_name)
                                         ));
                                     }
                                     tracing::warn!(
@@ -2305,6 +2311,31 @@ fn find_tool_confirmation(message: &Message) -> Option<(String, String, Option<S
     })
 }
 
+const UNATTENDED_MODE_CHOICES: &str = "Choose one:\n  \
+     - run it in a terminal session: `kaji session`, or `kaji run --interactive`\n  \
+     - let this run use tools without asking: `KAJI_MODE=auto kaji run ...`\n  \
+     - answer without using any tool: `KAJI_MODE=chat kaji run ...`";
+
+/// Why a run nobody can answer must not start in `mode`: in approve mode every
+/// tool call waits for an answer that would never come.
+fn unattended_approval_refusal(mode: KajiMode) -> Option<String> {
+    (mode == KajiMode::Approve).then(|| {
+        format!(
+            "This run cannot start: the permission mode is \"approve\", which asks you \
+             before every tool call, and a run without a terminal has no one to ask.\n\
+             {UNATTENDED_MODE_CHOICES}"
+        )
+    })
+}
+
+fn approval_needed_refusal(mode: KajiMode, tool_name: &str) -> String {
+    format!(
+        "The run stopped: `{tool_name}` needs your approval in the \"{mode}\" permission \
+         mode, and a run without a terminal has no one to ask. The tool was not run.\n\
+         {UNATTENDED_MODE_CHOICES}"
+    )
+}
+
 /// What a headless session answers for a tool it cannot ask anyone about: a
 /// connector write is refused, whatever the mode; anything else keeps the
 /// historical auto-allow of Auto mode.
@@ -3074,6 +3105,18 @@ mod tests {
         assert_eq!(id, "req-1");
         assert_eq!(tool_name, "gitlab_write");
         assert_eq!(prompt.as_deref(), Some("GitLab git.test — resolve"));
+    }
+
+    #[test]
+    fn only_approve_mode_is_refused_before_a_run_starts() {
+        assert!(unattended_approval_refusal(KajiMode::Approve).is_some());
+        for mode in [KajiMode::Auto, KajiMode::SmartApprove, KajiMode::Chat] {
+            assert!(unattended_approval_refusal(mode).is_none(), "{mode}");
+        }
+        let late = approval_needed_refusal(KajiMode::SmartApprove, "developer__shell");
+        assert!(late.contains("\"smart_approve\""), "{late}");
+        assert!(late.contains("KAJI_MODE=auto"), "{late}");
+        assert!(!late.contains("KajiMode"), "{late}");
     }
 
     #[test]
