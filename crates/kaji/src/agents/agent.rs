@@ -5153,6 +5153,20 @@ impl Agent {
         model_config: kaji_providers::model::ModelConfig,
     ) -> Result<()> {
         self.check_model_switch(provider_name, &model_config.model_name)?;
+        let provider = self
+            .create_provider_for_session(session_id, provider_name)
+            .await?;
+        self.switch_to_provider(provider, model_config, session_id)
+            .await
+    }
+
+    /// A provider created with the extensions and working directory of
+    /// `session_id`. The session keeps its current provider.
+    pub async fn create_provider_for_session(
+        &self,
+        session_id: &str,
+        provider_name: &str,
+    ) -> Result<Arc<dyn Provider>> {
         let session = self
             .config
             .session_manager
@@ -5165,14 +5179,22 @@ impl Agent {
             Config::global(),
         );
 
-        let provider = crate::providers::create_with_working_dir(
+        crate::providers::create_with_working_dir(
             provider_name,
             extensions,
             session.working_dir.clone(),
         )
         .await
-        .map_err(|e| anyhow!("Could not create provider: {}", e))?;
+        .map_err(|e| anyhow!("Could not create provider: {}", e))
+    }
 
+    /// Moves `session_id` to `provider`, keeping its mode.
+    pub async fn switch_to_provider(
+        &self,
+        provider: Arc<dyn Provider>,
+        model_config: kaji_providers::model::ModelConfig,
+        session_id: &str,
+    ) -> Result<()> {
         self.update_provider(provider, model_config, session_id)
             .await?;
 

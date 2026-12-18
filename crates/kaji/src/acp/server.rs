@@ -165,6 +165,36 @@ fn model_locked_error(locked: crate::config::ModelLocked) -> agent_client_protoc
     agent_client_protocol::Error::invalid_params().data(locked.to_string())
 }
 
+/// A session on a provider that manages its own conversation context cannot
+/// move, and no session moves to one: the CLI refuses both, with these words.
+fn own_context_switch_error(message: String) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data(message)
+}
+
+fn refuse_switch_from_own_context(
+    provider: &dyn Provider,
+) -> Result<(), agent_client_protocol::Error> {
+    if provider.manages_own_context() {
+        return Err(own_context_switch_error(format!(
+            "Session model or provider switching is not supported for provider '{}' because it manages its own conversation context.",
+            provider.get_name()
+        )));
+    }
+    Ok(())
+}
+
+fn refuse_switch_to_own_context(
+    provider: &dyn Provider,
+) -> Result<(), agent_client_protocol::Error> {
+    if provider.manages_own_context() {
+        return Err(own_context_switch_error(format!(
+            "Session provider switching is not supported for '{}' because it manages its own conversation context.",
+            provider.get_name()
+        )));
+    }
+    Ok(())
+}
+
 fn provider_switch_error(error: anyhow::Error) -> agent_client_protocol::Error {
     match error.downcast::<crate::config::ModelLocked>() {
         Ok(locked) => model_locked_error(locked),
@@ -2069,6 +2099,7 @@ impl KajiAcpAgent {
             .provider()
             .await
             .internal_err_ctx("Failed to get provider")?;
+        refuse_switch_from_own_context(current_provider.as_ref())?;
         let provider_name = current_provider.get_name().to_string();
         agent
             .check_model_switch(&provider_name, model_id)
@@ -2204,6 +2235,7 @@ impl KajiAcpAgent {
             .provider()
             .await
             .internal_err_ctx("Failed to get provider")?;
+        refuse_switch_from_own_context(current_provider.as_ref())?;
         let current_provider_name = current_provider.get_name();
         let current_model_config = agent
             .model_config_for_session(session_id)
@@ -2248,8 +2280,13 @@ impl KajiAcpAgent {
             )
             .invalid_params_err_ctx("Invalid model config")?;
 
+        let provider = agent
+            .create_provider_for_session(session_id, &resolved_provider_name)
+            .await
+            .map_err(provider_switch_error)?;
+        refuse_switch_to_own_context(provider.as_ref())?;
         agent
-            .recreate_provider_for_session(session_id, &resolved_provider_name, model_config)
+            .switch_to_provider(provider, model_config, session_id)
             .await
             .map_err(provider_switch_error)?;
 
@@ -2855,5 +2892,109 @@ print(\"hello, world\")
         assert!(kaji_client_capabilities
             .and_then(|kaji| kaji.tool_call_label_enrichment)
             .unwrap_or(false));
+    }
+
+    struct OwnContextProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for OwnContextProvider {
+        fn get_name(&self) -> &str {
+            "own-context"
+        }
+
+        fn manages_own_context(&self) -> bool {
+            true
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &kaji_providers::model::ModelConfig,
+            _system_prompt: &str,
+            _messages: &[crate::conversation::message::Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<crate::providers::base::MessageStream, kaji_providers::errors::ProviderError>
+        {
+            Err(kaji_providers::errors::ProviderError::ExecutionError(
+                "not called".to_string(),
+            ))
+        }
+    }
+
+    /// A session on a provider that manages its own conversation context:
+    /// ACP refuses to change its model or its provider, in the words of the
+    /// CLI, and the session keeps its provider.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_session_managing_its_own_context_keeps_its_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = env_lock::lock_env([
+            ("KAJI_DISABLE_KEYRING", Some("true")),
+            ("KAJI_PATH_ROOT", root.path().to_str()),
+        ]);
+        let server = crate::acp::server_factory::AcpServer::new(
+            crate::acp::server_factory::AcpServerFactoryConfig {
+                builtins: AcpBuiltinSelection::default(),
+                data_dir: root.path().join("data"),
+                config_dir: root.path().join("config"),
+                kaji_platform: KajiPlatform::KajiCli,
+                additional_source_roots: Vec::new(),
+                enable_scheduler: false,
+            },
+        );
+        let acp = server.create_agent().await.unwrap();
+        let session = acp
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "own-context".to_string(),
+                SessionType::Hidden,
+                KajiMode::Auto,
+            )
+            .await
+            .unwrap();
+        let agent = Arc::new(Agent::with_config(crate::agents::AgentConfig::new(
+            acp.session_manager.clone(),
+            acp.permission_manager.clone(),
+            None,
+            KajiMode::Auto,
+            true,
+            KajiPlatform::KajiCli,
+        )));
+        agent
+            .update_provider(
+                Arc::new(OwnContextProvider),
+                kaji_providers::model::ModelConfig::new("own-model"),
+                &session.id,
+            )
+            .await
+            .unwrap();
+        acp.sessions.lock().await.insert(
+            session.id.clone(),
+            KajiAcpSession {
+                agent: agent.clone(),
+            },
+        );
+
+        let refusals = [
+            acp.on_set_model(&session.id, "other-model").await,
+            acp.update_provider(&session.id, "openai", Some("other-model"), None, None)
+                .await,
+        ];
+
+        for refused in refusals {
+            let error = refused.expect_err("the switch is refused");
+            assert_eq!(
+                error.code,
+                agent_client_protocol::Error::invalid_params().code
+            );
+            assert_eq!(
+                error.data.as_ref().and_then(serde_json::Value::as_str),
+                Some(
+                    "Session model or provider switching is not supported for provider \
+                     'own-context' because it manages its own conversation context."
+                )
+            );
+        }
+        assert_eq!(agent.provider().await.unwrap().get_name(), "own-context");
     }
 }
