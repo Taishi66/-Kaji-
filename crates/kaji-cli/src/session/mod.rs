@@ -1304,7 +1304,9 @@ impl CliSession {
             .emit_hook(kaji::hooks::HookEvent::SessionEnd, &self.session_id)
             .await;
         if let Err(error) = &result {
-            self.emit_machine_readable_error(error).await?;
+            if error.downcast_ref::<IncompleteRun>().is_none() {
+                self.emit_machine_readable_error(error).await?;
+            }
         }
         result
     }
@@ -1626,11 +1628,21 @@ impl CliSession {
         if !interactive {
             headless_response_result(&self.messages, !is_json_mode && !is_stream_json_mode)?;
         }
+        let incomplete = if interactive {
+            None
+        } else {
+            self.messages
+                .last()
+                .and_then(kaji::agents::turn_stop::turn_stop)
+                .map(|stop| IncompleteRun::new(stop, self.max_turns))
+        };
 
         if is_json_mode {
             let json_output = JsonOutput {
                 messages: self.messages.user_visible_messages(),
-                metadata: self.json_metadata("completed").await,
+                metadata: self
+                    .json_metadata(incomplete.as_ref().map_or("completed", |run| run.status))
+                    .await,
                 error: None,
             };
             println!("{}", serde_json::to_string_pretty(&json_output)?);
@@ -1680,7 +1692,10 @@ impl CliSession {
             }
         }
 
-        Ok(())
+        match incomplete {
+            Some(run) => Err(run.into()),
+            None => Ok(()),
+        }
     }
 
     async fn handle_interrupted_messages(&mut self, interrupt: bool) -> Result<()> {
@@ -2590,6 +2605,52 @@ fn display_log_notification(
     }
 }
 
+pub const EXIT_MAX_TURNS: i32 = 3;
+pub const EXIT_REPEATED_TOOL_CALLS: i32 = 4;
+
+/// A run that ended before the agent finished: `main` prints why on stderr
+/// and exits with `code`, so a script can tell it from a success.
+#[derive(Debug)]
+pub struct IncompleteRun {
+    pub code: i32,
+    pub status: &'static str,
+    message: String,
+}
+
+impl IncompleteRun {
+    fn new(stop: kaji::agents::turn_stop::TurnStop, max_turns: Option<u32>) -> Self {
+        use kaji::agents::turn_stop::TurnStop;
+        match stop {
+            TurnStop::MaxTurns => Self {
+                code: EXIT_MAX_TURNS,
+                status: "max_turns",
+                message: format!(
+                    "the run stopped before finishing: it used its limit of {} turns. \
+                     Raise the limit with --max-turns <number> or KAJI_MAX_TURNS.",
+                    kaji::agents::turn_stop::max_turns(max_turns)
+                ),
+            },
+            TurnStop::RepeatedToolCalls => Self {
+                code: EXIT_REPEATED_TOOL_CALLS,
+                status: "repeated_tool_calls",
+                message: "the run stopped before finishing: the model kept making the same \
+                          tool call and getting the same result. Rephrase the task or try \
+                          another model; KAJI_MAX_TOOL_REPETITIONS sets how many identical \
+                          calls are allowed (0 turns the check off)."
+                    .to_string(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for IncompleteRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IncompleteRun {}
+
 /// A failure the run already printed: `main` exits on it without printing
 /// it a second time.
 #[derive(Debug)]
@@ -3013,6 +3074,18 @@ mod tests {
         assert_eq!(id, "req-1");
         assert_eq!(tool_name, "gitlab_write");
         assert_eq!(prompt.as_deref(), Some("GitLab git.test — resolve"));
+    }
+
+    #[test]
+    fn a_run_stopped_early_exits_with_its_own_code_and_status() {
+        use kaji::agents::turn_stop::TurnStop;
+        let max_turns = IncompleteRun::new(TurnStop::MaxTurns, Some(7));
+        let repeated = IncompleteRun::new(TurnStop::RepeatedToolCalls, Some(7));
+        assert_eq!((max_turns.code, max_turns.status), (3, "max_turns"));
+        assert_eq!((repeated.code, repeated.status), (4, "repeated_tool_calls"));
+        assert!(max_turns.to_string().contains("limit of 7 turns"));
+        assert!(max_turns.to_string().contains("--max-turns"));
+        assert!(repeated.to_string().contains("KAJI_MAX_TOOL_REPETITIONS"));
     }
 
     #[test]

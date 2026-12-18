@@ -128,6 +128,10 @@ fn main() -> Result<()> {
         std::process::exit(101);
     };
     if let Err(error) = result {
+        if let Some(incomplete) = error.downcast_ref::<kaji_cli::session::IncompleteRun>() {
+            eprintln!("kaji: {incomplete}");
+            std::process::exit(incomplete.code);
+        }
         journal_command_error(&error);
         if error
             .downcast_ref::<kaji_cli::session::AlreadyShown>()

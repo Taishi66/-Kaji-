@@ -31,6 +31,7 @@ pub(crate) mod subagent_task_config;
 mod tool_confirmation_router;
 mod tool_execution;
 mod tool_schema_normalize;
+pub mod turn_stop;
 pub mod types;
 pub mod validate_extensions;
 

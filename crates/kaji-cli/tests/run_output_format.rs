@@ -3,12 +3,15 @@ kaji_test_support::isolated_home!();
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const ENGINES: [&str; 2] = ["0", "1"];
 
 #[derive(Clone, Copy)]
 enum Reply {
     Text,
+    ToolCall,
     Unauthorized,
 }
 
@@ -48,6 +51,24 @@ fn respond(mut stream: TcpStream, reply: Reply) {
                 chunk("{}", r#""stop""#),
             )
         }
+        Reply::ToolCall => {
+            let chunk = |delta: &str, finish: &str| {
+                format!(
+                    "data: {{\"id\":\"fx\",\"object\":\"chat.completion.chunk\",\"created\":1,\
+                     \"model\":\"fixture-model\",\"choices\":[{{\"index\":0,\"delta\":{delta},\
+                     \"finish_reason\":{finish}}}],\"usage\":{{\"prompt_tokens\":1,\
+                     \"completion_tokens\":1,\"total_tokens\":2}}}}\n\n"
+                )
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}{}data: [DONE]\n\n",
+                chunk(
+                    r#"{"role":"assistant","tool_calls":[{"index":0,"id":"call_fx","type":"function","function":{"name":"nowhere__nothing","arguments":"{}"}}]}"#,
+                    "null"
+                ),
+                chunk("{}", r#""tool_calls""#),
+            )
+        }
         Reply::Unauthorized => {
             let body = r#"{"error":{"message":"Incorrect API key provided","type":"fixture"}}"#;
             format!(
@@ -60,17 +81,32 @@ fn respond(mut stream: TcpStream, reply: Reply) {
 }
 
 fn run_kaji(reply: Reply, format: &str, engine: &str) -> Output {
+    run_kaji_with(reply, format, engine, &[], "auto").0
+}
+
+/// Runs `kaji run` against a fixture server; also returns how many requests
+/// reached the model.
+fn run_kaji_with(
+    reply: Reply,
+    format: &str,
+    engine: &str,
+    extra_args: &[&str],
+    mode: &str,
+) -> (Output, usize) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            counted.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || respond(stream, reply));
         }
     });
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_kaji"))
+    let output = Command::new(env!("CARGO_BIN_EXE_kaji"))
         .args([
             "run",
             "--no-session",
@@ -80,6 +116,7 @@ fn run_kaji(reply: Reply, format: &str, engine: &str) -> Output {
             "--output-format",
             format,
         ])
+        .args(extra_args)
         .current_dir(&workspace)
         .env("HOME", root.path())
         .env("KAJI_PATH_ROOT", root.path().join("kaji"))
@@ -90,11 +127,13 @@ fn run_kaji(reply: Reply, format: &str, engine: &str) -> Output {
         .env("OPENAI_HOST", format!("http://127.0.0.1:{port}"))
         .env("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1"))
         .env("OPENAI_API_KEY", "fake-local-fixture-key")
-        .env("KAJI_MODE", "auto")
+        .env("KAJI_MODE", mode)
         .env("KAJI_STATE_MACHINE", engine)
         .env_remove("KAJI_PROFILE")
+        .env_remove("KAJI_MAX_TURNS")
         .output()
-        .unwrap()
+        .unwrap();
+    (output, requests.load(Ordering::SeqCst))
 }
 
 fn stdout_json_lines(output: &Output) -> Vec<serde_json::Value> {
@@ -167,5 +206,41 @@ fn stream_json_output_ends_with_one_error_event_on_failure() {
             .collect();
         assert_eq!(errors.len(), 1, "{events:?}");
         assert_eq!(events.last().unwrap()["type"], "error");
+    }
+}
+
+#[test]
+fn a_run_that_reaches_max_turns_says_so_and_fails_with_its_own_code() {
+    for engine in ENGINES {
+        let (output, _) = run_kaji_with(
+            Reply::ToolCall,
+            "json",
+            engine,
+            &["--max-turns", "1"],
+            "auto",
+        );
+        assert_eq!(output.status.code(), Some(3), "engine {engine}: {output:?}");
+        let document = stdout_json_document(&output);
+        assert_eq!(
+            document["metadata"]["status"], "max_turns",
+            "engine {engine}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("limit of 1 turns"),
+            "engine {engine}: {stderr}"
+        );
+        assert!(stderr.contains("--max-turns"), "engine {engine}: {stderr}");
+        assert!(!stderr.contains("kaji report"), "engine {engine}: {stderr}");
+
+        let (output, _) = run_kaji_with(
+            Reply::ToolCall,
+            "text",
+            engine,
+            &["--max-turns", "1"],
+            "auto",
+        );
+        assert_eq!(output.status.code(), Some(3), "engine {engine}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--max-turns"));
     }
 }
