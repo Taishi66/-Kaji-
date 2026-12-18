@@ -1,8 +1,8 @@
 //! Ends the turn when the agent has used its autonomous turn budget.
 
 use crate::agents::state_machine::operation::{
-    assistant_turn_count, ends_turn, messages_since_kickoff, not_applicable, yielded_with, Emitter,
-    Operation, OperationResult,
+    assistant_turn_count, ends_turn, messages_since_kickoff, messages_since_run_start,
+    not_applicable, yielded_with, Emitter, Operation, OperationResult,
 };
 use crate::conversation::message::Message;
 use crate::conversation::Conversation;
@@ -43,7 +43,7 @@ impl Operation for MaxTurnsOperation {
         _session: &Session,
         conversation: &Conversation,
     ) -> Result<Vec<String>> {
-        let turns_taken = assistant_turn_count(messages_since_kickoff(conversation)?);
+        let turns_taken = assistant_turn_count(messages_since_run_start(conversation)?);
         Ok(turn_budget_part(turns_taken, self.max_turns)
             .into_iter()
             .collect())
@@ -55,8 +55,8 @@ impl Operation for MaxTurnsOperation {
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult> {
-        let messages = messages_since_kickoff(conversation)?;
-        if assistant_turn_count(messages) < self.max_turns || ends_turn(messages) {
+        let turns_taken = assistant_turn_count(messages_since_run_start(conversation)?);
+        if turns_taken < self.max_turns || ends_turn(messages_since_kickoff(conversation)?) {
             return not_applicable();
         }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::state_machine::ops_recipe::is_final_output_nudge;
 use crate::agents::state_machine::ops_retry::is_empty_response_retry;
 use crate::agents::AgentEvent;
 use crate::conversation::message::{Message, MessageContent, MessageErrorKind};
@@ -33,6 +34,25 @@ pub fn messages_since_kickoff(conversation: &Conversation) -> Result<&[Message]>
                 && !message.is_tool_response()
         })
         .ok_or_else(|| anyhow!("state machine conversation has no kickoff message"))?;
+    Ok(&messages[start..])
+}
+
+/// The messages of the autonomous run under way, from the user message that
+/// started it. Steers and final-output nudges join a run already under way and
+/// do not start one: the turn budget spans the whole run, as in the legacy loop.
+pub fn messages_since_run_start(conversation: &Conversation) -> Result<&[Message]> {
+    let since_kickoff = messages_since_kickoff(conversation)?;
+    let messages = conversation.messages();
+    let start = messages
+        .iter()
+        .rposition(|message| {
+            message.role == rmcp::model::Role::User
+                && message.is_user_visible()
+                && !message.is_tool_response()
+                && !message.metadata.steer
+                && !is_final_output_nudge(message)
+        })
+        .unwrap_or(messages.len() - since_kickoff.len());
     Ok(&messages[start..])
 }
 

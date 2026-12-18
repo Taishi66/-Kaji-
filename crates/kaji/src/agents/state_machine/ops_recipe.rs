@@ -21,6 +21,18 @@ use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{Conversation, EffectiveRole};
 use crate::session::Session;
 
+const NAME: &str = "recipe";
+const FINAL_OUTPUT_NUDGE: &str = "final_output_nudge";
+
+/// Whether `message` asks the agent to call the final-output tool. The nudge
+/// continues the run it interrupts rather than starting one.
+pub(super) fn is_final_output_nudge(message: &Message) -> bool {
+    message
+        .metadata
+        .operation_note(NAME, FINAL_OUTPUT_NUDGE)
+        .is_some()
+}
+
 pub struct RecipeOperation;
 
 impl RecipeOperation {
@@ -106,7 +118,7 @@ impl RecipeOperation {
 #[async_trait]
 impl Operation for RecipeOperation {
     fn name(&self) -> &'static str {
-        "recipe"
+        NAME
     }
 
     async fn run_command(
@@ -238,7 +250,8 @@ impl Operation for RecipeOperation {
         }
 
         if ends_turn(messages) {
-            let message = Message::user().with_text(FINAL_OUTPUT_CONTINUATION_MESSAGE);
+            let mut message = Message::user().with_text(FINAL_OUTPUT_CONTINUATION_MESSAGE);
+            self.set_message_meta(&mut message, FINAL_OUTPUT_NUDGE, serde_json::json!(true));
             let message = emit.message(message).await;
             return applied([message.into()]);
         }

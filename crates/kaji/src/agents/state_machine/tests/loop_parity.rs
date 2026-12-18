@@ -621,3 +621,49 @@ async fn an_empty_response_gives_way_to_a_queued_steer_in_both_engines() -> Resu
     }
     Ok(())
 }
+
+/// A model that never calls the final-output tool is nudged after each reply
+/// until the turn budget runs out: the nudge gives the agent no fresh budget.
+#[tokio::test]
+async fn final_output_nudges_are_bounded_by_max_turns_in_both_engines() -> Result<()> {
+    const MAX: u32 = 4;
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([("KAJI_STATE_MACHINE", state_machine)]);
+        let engine = format!("engine={state_machine:?}");
+        let provider = ScriptedProvider::new([], Answer::Text("no structured output"));
+        let (agent, session_id, _root) = agent_with_provider(provider.clone()).await?;
+        let response = Response {
+            json_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "result": { "type": "string" } },
+                "required": ["result"]
+            })),
+        };
+        agent.add_final_output_tool(response.clone()).await;
+        let recipe = Recipe::builder()
+            .title("Structured output")
+            .description("Return structured output")
+            .instructions("Return the result")
+            .response(response)
+            .build()
+            .expect("valid recipe");
+        agent
+            .config
+            .session_manager
+            .update(&session_id)
+            .recipe(Some(recipe))
+            .apply()
+            .await?;
+
+        let turn = run_turn(&agent, &session_id, MAX).await?;
+
+        assert_eq!(provider.calls(), MAX as usize, "{engine}");
+        assert_eq!(
+            turn.emitted.last().map(Message::as_concat_text).as_deref(),
+            Some(MAX_TURNS_MESSAGE),
+            "{engine}: {:?}",
+            turn.emitted
+        );
+    }
+    Ok(())
+}
