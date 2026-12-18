@@ -412,6 +412,43 @@ fn the_team_wizard_opens_on_the_summary_and_skips_the_answered_steps() {
 }
 
 #[test]
+fn a_team_model_kept_after_a_failed_test_starts_no_session() {
+    let (state, _) = team_wizard().next(Input::Confirm);
+    let (state, _) = state.next(Input::ProviderChosen("litellm".to_string()));
+    let (state, _) = state.next(Input::ModelUntested {
+        model: "team-model".to_string(),
+        effort: None,
+    });
+    let (_, effects) = state.next(Input::IntegrationsDone(Vec::new()));
+    assert!(
+        matches!(effects.first(), Some(Effect::Save(_))),
+        "{effects:?}"
+    );
+    assert!(!effects.contains(&Effect::StartSession), "{effects:?}");
+}
+
+/// Settings saved with a model that failed its test call end the first run
+/// without a session, even though a provider and a model are set.
+#[tokio::test]
+async fn a_setup_saved_with_an_untested_model_opens_no_session() {
+    let _env = lock_shared_env();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new_with_file_secrets(
+        dir.path().join("config.yaml"),
+        dir.path().join("secrets.yaml"),
+    )
+    .unwrap();
+    let gate = first_run_gate(&config, || async {
+        config.set_param("KAJI_PROVIDER", "ollama")?;
+        config.set_param("KAJI_MODEL", "qwen3:8b")?;
+        Ok::<SetupEnd, anyhow::Error>(SetupEnd::Saved)
+    })
+    .await
+    .unwrap();
+    assert_eq!(gate, FirstRun::Stop);
+}
+
+#[test]
 fn back_and_quit_from_the_team_summary() {
     let (state, effects) = team_wizard().next(Input::Back);
     assert_eq!(state.step, Step::Team);
@@ -1219,6 +1256,9 @@ fn kaji_configure_does_not_announce_a_session_it_does_not_start() {
     assert!(!saved_outro(path, false).contains("Starting kaji"));
     assert!(saved_outro(path, false).contains("run 'kaji'"));
     assert!(saved_outro(path, true).contains("Starting kaji"));
+    let untested = kaji_cli::commands::configure::untested_outro(path);
+    assert!(!untested.contains("Starting kaji"), "{untested}");
+    assert!(untested.contains("no session starts"), "{untested}");
 }
 
 #[test]

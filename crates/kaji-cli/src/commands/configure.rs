@@ -409,6 +409,7 @@ async fn handle_first_time_setup(
 
     match run_first_run_wizard(config, starts_session).await {
         Ok(WizardEnd::Started) => Ok(SetupEnd::Started),
+        Ok(WizardEnd::Saved) => Ok(SetupEnd::Saved),
         Ok(WizardEnd::Abandoned) => {
             cliclack::outro_cancel("Nothing was saved. Run kaji again to restart the setup.")?;
             Ok(SetupEnd::Abandoned)
@@ -442,6 +443,8 @@ pub enum FirstRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupEnd {
     Started,
+    /// Saved, but the model never answered its test call: no session starts.
+    Saved,
     Abandoned,
 }
 
@@ -1430,6 +1433,15 @@ pub fn team_keys_to_ask(
     keys
 }
 
+/// The last line after settings were saved with a model whose test call
+/// failed: no session starts, since its first call would fail the same way.
+pub fn untested_outro(path: &str) -> String {
+    format!(
+        "Saved to {path}. The model did not answer its test call, so no session starts: \
+         run 'kaji' once it answers, or 'kaji configure' to change it."
+    )
+}
+
 pub fn saved_outro(path: &str, starts_session: bool) -> String {
     if starts_session {
         format!("Saved to {path}. Starting kaji; run 'kaji configure' to change anything.")
@@ -2065,6 +2077,7 @@ async fn choose_and_test_model(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WizardEnd {
     Started,
+    Saved,
     Abandoned,
 }
 
@@ -2129,6 +2142,15 @@ async fn run_first_run_wizard(config: &Config, starts_session: bool) -> anyhow::
                     txn.commit();
                     cliclack::outro(saved_outro(&config.path(), starts_session))?;
                     return Ok(WizardEnd::Started);
+                }
+                Applied::Saved => {
+                    set_extension(ExtensionEntry {
+                        enabled: true,
+                        config: ExtensionConfig::default(),
+                    });
+                    txn.commit();
+                    cliclack::outro(untested_outro(&config.path()))?;
+                    return Ok(WizardEnd::Saved);
                 }
                 Applied::Abandoned => return Ok(WizardEnd::Abandoned),
             }
@@ -2253,7 +2275,7 @@ async fn wizard_screen(
                 "Your setup",
                 wizard::ready_summary(draft, name, &config.path()),
             )?;
-            Ok(match pick(&wizard::ready_screen())? {
+            Ok(match pick(&wizard::ready_screen(draft.tested))? {
                 ReadyChoice::Start => Input::Confirm,
                 ReadyChoice::Back => Input::Back,
                 ReadyChoice::Quit => Input::Abandon,

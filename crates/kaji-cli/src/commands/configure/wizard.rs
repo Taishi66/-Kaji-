@@ -107,6 +107,9 @@ pub enum Effect {
     RollBack,
     Save(Draft),
     StartSession,
+    /// Leave the wizard with the settings saved but no session: the model
+    /// never answered its test call, so a session would fail at once.
+    SaveOnly,
     /// Leave the wizard; nothing stays written.
     Exit,
 }
@@ -215,7 +218,7 @@ impl Wizard {
             (Step::Permission, Input::Back) => self.step = Step::Model,
             (Step::Integrations, Input::IntegrationsDone(connectors)) if self.team_mode() => {
                 self.draft.connectors = connectors;
-                effects.extend([Effect::Save(self.draft.clone()), Effect::StartSession]);
+                effects.extend(self.finish());
             }
             (Step::Integrations, Input::IntegrationsDone(connectors)) => {
                 self.draft.connectors = connectors;
@@ -226,13 +229,20 @@ impl Wizard {
                 self.step = self.before_integrations();
             }
             (Step::Integrations, Input::Back) => self.step = self.before_integrations(),
-            (Step::Ready, Input::Confirm) => {
-                effects.extend([Effect::Save(self.draft.clone()), Effect::StartSession]);
-            }
+            (Step::Ready, Input::Confirm) => effects.extend(self.finish()),
             (Step::Ready, Input::Back) => self.step = Step::Integrations,
             _ => {}
         }
         (self, effects)
+    }
+
+    fn finish(&self) -> [Effect; 2] {
+        let end = if self.draft.tested {
+            Effect::StartSession
+        } else {
+            Effect::SaveOnly
+        };
+        [Effect::Save(self.draft.clone()), end]
     }
 
     fn before_integrations(&self) -> Step {
@@ -293,6 +303,7 @@ pub fn save_draft(txn: &mut SecretTransaction<'_>, draft: &Draft) -> anyhow::Res
 pub enum Applied {
     Continue,
     Started,
+    Saved,
     Abandoned,
 }
 
@@ -309,6 +320,7 @@ pub fn apply(txn: &mut SecretTransaction<'_>, effect: &Effect) -> anyhow::Result
             Applied::Continue
         }
         Effect::StartSession => Applied::Started,
+        Effect::SaveOnly => Applied::Saved,
         Effect::Exit => {
             txn.rollback();
             Applied::Abandoned
@@ -402,11 +414,19 @@ pub fn ready_summary(draft: &Draft, provider_name: &str, config_path: &str) -> S
     .join("\n")
 }
 
-pub fn ready_screen() -> Screen<ReadyChoice> {
+pub fn ready_screen(tested: bool) -> Screen<ReadyChoice> {
+    let (title, start) = if tested {
+        ("Save these settings and start kaji?", "Save and start kaji")
+    } else {
+        (
+            "Save these settings? kaji starts once the model answers.",
+            "Save without starting kaji",
+        )
+    };
     screen(
-        "Save these settings and start kaji?",
+        title,
         vec![
-            row(ReadyChoice::Start, "Save and start kaji"),
+            row(ReadyChoice::Start, start),
             row(ReadyChoice::Quit, "Quit without saving anything"),
         ],
         ReadyChoice::Start,

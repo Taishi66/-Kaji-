@@ -224,6 +224,24 @@ fn a_model_kept_after_a_failed_test_is_marked_untested() {
     assert!(!state.draft.tested);
 }
 
+/// A model kept after its test call failed is saved, but no session starts:
+/// its first call would fail the same way, after "kaji is ready".
+#[test]
+fn confirming_an_untested_model_saves_without_starting_a_session() {
+    let mut inputs = inputs_to(Step::Ready);
+    inputs[1] = Input::ModelUntested {
+        model: "qwen3:8b".to_string(),
+        effort: None,
+    };
+    inputs.push(Input::Confirm);
+    let (_, effects) = run(inputs);
+    assert!(
+        matches!(effects.first(), Some(Effect::Save(draft)) if !draft.tested),
+        "{effects:?}"
+    );
+    assert!(!effects.contains(&Effect::StartSession), "{effects:?}");
+}
+
 /// What a live test writes during the provider and model steps.
 fn write_like_a_live_test(txn: &mut SecretTransaction<'_>) {
     txn.store("ANTHROPIC_API_KEY", "sk-ant-test").unwrap();
