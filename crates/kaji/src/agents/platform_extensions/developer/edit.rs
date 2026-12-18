@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
@@ -6,6 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 const NO_MATCH_PREVIEW_LINES: usize = 20;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReadParams {
@@ -88,7 +90,7 @@ impl EditTools {
 
         let is_new = !path.exists();
 
-        match fs::write(path, &params.content) {
+        match write_atomically(&path, params.content.as_bytes()) {
             Ok(()) => {
                 let line_count = params.content.lines().count();
                 let action = if is_new { "Created" } else { "Wrote" };
@@ -131,7 +133,7 @@ impl EditTools {
                 return CallToolResult::error(vec![visible_text(msg)]);
             }
         };
-        match fs::write(&path, &new_content) {
+        match write_atomically(&path, new_content.as_bytes()) {
             Ok(()) => {
                 let old_lines = params.before.lines().count();
                 let new_lines = params.after.lines().count();
@@ -152,6 +154,76 @@ impl Default for EditTools {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Writes through a sibling temporary file renamed over the target, so an
+/// interrupted write never leaves a truncated file behind.
+fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
+    let target = resolve_write_target(path)?;
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let existing_permissions = match fs::metadata(&target) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if existing_permissions.is_some() {
+        // A rename would bypass the file's own write permission: a read-only
+        // file must still be refused, as with a direct write.
+        fs::OpenOptions::new().write(true).open(&target)?;
+    }
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".kaji-write-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if existing_permissions.is_none() {
+            // Same mode as fs::write for a new file: 0o666 filtered by the umask.
+            builder.permissions(fs::Permissions::from_mode(0o666));
+        }
+    }
+    let mut temporary = builder.tempfile_in(parent)?;
+
+    #[cfg(unix)]
+    {
+        if let Some(permissions) = existing_permissions {
+            temporary.as_file().set_permissions(permissions)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = existing_permissions;
+
+    temporary.write_all(content)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(&target).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Follows symlinks without requiring the final target to exist, so writing
+/// through a link updates the file it points to instead of replacing the link.
+fn resolve_write_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let link = fs::read_link(&target)?;
+                target = match target.parent() {
+                    Some(parent) => parent.join(link),
+                    None => link,
+                };
+            }
+            Ok(_) => return Ok(target),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "too many levels of symbolic links: {}",
+        path.display()
+    )))
 }
 
 pub fn string_replace(content: &str, before: &str, after: &str) -> Result<String, String> {
@@ -486,6 +558,163 @@ mod tests {
             fs::read_to_string(dir.path().join("relative.txt")).unwrap(),
             "relative write"
         );
+    }
+
+    fn directory_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_file_write_leaves_no_temporary_file() {
+        let dir = setup();
+        let path = dir.path().join("target.txt");
+        fs::write(&path, "old").unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: path.to_string_lossy().to_string(),
+            content: "new".to_string(),
+        });
+        let edit = tools.file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "new".to_string(),
+            after: "newer".to_string(),
+        });
+
+        assert!(!write.is_error.unwrap_or(false));
+        assert!(!edit.is_error.unwrap_or(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+        assert_eq!(
+            directory_entries(dir.path()),
+            vec!["target.txt".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_write_and_edit_preserve_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = setup();
+        let path = dir.path().join("script.sh");
+        fs::write(&path, "echo old\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: path.to_string_lossy().to_string(),
+            content: "echo new\n".to_string(),
+        });
+        assert!(!write.is_error.unwrap_or(false));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        let edit = tools.file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "new".to_string(),
+            after: "edited".to_string(),
+        });
+        assert!(!edit.is_error.unwrap_or(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "echo edited\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_write_and_edit_through_symlink_keep_the_link() {
+        let dir = setup();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink("real.txt", &link).unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: link.to_string_lossy().to_string(),
+            content: "written".to_string(),
+        });
+        assert!(!write.is_error.unwrap_or(false));
+
+        let edit = tools.file_edit(FileEditParams {
+            path: link.to_string_lossy().to_string(),
+            before: "written".to_string(),
+            after: "edited".to_string(),
+        });
+        assert!(!edit.is_error.unwrap_or(false));
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "edited");
+        assert_eq!(
+            directory_entries(dir.path()),
+            vec!["link.txt".to_string(), "real.txt".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_write_refuses_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = setup();
+        let path = dir.path().join("read-only.txt");
+        fs::write(&path, "original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_write(FileWriteParams {
+            path: path.to_string_lossy().to_string(),
+            content: "replacement".to_string(),
+        });
+
+        assert!(result.is_error.unwrap_or(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_write_keeps_original_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = setup();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let path = locked.join("file.txt");
+        fs::write(&path, "original").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let tools = EditTools::new();
+
+        let write = tools.file_write(FileWriteParams {
+            path: path.to_string_lossy().to_string(),
+            content: "replacement".to_string(),
+        });
+        let edit = tools.file_edit(FileEditParams {
+            path: path.to_string_lossy().to_string(),
+            before: "original".to_string(),
+            after: "replacement".to_string(),
+        });
+
+        let content = fs::read_to_string(&path).unwrap();
+        let entries = directory_entries(&locked);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(write.is_error.unwrap_or(false));
+        assert!(extract_text(&write).starts_with("Failed to write"));
+        assert!(edit.is_error.unwrap_or(false));
+        assert_eq!(content, "original");
+        assert_eq!(entries, vec!["file.txt".to_string()]);
     }
 
     #[test]
