@@ -35,8 +35,8 @@ use crate::agents::retry::{RetryManager, RetryResult};
 use crate::agents::state_machine::{
     event_stream, BangShellOperation, CompactionOperation, DoctorOperation, ExitOnErrorOperation,
     InferenceRunner, MaxTurnsOperation, Operation, ParentModeOperation, ProjectOperation,
-    RecipeOperation, RetryOperation, SkillOperation, SlashCommandOperation, StateMachine,
-    SteerOperation, SteerQueue, Step, StopHookOperation, ToolApprovalOperation,
+    RecipeOperation, RepetitionOperation, RetryOperation, SkillOperation, SlashCommandOperation,
+    StateMachine, SteerOperation, SteerQueue, Step, StopHookOperation, ToolApprovalOperation,
     ToolExecutionOperation, ToolPairCompactionOperation, UnknownToolOperation, MAX_TURNS_MESSAGE,
 };
 use crate::agents::types::{
@@ -2592,6 +2592,9 @@ impl Agent {
         let operations: Vec<Arc<dyn Operation + '_>> = vec![
             Arc::new(SteerOperation::new(steer_queue, self.hook_manager.clone())),
             Arc::new(MaxTurnsOperation::new(max_turns)),
+            Arc::new(RepetitionOperation::new(
+                super::repetition::max_tool_repetitions(),
+            )),
             Arc::new(BangShellOperation::new()),
             Arc::new(
                 CompactionOperation::new(
@@ -3708,6 +3711,7 @@ impl Agent {
                     .get_param::<u32>("KAJI_MAX_TURNS")
                     .unwrap_or(DEFAULT_MAX_TURNS)
             });
+            let max_tool_repetitions = super::repetition::max_tool_repetitions();
             let mut compaction_attempts = 0;
             let mut empty_turn_retries = 0u32;
             let mut retrying_after_empty_turn = false;
@@ -3843,6 +3847,11 @@ impl Agent {
                 }
                 if turns_taken > max_turns {
                     last_assistant_text = MAX_TURNS_MESSAGE.to_string();
+                    yield AgentEvent::Message(Message::assistant().with_text(last_assistant_text.clone()));
+                    break;
+                }
+                if super::repetition::exceeded(conversation.messages(), max_tool_repetitions) {
+                    last_assistant_text = super::repetition::REPEATED_TOOL_CALLS_MESSAGE.to_string();
                     yield AgentEvent::Message(Message::assistant().with_text(last_assistant_text.clone()));
                     break;
                 }
@@ -4886,6 +4895,17 @@ impl Agent {
                     }
                 }
 
+                {
+                    let added = messages_to_add.messages_mut();
+                    for index in 0..added.len() {
+                        let (earlier, rest) = added.split_at_mut(index);
+                        super::repetition::annotate(
+                            conversation.messages().iter().chain(earlier.iter()),
+                            &mut rest[0],
+                            max_tool_repetitions,
+                        );
+                    }
+                }
                 for msg in &messages_to_add {
                     session_manager.add_message(&session_config.id, msg).await?;
                 }

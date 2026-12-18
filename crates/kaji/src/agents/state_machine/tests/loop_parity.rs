@@ -667,3 +667,78 @@ async fn final_output_nudges_are_bounded_by_max_turns_in_both_engines() -> Resul
     }
     Ok(())
 }
+
+fn repetition_warnings(turn: &Turn) -> usize {
+    turn.persisted
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            MessageContent::ToolResponse(response) => response.tool_result.as_ref().ok(),
+            _ => None,
+        })
+        .flat_map(|result| &result.content)
+        .filter(|content| {
+            content
+                .as_text()
+                .is_some_and(|text| text.text.starts_with("Repeated call:"))
+        })
+        .count()
+}
+
+/// A model that keeps making the same call and getting the same result is
+/// warned from the third call and stopped at the sixth, in both engines.
+#[tokio::test]
+async fn identical_tool_calls_are_warned_then_stopped_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            (crate::agents::repetition::MAX_TOOL_REPETITIONS_KEY, None),
+        ]);
+        let engine = format!("engine={state_machine:?}");
+        let provider = ScriptedProvider::new([], Answer::Add(0));
+        let (agent, session_id, _root) = agent_with_provider(provider.clone()).await?;
+        add_calculator(&agent).await;
+
+        let turn = run_turn(&agent, &session_id, 20).await?;
+
+        assert_eq!(provider.calls(), 6, "{engine}");
+        assert_eq!(repetition_warnings(&turn), 4, "{engine}");
+        assert_eq!(
+            turn.emitted.last().map(Message::as_concat_text).as_deref(),
+            Some(crate::agents::repetition::REPEATED_TOOL_CALLS_MESSAGE),
+            "{engine}: {:?}",
+            turn.emitted
+        );
+    }
+    Ok(())
+}
+
+/// The same call giving a new result each time is progress, not a loop.
+#[tokio::test]
+async fn identical_calls_with_changing_results_are_not_stopped_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            (crate::agents::repetition::MAX_TOOL_REPETITIONS_KEY, None),
+        ]);
+        let engine = format!("engine={state_machine:?}");
+        let provider = ScriptedProvider::new(
+            std::iter::repeat_n(Answer::Add(1), 8).chain([Answer::Text("done")]),
+            Answer::Text("done"),
+        );
+        let (agent, session_id, _root) = agent_with_provider(provider.clone()).await?;
+        let calculator = add_calculator(&agent).await;
+
+        let turn = run_turn(&agent, &session_id, 20).await?;
+
+        assert_eq!(provider.calls(), 9, "{engine}");
+        assert_eq!(calculator.total(), 8, "{engine}");
+        assert_eq!(repetition_warnings(&turn), 0, "{engine}");
+        assert_eq!(
+            turn.emitted.last().map(Message::as_concat_text).as_deref(),
+            Some("done"),
+            "{engine}"
+        );
+    }
+    Ok(())
+}

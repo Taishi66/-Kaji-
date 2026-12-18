@@ -96,6 +96,7 @@ pub struct ToolExecutionOperation<'a> {
     hook_manager: HookManager,
     turn_recorder: Option<Arc<TurnRecorder>>,
     replay_source: Option<ReplaySource>,
+    max_tool_repetitions: u32,
 }
 
 impl<'a> ToolExecutionOperation<'a> {
@@ -110,6 +111,7 @@ impl<'a> ToolExecutionOperation<'a> {
             hook_manager,
             turn_recorder: None,
             replay_source: None,
+            max_tool_repetitions: crate::agents::repetition::max_tool_repetitions(),
         }
     }
 
@@ -979,6 +981,12 @@ impl Operation for ToolExecutionOperation<'_> {
                 request.metadata.as_ref(),
             );
         }
+
+        crate::agents::repetition::annotate(
+            conversation.messages().iter(),
+            &mut response,
+            self.max_tool_repetitions,
+        );
 
         if !manage_extensions_ids.is_empty() && !extension_change_failed {
             effects.push(self.extension_state_effect(session).await?);

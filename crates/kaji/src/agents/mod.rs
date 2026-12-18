@@ -18,6 +18,7 @@ pub mod platform_extensions;
 pub mod platform_tools;
 pub mod prompt_manager;
 pub mod reasoning_scope;
+pub mod repetition;
 pub mod provider_stall;
 pub mod reply_parts;
 pub mod retry;
