@@ -2446,4 +2446,42 @@ mod tests {
             .unwrap()
             .contains("malformed arguments"));
     }
+
+    /// The loop always answers a call it could not parse with an error result
+    /// under the same id. The Responses API refuses a `function_call_output`
+    /// with no `function_call` of that id, and here the call itself also turns
+    /// into an output: two outputs, no call.
+    #[test]
+    #[ignore = "behaviour choice: test_tool_request_error_emits_function_call_output pins the lone call as an output"]
+    fn an_unparseable_call_and_its_error_result_still_pair_up() {
+        use crate::conversation::message::Message;
+        use rmcp::model::{ErrorCode, ErrorData};
+
+        let error = || ErrorData {
+            code: ErrorCode::INVALID_PARAMS,
+            message: "invalid arguments".into(),
+            data: None,
+        };
+        let messages = vec![
+            Message::user().with_text("go"),
+            Message::assistant().with_tool_request("call_bad", Err(error())),
+            Message::user().with_tool_response("call_bad", Err(error())),
+        ];
+
+        let request =
+            create_responses_request(&ModelConfig::new("gpt-5.5"), "", &messages, &[]).unwrap();
+
+        let items = request["input"].as_array().unwrap();
+        let ids = |kind: &str| -> Vec<&str> {
+            items
+                .iter()
+                .filter(|item| item["type"] == kind)
+                .filter_map(|item| item["call_id"].as_str())
+                .collect()
+        };
+        let calls = ids("function_call");
+        let outputs = ids("function_call_output");
+        assert_eq!(outputs, vec!["call_bad"]);
+        assert!(outputs.iter().all(|id| calls.contains(id)), "{items:?}");
+    }
 }

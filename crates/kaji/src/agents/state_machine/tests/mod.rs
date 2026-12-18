@@ -19,6 +19,7 @@ mod hooks_lifecycle;
 mod loop_parity;
 mod memory_lifecycle;
 mod mode_lock;
+mod model_switch;
 mod pipeline;
 mod policy_and_unknown_tools;
 mod prompt_skill_lifecycle;

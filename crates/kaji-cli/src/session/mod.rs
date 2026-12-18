@@ -2992,6 +2992,92 @@ mod tests {
             "gpt-4.1"
         );
     }
+
+    /// `/model` towards a provider kaji does not know, or one with no
+    /// credentials, reports why and leaves the session on its model.
+    #[tokio::test]
+    async fn slash_model_to_an_unusable_provider_keeps_the_current_model() {
+        let _env = env_lock::lock_env([
+            ("OPENAI_API_KEY", Some("test-key")),
+            ("OPENAI_HOST", Some("http://127.0.0.1:9")),
+            ("ANTHROPIC_API_KEY", None),
+            ("KAJI_DISABLE_KEYRING", Some("1")),
+        ]);
+        let data = tempfile::tempdir().unwrap();
+        let session_manager = std::sync::Arc::new(kaji::session::SessionManager::new(
+            data.path().to_path_buf(),
+        ));
+        let session = session_manager
+            .create_session(
+                data.path().to_path_buf(),
+                "cli".to_string(),
+                kaji::session::SessionType::User,
+                KajiMode::Auto,
+            )
+            .await
+            .unwrap();
+        let agent = Agent::with_config(kaji::agents::AgentConfig::new(
+            session_manager,
+            std::sync::Arc::new(kaji::config::permission::PermissionManager::new(
+                data.path().join("permissions"),
+            )),
+            None,
+            KajiMode::Auto,
+            true,
+            kaji::agents::KajiPlatform::KajiCli,
+        ));
+        let provider = kaji::providers::create("openai", Vec::new()).await.unwrap();
+        agent
+            .update_provider(
+                provider,
+                kaji_providers::model::ModelConfig::new("gpt-4.1"),
+                &session.id,
+            )
+            .await
+            .unwrap();
+        let mut cli = CliSession::new(
+            agent,
+            session.id.clone(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            "text".to_string(),
+            false,
+        )
+        .await;
+
+        for provider in ["no-such-provider", "anthropic"] {
+            cli.handle_model(input::ModelCommandOptions {
+                provider: Some(provider.to_string()),
+                model: Some("some-model".to_string()),
+            })
+            .await
+            .unwrap();
+            let saved = cli
+                .agent
+                .config
+                .session_manager
+                .get_session(&session.id, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                cli.agent.provider().await.unwrap().get_name(),
+                "openai",
+                "{provider}"
+            );
+            assert_eq!(saved.provider_name.as_deref(), Some("openai"), "{provider}");
+            assert_eq!(
+                saved
+                    .model_config
+                    .map(|config| config.model_name)
+                    .as_deref(),
+                Some("gpt-4.1"),
+                "{provider}"
+            );
+        }
+    }
     use kaji::config::ExtensionConfig;
     use std::collections::HashMap;
     use std::time::Duration;
