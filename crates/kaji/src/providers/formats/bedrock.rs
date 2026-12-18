@@ -176,6 +176,20 @@ pub fn to_bedrock_message_with_caching(
         .map_err(|err| anyhow!("Failed to construct Bedrock message: {}", err))
 }
 
+/// Bedrock only accepts a `toolUseId` matching `^[a-zA-Z0-9_-]+$`, 64
+/// characters at most; an id carried over from another provider is rewritten
+/// on the tool use and on its result alike.
+pub fn bedrock_tool_use_id(id: &str) -> Cow<'_, str> {
+    kaji_providers::formats::rewrite_tool_id(
+        id,
+        "tooluse_",
+        |c| c.is_ascii_alphanumeric() || c == '_' || c == '-',
+        BEDROCK_TOOL_USE_ID_MAX_LEN,
+    )
+}
+
+const BEDROCK_TOOL_USE_ID_MAX_LEN: usize = 64;
+
 pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::ContentBlock> {
     Ok(match content {
         MessageContent::Text(text) => bedrock::ContentBlock::Text(text.text.to_string()),
@@ -214,7 +228,7 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
             bail!("Error content should not get passed to the provider")
         }
         MessageContent::ToolRequest(tool_req) => {
-            let tool_use_id = tool_req.id.to_string();
+            let tool_use_id = bedrock_tool_use_id(&tool_req.id).into_owned();
             let tool_use = if let Ok(call) = tool_req.tool_call.as_ref() {
                 bedrock::ToolUseBlock::builder()
                     .tool_use_id(tool_use_id)
@@ -235,7 +249,7 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
             bedrock::ContentBlock::ToolUse(tool_use)
         }
         MessageContent::FrontendToolRequest(tool_req) => {
-            let tool_use_id = tool_req.id.to_string();
+            let tool_use_id = bedrock_tool_use_id(&tool_req.id).into_owned();
             let tool_use = if let Ok(call) = tool_req.tool_call.as_ref() {
                 bedrock::ToolUseBlock::builder()
                     .tool_use_id(tool_use_id)
@@ -273,7 +287,7 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
             };
             bedrock::ContentBlock::ToolResult(
                 bedrock::ToolResultBlock::builder()
-                    .tool_use_id(tool_res.id.to_string())
+                    .tool_use_id(bedrock_tool_use_id(&tool_res.id))
                     .status(if tool_res.tool_result.is_ok() {
                         bedrock::ToolResultStatus::Success
                     } else {

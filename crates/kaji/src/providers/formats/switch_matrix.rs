@@ -559,21 +559,6 @@ fn known_red(target: Target, family: &Family, scenario: Scenario) -> bool {
         && signed
         && family.provider != target.provider()
         && scenario != EmptyAssistant;
-    #[cfg(feature = "aws-providers")]
-    let bedrock_ids = target == Target::Bedrock
-        && (matches!(scenario, PunctuatedIds | EmptyId | LongId)
-            || family.provider == "openai_compatible"
-                && matches!(
-                    scenario,
-                    ParallelCalls
-                        | TextAndCall
-                        | Images
-                        | ErrorResult
-                        | UnparseableCall
-                        | UnparseableBesideValidCall
-                ));
-    #[cfg(not(feature = "aws-providers"))]
-    let bedrock_ids = false;
     foreign_signature || databricks_ids || responses_empty_id || google_unparseable || bedrock_ids
 }
 
