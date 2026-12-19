@@ -249,9 +249,26 @@ mod tests {
         Config::new(dir.join("config.yaml"), "kaji-discovery-test").unwrap()
     }
 
+    /// User-scope settings and installed plugins resolve through the
+    /// process-wide `KAJI_PATH_ROOT`, which other tests repoint: hold the env
+    /// lock with a dedicated user home for the whole discovery.
+    fn discover_in_user_home(
+        project: &Path,
+        config: &Config,
+        user_home: &Path,
+    ) -> Vec<DiscoveredPlugin> {
+        let _env = env_lock::lock_env([("KAJI_PATH_ROOT", Some(user_home.to_str().unwrap()))]);
+        discover_enabled_plugins_with_config(Some(project), config)
+    }
+
+    fn discover_with_config(project: &Path, config: &Config) -> Vec<DiscoveredPlugin> {
+        let user_home = tempfile::tempdir().unwrap();
+        discover_in_user_home(project, config, user_home.path())
+    }
+
     fn discover(project: &Path) -> Vec<DiscoveredPlugin> {
         let cfg_dir = tempfile::tempdir().unwrap();
-        discover_enabled_plugins_with_config(Some(project), &test_config(cfg_dir.path()))
+        discover_with_config(project, &test_config(cfg_dir.path()))
     }
 
     #[test]
@@ -340,11 +357,8 @@ mod tests {
             r#"{"enabledPlugins":["demo"]}"#,
         );
 
-        let found = {
-            let _env =
-                env_lock::lock_env([("KAJI_PATH_ROOT", Some(fake_home.path().to_str().unwrap()))]);
-            discover(project)
-        };
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let found = discover_in_user_home(project, &test_config(cfg_dir.path()), fake_home.path());
 
         assert!(
             found.iter().any(|p| p.name == "demo"),
@@ -362,7 +376,7 @@ mod tests {
         let cfg_dir = tempfile::tempdir().unwrap();
         let config = test_config(cfg_dir.path());
 
-        let found = discover_enabled_plugins_with_config(Some(project), &config);
+        let found = discover_with_config(project, &config);
         assert!(found.iter().any(|p| p.name == "demo"));
 
         let entries: HashMap<String, PluginConfigEntry> =
@@ -396,7 +410,7 @@ mod tests {
         let entries = HashMap::from([(key, PluginConfigEntry { enabled: false })]);
         config.set_param(PLUGINS_CONFIG_KEY, entries).unwrap();
 
-        let found = discover_enabled_plugins_with_config(Some(project), &config);
+        let found = discover_with_config(project, &config);
         assert!(found.iter().all(|p| p.name != "demo"));
     }
 
@@ -421,7 +435,7 @@ mod tests {
             )
             .unwrap();
 
-        let found = discover_enabled_plugins_with_config(Some(project), &config);
+        let found = discover_with_config(project, &config);
         assert!(found.iter().any(|p| p.name == "demo"));
 
         let entries: HashMap<String, PluginConfigEntry> =
