@@ -696,9 +696,10 @@ const ALWAYS_SHOWN: [&str; 6] = [
 ];
 
 /// Extra model calls kaji makes only when a setting turns them on.
-const OFF_BY_DEFAULT: [&str; 2] = [
+const OFF_BY_DEFAULT: [&str; 3] = [
     kaji::context_mgmt::TOOL_PAIR_SUMMARIZATION_KEY,
     kaji::kaji::MEMORY_CURATION_KEY,
+    kaji::session::MODEL_SESSION_NAMING_KEY,
 ];
 
 /// Every setting with its value and where it comes from; secrets show as

@@ -24,6 +24,7 @@ pub use export_markdown::{
 pub use extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState, TodoState};
 pub use rage::{generate_rage_bundle, RageBundle};
 pub use redact::redact_text;
+pub use session_naming::MODEL_SESSION_NAMING_KEY;
 pub use session_manager::{
     Session, SessionInsights, SessionManager, SessionNameUpdate, SessionType, SessionUpdateBuilder,
     UsageAggregate, UsageWindows,

@@ -266,6 +266,11 @@ pub const TEAM_SETTINGS: &[Setting] = &[
         "background memory curation with extra model calls",
     ),
     setting(
+        crate::session::MODEL_SESSION_NAMING_KEY,
+        SettingKind::Bool,
+        "session titles written by the model with an extra model call",
+    ),
+    setting(
         "ANTHROPIC_HOST",
         SettingKind::Url,
         "Anthropic-compatible gateway",

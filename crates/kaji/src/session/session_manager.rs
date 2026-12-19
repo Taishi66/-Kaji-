@@ -9,7 +9,8 @@ use crate::recipe::Recipe;
 use crate::session::export_markdown::export_session_to_markdown;
 use crate::session::extension_data::ExtensionData;
 use crate::session::session_naming::{
-    generate_session_name, MSG_COUNT_FOR_SESSION_NAME_GENERATION,
+    generate_session_name, local_session_name, model_session_naming_enabled,
+    MSG_COUNT_FOR_SESSION_NAME_GENERATION,
 };
 use anyhow::{bail, Result};
 use chrono::{DateTime, TimeZone, Utc};
@@ -739,6 +740,26 @@ impl SessionManager {
             return Ok(Some(self.system_generated_name_update(id, name).await?));
         }
 
+        let conversation = session
+            .conversation
+            .ok_or_else(|| anyhow::anyhow!("No messages found"))?;
+
+        let user_message_count = conversation
+            .messages()
+            .iter()
+            .filter(|m| matches!(m.role, Role::User) && m.is_user_visible())
+            .count();
+
+        if !model_session_naming_enabled() && !provider.manages_own_context() {
+            if user_message_count != 1 {
+                return Ok(None);
+            }
+            let Some(name) = local_session_name(&conversation) else {
+                return Ok(None);
+            };
+            return Ok(Some(self.system_generated_name_update(id, name).await?));
+        }
+
         let model_config = match session.model_config.clone() {
             Some(model_config) => model_config,
             None => {
@@ -754,16 +775,6 @@ impl SessionManager {
                 )?
             }
         };
-        let conversation = session
-            .conversation
-            .ok_or_else(|| anyhow::anyhow!("No messages found"))?;
-
-        let user_message_count = conversation
-            .messages()
-            .iter()
-            .filter(|m| matches!(m.role, Role::User) && m.is_user_visible())
-            .count();
-
         let should_generate_name = if provider.manages_own_context() {
             user_message_count == 1
         } else {
@@ -4096,6 +4107,7 @@ mod tests {
 
         add_user_message(&sm, &session.id).await;
 
+        let _guard = env_lock::lock_env([("KAJI_MODEL_SESSION_NAMING", Some("true"))]);
         let update = sm
             .maybe_update_name(&session.id, naming_test_provider())
             .await
@@ -4108,6 +4120,45 @@ mod tests {
         let reloaded = sm.get_session(&session.id, false).await.unwrap();
         assert_eq!(reloaded.name, GENERATED_SESSION_NAME);
         assert!(!reloaded.user_set_name);
+    }
+
+    /// By default the title comes from the first message, and the model is
+    /// never asked: a cloud model would bill the call and receive the
+    /// user's messages for it.
+    #[tokio::test]
+    async fn test_maybe_update_name_titles_locally_without_calling_the_model() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let session = sm
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "New Chat".to_string(),
+                SessionType::User,
+                KajiMode::default(),
+            )
+            .await
+            .unwrap();
+        add_user_message(&sm, &session.id).await;
+
+        let _guard = env_lock::lock_env([("KAJI_MODEL_SESSION_NAMING", None::<&str>)]);
+        let update = sm
+            .maybe_update_name(&session.id, naming_test_provider())
+            .await
+            .unwrap();
+        assert_eq!(
+            update.as_ref().map(|update| update.name.as_str()),
+            Some("hello world"),
+            "the model-written title would read {GENERATED_SESSION_NAME}"
+        );
+
+        add_user_message(&sm, &session.id).await;
+        assert!(
+            sm.maybe_update_name(&session.id, naming_test_provider())
+                .await
+                .unwrap()
+                .is_none(),
+            "the title is set once, from the first message"
+        );
     }
 
     #[tokio::test]

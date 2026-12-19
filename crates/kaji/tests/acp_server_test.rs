@@ -478,6 +478,7 @@ fn test_get_session_info() {
 
 #[test]
 fn test_session_name_update_notification() {
+    let _model_naming = env_lock::lock_env([("KAJI_MODEL_SESSION_NAMING", Some("true"))]);
     run_test(async { run_session_name_update_notification::<AcpServerConnection>().await });
 }
 

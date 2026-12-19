@@ -8,6 +8,51 @@ use crate::{providers::base::Provider, utils::safe_truncate};
 
 pub static MSG_COUNT_FOR_SESSION_NAME_GENERATION: usize = 3;
 
+/// Off by default: a model-written title is an extra call that sends the
+/// user's first messages to the session's model, billed on a metered one.
+/// Without it the title is the start of the first message.
+pub const MODEL_SESSION_NAMING_KEY: &str = "KAJI_MODEL_SESSION_NAMING";
+
+pub fn model_session_naming_enabled() -> bool {
+    crate::config::Config::global()
+        .get_param::<bool>(MODEL_SESSION_NAMING_KEY)
+        .unwrap_or(false)
+}
+
+/// Longest local title, in characters, before the ellipsis.
+const LOCAL_TITLE_MAX_CHARS: usize = 60;
+
+/// A title taken from the first message the user wrote, without any model
+/// call: its first non-empty line, whitespace collapsed, cut at a word
+/// boundary with an ellipsis when it runs long. `None` when the user wrote
+/// no text.
+pub(crate) fn local_session_name(messages: &Conversation) -> Option<String> {
+    let first = get_initial_user_messages(messages).into_iter().next()?;
+    let line = strip_xml_tags(&first)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| !line.is_empty())?;
+    if line.chars().count() <= LOCAL_TITLE_MAX_CHARS {
+        return Some(line);
+    }
+    let mut title = String::new();
+    for word in line.split(' ') {
+        let candidate = if title.is_empty() {
+            word.to_string()
+        } else {
+            format!("{title} {word}")
+        };
+        if candidate.chars().count() > LOCAL_TITLE_MAX_CHARS {
+            break;
+        }
+        title = candidate;
+    }
+    if title.is_empty() {
+        title = line.chars().take(LOCAL_TITLE_MAX_CHARS).collect();
+    }
+    Some(format!("{title}…"))
+}
+
 fn strip_xml_tags(text: &str) -> String {
     static BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)<([a-zA-Z][a-zA-Z0-9_]*)[^>]*>.*?</[a-zA-Z][a-zA-Z0-9_]*>").unwrap()
@@ -179,6 +224,39 @@ pub(crate) async fn generate_session_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_title_is_the_start_of_the_first_message() {
+        let conversation = |texts: &[&str]| {
+            Conversation::new_unvalidated(
+                texts
+                    .iter()
+                    .map(|text| Message::user().with_text(*text))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            local_session_name(&conversation(&["  Fix the   pagination bug  ", "later"]))
+                .as_deref(),
+            Some("Fix the pagination bug")
+        );
+        assert_eq!(
+            local_session_name(&conversation(&[
+                "\n\nWhat does this project do?\nTwo sentences."
+            ]))
+            .as_deref(),
+            Some("What does this project do?")
+        );
+        let long =
+            "Add an optional done=true|false query filter to GET /tasks, with tests and docs";
+        let title = local_session_name(&conversation(&[long])).unwrap();
+        assert_eq!(
+            title,
+            "Add an optional done=true|false query filter to GET /tasks,…"
+        );
+        assert!(title.chars().count() <= LOCAL_TITLE_MAX_CHARS + 1);
+        assert_eq!(local_session_name(&conversation(&["   "])), None);
+    }
 
     #[test]
     fn test_strip_xml_tags() {
