@@ -132,7 +132,10 @@ const DROP_ORDER: [Figure; 6] = [
 /// figure: no call made yet, no tool running, no agent alive.
 /// The context figures the status bar shows: what `/context` reports.
 pub fn status_context(report: &kaji::agents::ContextBreakdown) -> (usize, Option<usize>) {
-    (report.used, Some(report.limit).filter(|limit| *limit > 0))
+    (
+        report.used,
+        Some(report.limit).filter(|limit| *limit > 0 && !report.limit_provisional),
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1132,6 +1135,7 @@ mod tests {
             messages: 432,
             used: 4653,
             limit: 128_000,
+            limit_provisional: false,
             last_reported: None,
             compaction_threshold_pct: 60,
         };

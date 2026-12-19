@@ -456,6 +456,13 @@ pub trait Provider: Send + Sync {
         Ok(model_config.context_limit())
     }
 
+    /// True when the last [`Self::get_context_limit`] for `model_name` could
+    /// not learn the window the server applies and returned a cautious guess:
+    /// what to show is "unknown", not the guess.
+    fn context_limit_is_provisional(&self, _model_name: &str) -> bool {
+        false
+    }
+
     fn retry_config(&self) -> RetryConfig {
         RetryConfig::default()
     }

@@ -26,6 +26,9 @@ pub struct ContextBreakdown {
     pub messages: usize,
     pub used: usize,
     pub limit: usize,
+    /// The provider could not tell the window it applies: `limit` is a
+    /// cautious guess, to be shown as unknown until a reply settles it.
+    pub limit_provisional: bool,
     pub last_reported: Option<usize>,
     /// `0` when auto-compaction is off; an enabled threshold always lands in
     /// `1..=99`.
@@ -135,6 +138,17 @@ impl Agent {
             .conversation
             .unwrap_or_else(crate::conversation::Conversation::empty);
 
+        let (limit, limit_provisional) = match self.provider().await {
+            Ok(provider) => (
+                provider
+                    .get_context_limit(&model_config)
+                    .await
+                    .unwrap_or_else(|_| model_config.context_limit()),
+                provider.context_limit_is_provisional(&model_config.model_name),
+            ),
+            Err(_) => (model_config.context_limit(), false),
+        };
+
         // The recall query must be the one the turn would use: the send path
         // reads it off the repaired conversation, not the stored one
         // (`Agent::prepare_reply_context`).
@@ -142,11 +156,12 @@ impl Agent {
         let memory = match crate::kaji::latest_user_instruction(fixed_conversation.messages()) {
             Some(query) => counter
                 .count_tokens(
-                    &crate::kaji::splice_memory_block(
+                    &crate::kaji::splice_memory_block_within(
                         &system_prompt,
                         session_id,
                         &query,
                         working_dir,
+                        crate::kaji::memory_budget_tokens(limit),
                     )
                     .0,
                 )
@@ -169,13 +184,6 @@ impl Agent {
             super::reply_parts::provider_view_messages(conversation.messages());
         let messages = counter.count_chat_tokens("", provider_view.messages(), &[]);
 
-        let limit = match self.provider().await {
-            Ok(provider) => provider
-                .get_context_limit(&model_config)
-                .await
-                .unwrap_or_else(|_| model_config.context_limit()),
-            Err(_) => model_config.context_limit(),
-        };
         let threshold = crate::config::Config::global()
             .get_param::<f64>("KAJI_AUTO_COMPACT_THRESHOLD")
             .unwrap_or(crate::context_mgmt::DEFAULT_COMPACTION_THRESHOLD);
@@ -199,6 +207,7 @@ impl Agent {
             messages,
             used: system + hints + skills + mcp + own_tools_tokens + memory + messages,
             limit,
+            limit_provisional,
             last_reported,
             compaction_threshold_pct,
         })
@@ -253,6 +262,7 @@ mod tests {
             messages: 0,
             used,
             limit,
+            limit_provisional: false,
             last_reported: None,
             compaction_threshold_pct: threshold,
         }
@@ -338,6 +348,89 @@ mod tests {
         );
         assert_eq!(report.free(), report.limit - report.used);
 
+        Ok(())
+    }
+
+    /// What every request carries before the first message with the
+    /// extensions enabled by default: the fixed share a small local window
+    /// pays on each turn. Run with `--nocapture` to read the per-tool figures.
+    #[tokio::test]
+    async fn the_default_fixed_footprint_is_measured_per_tool() -> Result<()> {
+        crate::kaji::isolate_test_memory_dir();
+        let data_dir = tempfile::tempdir()?;
+        let working_dir = tempfile::tempdir()?;
+        let session_manager = Arc::new(SessionManager::new(data_dir.path().to_path_buf()));
+        let agent = Agent::with_config(AgentConfig::new(
+            Arc::clone(&session_manager),
+            Arc::new(PermissionManager::new(data_dir.path().to_path_buf())),
+            None,
+            KajiMode::default(),
+            false,
+            KajiPlatform::KajiCli,
+        ));
+        let session = session_manager
+            .create_session(
+                working_dir.path().to_path_buf(),
+                "test-fixed-footprint".to_string(),
+                SessionType::Hidden,
+                KajiMode::default(),
+            )
+            .await?;
+        agent
+            .update_provider(
+                Arc::new(MockProvider),
+                ModelConfig::new("test-model"),
+                &session.id,
+            )
+            .await?;
+        let mut defaults: Vec<_> = crate::agents::platform_extensions::PLATFORM_EXTENSIONS
+            .values()
+            .filter(|def| def.default_enabled)
+            .collect();
+        defaults.sort_by_key(|def| def.name);
+        for def in defaults {
+            let config = ExtensionConfig::Platform {
+                name: def.name.to_string(),
+                description: def.description.to_string(),
+                display_name: Some(def.display_name.to_string()),
+                bundled: Some(true),
+                available_tools: Vec::new(),
+            };
+            if let Err(error) = agent.add_extension(config, &session.id).await {
+                eprintln!("{}: not loaded ({error})", def.name);
+            }
+        }
+
+        let (tools, toolshim_tools, system_prompt, _) = agent
+            .assemble_tools_and_prompt(&session.id, working_dir.path())
+            .await?;
+        let counter = create_token_counter().await.map_err(anyhow::Error::msg)?;
+        let mut per_tool: Vec<(String, usize)> = tools
+            .iter()
+            .chain(toolshim_tools.iter())
+            .map(|tool| {
+                (
+                    tool.name.to_string(),
+                    counter.count_tokens_for_tools(std::slice::from_ref(tool)),
+                )
+            })
+            .collect();
+        per_tool.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let all_tools = counter.count_tokens_for_tools(&tools);
+        let system = counter.count_tokens(&system_prompt);
+        eprintln!(
+            "fixed footprint: {} tools, {all_tools} tokens of tool definitions, {system} tokens of system prompt",
+            per_tool.len()
+        );
+        for (name, tokens) in &per_tool {
+            eprintln!("  {tokens:>6}  {name}");
+        }
+
+        assert!(
+            per_tool.len() >= 5,
+            "the default extensions expose their tools: {per_tool:?}"
+        );
+        assert!(system > 0 && all_tools > 0);
         Ok(())
     }
 

@@ -586,13 +586,21 @@ pub fn context_table_lines(
         vec![
             RoledSpan::plain(" "),
             bar_span,
-            RoledSpan::text(format!(
-                " {} / {} ({} %){}",
-                fmt_tokens(used),
-                fmt_tokens(limit),
-                breakdown.used_pct(),
-                auto_compact.as_deref().unwrap_or(" · auto-compact off")
-            )),
+            RoledSpan::text(if breakdown.limit_provisional {
+                format!(
+                    " {} / unknown until first reply{}",
+                    fmt_tokens(used),
+                    auto_compact.as_deref().unwrap_or(" · auto-compact off")
+                )
+            } else {
+                format!(
+                    " {} / {} ({} %){}",
+                    fmt_tokens(used),
+                    fmt_tokens(limit),
+                    breakdown.used_pct(),
+                    auto_compact.as_deref().unwrap_or(" · auto-compact off")
+                )
+            }),
         ],
         vec![RoledSpan::plain("")],
     ];
@@ -908,9 +916,25 @@ mod tests {
             messages: 9_000,
             used: 20_100,
             limit: 200_000,
+            limit_provisional: false,
             last_reported: Some(18_742),
             compaction_threshold_pct: 60,
         }
+    }
+
+    #[test]
+    fn an_unknown_window_is_shown_as_unknown_not_as_a_number() {
+        let breakdown = ContextBreakdown {
+            limit: 4_096,
+            limit_provisional: true,
+            ..fixture_breakdown()
+        };
+        let text = plain_lines(&context_table_lines(&breakdown, "ollama", "local-model"));
+        assert!(
+            text[2].ends_with(" 20,100 / unknown until first reply · auto-compact at 2,457 (60 %)"),
+            "{}",
+            text[2]
+        );
     }
 
     #[test]

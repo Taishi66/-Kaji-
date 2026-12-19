@@ -97,10 +97,19 @@ pub struct OllamaProvider {
     skip_canonical_filtering: bool,
     options: OllamaOptions,
     /// Context window the server applies to each model, as last read from
-    /// `/api/ps`.
+    /// `/api/ps` or `/api/show`.
     #[serde(skip)]
     context_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// Models whose window could not be learned: their limit is a guess.
+    #[serde(skip)]
+    provisional_windows: std::sync::Mutex<std::collections::HashSet<String>>,
 }
+
+/// Window assumed for a model whose window the server does not tell: the
+/// smallest default `ollama serve` applies (4k, 32k or 256k depending on the
+/// memory at hand). Underestimating only compacts early; overestimating lets
+/// the server silently cut the prompt.
+pub const OLLAMA_ASSUMED_CONTEXT_WINDOW: usize = 4_096;
 
 pub struct OllamaProviderBuilder {
     api_client: ApiClient,
@@ -175,6 +184,7 @@ impl OllamaProviderBuilder {
             skip_canonical_filtering: self.skip_canonical_filtering,
             options: self.options,
             context_windows: Default::default(),
+            provisional_windows: Default::default(),
         }
     }
 }
@@ -205,14 +215,17 @@ impl OllamaProvider {
     }
 
     /// The window the server applies to `model`: read again from `/api/ps`
-    /// each time, since a reload can change it, and the last value read while
-    /// the model is unloaded or the server slow to answer.
+    /// each time, since a reload can change it; while the model is unloaded,
+    /// the window `/api/show` says the server would load it with; failing
+    /// both, the last value read.
     async fn applied_context_window(&self, model: &str) -> Option<usize> {
         const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-        let probed = tokio::time::timeout(
-            PROBE_TIMEOUT,
-            fetch_loaded_context_length(&self.api_client, model),
-        )
+        let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
+            match fetch_loaded_context_length(&self.api_client, model).await {
+                Some(window) => Some(window),
+                None => fetch_serving_context_length(&self.api_client, model).await,
+            }
+        })
         .await
         .ok()
         .flatten();
@@ -241,6 +254,61 @@ pub async fn fetch_loaded_context_length(client: &ApiClient, model: &str) -> Opt
     }
     let json: Value = response.json().await.ok()?;
     parse_loaded_context_length(&json, model)
+}
+
+/// The window Ollama would apply to `model` once loaded, from `/api/show`,
+/// which answers without loading it. `None` when the server does not say.
+pub async fn fetch_serving_context_length(client: &ApiClient, model: &str) -> Option<usize> {
+    let response = client
+        .request("api/show")
+        .response_post(&json!({ "model": model }))
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let json: Value = response.json().await.ok()?;
+    parse_serving_context_length(&json)
+}
+
+/// In order: the `serving_context_length` recent servers compute; a `num_ctx`
+/// the model's Modelfile sets, capped by the model's native length; the
+/// native length of a model the server does not run itself (a cloud model,
+/// whose `details.format` is empty). The server's own default depends on the
+/// memory it finds, so a local model with none of these stays unknown.
+fn parse_serving_context_length(json: &Value) -> Option<usize> {
+    let as_usize = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+    if let Some(serving) = json.get("serving_context_length").and_then(as_usize) {
+        return Some(serving);
+    }
+    let native = json
+        .get("model_info")
+        .and_then(Value::as_object)
+        .and_then(|info| {
+            info.iter()
+                .find(|(key, _)| key.ends_with(".context_length"))
+                .and_then(|(_, value)| as_usize(value))
+        });
+    let num_ctx = json
+        .get("parameters")
+        .and_then(Value::as_str)
+        .and_then(|parameters| {
+            parameters.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next() == Some("num_ctx"))
+                    .then(|| words.next()?.parse::<usize>().ok())
+                    .flatten()
+            })
+        });
+    if let Some(num_ctx) = num_ctx {
+        return Some(native.map_or(num_ctx, |native| native.min(num_ctx)));
+    }
+    let runs_elsewhere = json
+        .get("details")
+        .and_then(|details| details.get("format"))
+        .and_then(Value::as_str)
+        == Some("");
+    native.filter(|_| runs_elsewhere)
 }
 
 fn parse_loaded_context_length(json: &Value, model: &str) -> Option<usize> {
@@ -492,7 +560,8 @@ impl Provider for OllamaProvider {
             true,
         )?;
         apply_ollama_options(&mut payload, &self.options, model_config);
-        let mut log = start_log(model_config, &payload)?;
+        let known_window = self.known_context_window(&model_config.model_name);
+        let mut log = start_log(logged_model_config(model_config, known_window), &payload)?;
 
         let first_byte_timeout = match self.options.first_byte_timeout_secs {
             Some(secs) => FirstByteTimeout {
@@ -525,23 +594,34 @@ impl Provider for OllamaProvider {
         let stream_reader = StreamReader::new(StreamBody::from(response).into_bytes_stream());
         let lines: LineStream =
             Box::pin(FramedRead::new(stream_reader, LinesCodec::new()).map_err(Error::from));
-        stream_ollama(
-            lines,
-            self.options.chunk_timeout_secs,
-            log,
-            self.known_context_window(&model_config.model_name),
-        )
+        stream_ollama(lines, self.options.chunk_timeout_secs, log, known_window)
     }
 
     /// The configured limit, capped by the window the server really applies:
     /// Ollama truncates anything beyond it, whatever kaji believes.
     async fn get_context_limit(&self, model_config: &ModelConfig) -> Result<usize, ProviderError> {
-        let applied = self.applied_context_window(&model_config.model_name).await;
-        Ok(match (model_config.context_limit, applied) {
-            (Some(configured), Some(applied)) => configured.min(applied),
-            (None, Some(applied)) => applied,
-            _ => model_config.context_limit(),
-        })
+        let model = &model_config.model_name;
+        let applied = self.applied_context_window(model).await;
+        let limit = match (model_config.context_limit, applied) {
+            (Some(configured), Some(applied)) => Some(configured.min(applied)),
+            (None, Some(applied)) => Some(applied),
+            (Some(configured), None) => Some(configured),
+            (None, None) => None,
+        };
+        if let Ok(mut provisional) = self.provisional_windows.lock() {
+            if limit.is_some() {
+                provisional.remove(model);
+            } else {
+                provisional.insert(model.clone());
+            }
+        }
+        Ok(limit.unwrap_or(OLLAMA_ASSUMED_CONTEXT_WINDOW))
+    }
+
+    fn context_limit_is_provisional(&self, model_name: &str) -> bool {
+        self.provisional_windows
+            .lock()
+            .is_ok_and(|provisional| provisional.contains(model_name))
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
@@ -674,6 +754,15 @@ fn stream_ollama(
             yield (message, usage);
         }
     }))
+}
+
+/// The model config as the request log records it: with the window the
+/// server applies when the config itself names none, so a log reader sees the
+/// limit the request ran under rather than `null`.
+fn logged_model_config(model_config: &ModelConfig, applied_window: Option<usize>) -> ModelConfig {
+    let mut logged = model_config.clone();
+    logged.context_limit = logged.context_limit.or(applied_window);
+    logged
 }
 
 fn is_reply(message: &Message) -> bool {
@@ -1100,8 +1189,110 @@ mod tests {
                 .get_context_limit(&ModelConfig::new("other-model"))
                 .await
                 .unwrap(),
-            crate::model::DEFAULT_CONTEXT_LIMIT,
-            "a model that is not loaded keeps the configured limit"
+            OLLAMA_ASSUMED_CONTEXT_WINDOW,
+            "a model the server says nothing about gets the cautious window, not 128k"
+        );
+        assert!(provider.context_limit_is_provisional("other-model"));
+        assert!(!provider.context_limit_is_provisional(GEMMA));
+        assert_eq!(
+            provider
+                .get_context_limit(
+                    &ModelConfig::new("other-model").with_context_limit(Some(65_536))
+                )
+                .await
+                .unwrap(),
+            65_536,
+            "a configured limit is kept while the server says nothing"
+        );
+        assert!(!provider.context_limit_is_provisional("other-model"));
+    }
+
+    /// `/api/show` for a local model, as Ollama 0.40 answers it.
+    fn shown_model(serving: Option<usize>, parameters: Option<&str>, format: &str) -> Value {
+        let mut shown = json!({
+            "details": {"format": format, "family": "testarch"},
+            "model_info": {"general.architecture": "testarch", "testarch.context_length": 262_144},
+            "capabilities": ["completion", "tools"],
+        });
+        if let Some(serving) = serving {
+            shown["serving_context_length"] = json!(serving);
+        }
+        if let Some(parameters) = parameters {
+            shown["parameters"] = json!(parameters);
+        }
+        shown
+    }
+
+    async fn ollama_server_with_show(show: Value) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = ollama_server(json!({"models": []}), None).await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(show))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn an_unloaded_model_gets_the_window_the_server_would_load_it_with() {
+        for (show, expected) in [
+            (
+                shown_model(Some(16_384), Some("temperature 1"), "gguf"),
+                16_384,
+            ),
+            (
+                shown_model(
+                    None,
+                    Some("num_ctx                        32768\ntop_p 0.8"),
+                    "gguf",
+                ),
+                32_768,
+            ),
+            (shown_model(None, None, ""), 262_144),
+        ] {
+            let server = ollama_server_with_show(show.clone()).await;
+            let provider = local_provider(&server);
+            assert_eq!(
+                provider
+                    .get_context_limit(&ModelConfig::new("unloaded-model"))
+                    .await
+                    .unwrap(),
+                expected,
+                "{show}"
+            );
+            assert!(!provider.context_limit_is_provisional("unloaded-model"));
+        }
+
+        let server =
+            ollama_server_with_show(shown_model(None, Some("temperature 1"), "gguf")).await;
+        let provider = local_provider(&server);
+        assert_eq!(
+            provider
+                .get_context_limit(&ModelConfig::new("unloaded-model"))
+                .await
+                .unwrap(),
+            OLLAMA_ASSUMED_CONTEXT_WINDOW,
+            "the server's default depends on its memory: unknown, so cautious"
+        );
+        assert!(provider.context_limit_is_provisional("unloaded-model"));
+    }
+
+    #[test]
+    fn the_request_log_records_the_applied_window_when_the_config_has_none() {
+        assert_eq!(
+            logged_model_config(&ModelConfig::new("unloaded-model"), Some(16_384)).context_limit,
+            Some(16_384)
+        );
+        assert_eq!(
+            logged_model_config(
+                &ModelConfig::new("unloaded-model").with_context_limit(Some(8_192)),
+                Some(16_384)
+            )
+            .context_limit,
+            Some(8_192)
         );
     }
 
