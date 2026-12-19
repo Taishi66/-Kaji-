@@ -13373,7 +13373,7 @@ mod tests {
         ] {
             assert!(!is_chat_model(id), "{id}");
         }
-        for id in ["gemma4:26b-a4b-it-mtp-q4_K_M", "glm-5.2:cloud", "qwen3:8b"] {
+        for id in ["gemma4:31b", "glm-5.2:cloud", "qwen3:8b"] {
             assert!(is_chat_model(id), "{id}");
         }
     }

@@ -1153,7 +1153,7 @@ mod tests {
         OllamaProviderBuilder::new(api_client).build()
     }
 
-    const GEMMA: &str = "gemma4:26b-a4b-it-mtp-q4_K_M";
+    const GEMMA: &str = "gemma4:31b";
 
     #[tokio::test]
     async fn the_context_limit_is_the_window_the_server_applies() {
