@@ -7,7 +7,7 @@ use crate::conversation::message::{Message, ToolRequest};
 use crate::permission::grants::{call_allowed_by_any, without_cd_prefix, GrantRule, Spec};
 use crate::permission::permission_judge::{detect_read_only_requests, PermissionCheckResult};
 use crate::permission::policy_refusal::{PolicyRefusal, RuleKind};
-use crate::permission::read_only_commands::{is_read_only_command_line, path_stays_inside};
+use crate::permission::read_only_commands::{is_read_only_command_line, path_reads_freely};
 use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -53,11 +53,12 @@ fn is_read_tool(tool_name: &str) -> bool {
     canonical_tool_name(tool_name) == "read"
 }
 
-/// A `read` of a file inside the working directory, links followed.
+/// A `read` of a file inside the working directory, links followed, that is
+/// no credential file.
 fn reads_inside(arguments: Option<&JsonObject>, working_dir: Option<&Path>) -> bool {
     let path = argument(arguments, "path").and_then(serde_json::Value::as_str);
     match (path, working_dir) {
-        (Some(path), Some(working_dir)) => path_stays_inside(path, working_dir),
+        (Some(path), Some(working_dir)) => path_reads_freely(path, working_dir),
         _ => false,
     }
 }
@@ -1019,6 +1020,11 @@ mod smart_approve_reads_tests {
         std::fs::create_dir_all(working_dir.join("app")).unwrap();
         std::fs::write(working_dir.join("README.md"), "readme").unwrap();
         std::fs::write(root.path().join("secret"), "outside").unwrap();
+        std::fs::create_dir_all(working_dir.join("config")).unwrap();
+        std::fs::write(working_dir.join(".env"), "TOKEN=x").unwrap();
+        std::fs::write(working_dir.join("config/secrets.yaml"), "token: x").unwrap();
+        std::os::unix::fs::symlink(working_dir.join(".env"), working_dir.join("notes.txt"))
+            .unwrap();
         let working_dir = working_dir.canonicalize().unwrap();
         let permission_manager = Arc::new(PermissionManager::new(root.path().join("config")));
         let session_manager = Arc::new(crate::session::SessionManager::new(
@@ -1078,14 +1084,12 @@ mod smart_approve_reads_tests {
         }
     }
 
-    const READS: [&str; 12] = [
+    const READS: [&str; 10] = [
         "ls",
         "ls -la app",
         "cat README.md",
         "head -n 5 README.md",
-        "git status",
-        "git diff",
-        "git log --oneline -3",
+        "grep -rn TOKEN .",
         "find . -name '*.md'",
         "grep -rn readme . | head -5",
         "cd {wd} && cat README.md",
@@ -1093,7 +1097,20 @@ mod smart_approve_reads_tests {
         "wc -l README.md; pwd",
     ];
 
-    const STILL_ASKED: [&str; 18] = [
+    const STILL_ASKED: [&str; 31] = [
+        "git status",
+        "git diff",
+        "git log --oneline -3",
+        "git show HEAD",
+        "git branch --list",
+        "git rev-parse --show-toplevel",
+        "cat .env",
+        "cat .ENV",
+        "cat README.md .env",
+        "cat notes.txt",
+        "grep TOKEN config/secrets.yaml",
+        "head -n 1 config/SECRETS.yaml",
+        "cd config && cat secrets.yaml",
         "cat README.md > copy.md",
         "find . -delete",
         "git status; rm -rf .",
@@ -1255,6 +1272,24 @@ mod smart_approve_reads_tests {
                 InspectionAction::RequireApproval(None),
                 "{outside}"
             );
+        }
+    }
+
+    /// A credential file asks in SmartApprove whatever reads it, the read tool
+    /// included, through a link or another case alike; Approve asks as before.
+    #[tokio::test]
+    async fn credential_files_are_never_read_without_asking() {
+        let fixture = fixture().await;
+        for path in [".env", ".Env", "notes.txt", "config/secrets.yaml"] {
+            for mode in [KajiMode::SmartApprove, KajiMode::Approve] {
+                assert_eq!(
+                    fixture
+                        .inspect("read", object!({ "path": path }), mode)
+                        .await,
+                    InspectionAction::RequireApproval(None),
+                    "{path} in {mode:?}"
+                );
+            }
         }
     }
 

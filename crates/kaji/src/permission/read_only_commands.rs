@@ -1,6 +1,13 @@
 //! Shell command lines SmartApprove lets run without asking, decided locally
 //! and without a model: a narrow list of commands that only read, joined by
-//! `&&`, `;` or `|`, whose paths all stay inside the working directory.
+//! `&&`, `;` or `|`, whose paths all stay inside the working directory and
+//! name no credential file.
+//!
+//! `git` is left out on purpose: the repository's own configuration
+//! (`core.fsmonitor`, `diff.external`, textconv drivers, `pager.<cmd>`,
+//! `log.showSignature` with `gpg.program`, trace2 targets) can make any git
+//! command run a program or write a file, so no form of it can be vouched for
+//! from the command line alone.
 //!
 //! Anything the analysis cannot vouch for answers `false`, which keeps the
 //! question for the user: a construct it does not parse, an option it does
@@ -9,27 +16,10 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::permission::grants::split_shell_stages;
+use crate::permission::secret_files::looks_like_a_secret;
 
-const READ_ONLY_COMMANDS: [&str; 14] = [
-    "ls", "cat", "head", "tail", "wc", "pwd", "find", "grep", "rg", "git", "stat", "file", "which",
-    "tree",
-];
-
-const GIT_SUBCOMMANDS: [&str; 6] = ["status", "diff", "log", "show", "branch", "rev-parse"];
-
-/// Options of `git branch` that list without creating, moving or deleting.
-const GIT_BRANCH_LISTING_OPTIONS: [&str; 11] = [
-    "--list",
-    "-l",
-    "-a",
-    "--all",
-    "-r",
-    "--remotes",
-    "-v",
-    "-vv",
-    "--verbose",
-    "--show-current",
-    "--no-color",
+const READ_ONLY_COMMANDS: [&str; 13] = [
+    "ls", "cat", "head", "tail", "wc", "pwd", "find", "grep", "rg", "stat", "file", "which", "tree",
 ];
 
 /// Shells whose `-c` syntax the analysis follows.
@@ -74,7 +64,7 @@ pub fn is_read_only_command_line(command: &str, working_dir: &Path) -> bool {
             if !prefix || target.starts_with('-') {
                 return false;
             }
-            match resolve_inside(target, &cwd, &root) {
+            match readable_inside(target, &cwd, &root) {
                 Some(directory) if directory.is_dir() => cwd = directory,
                 _ => return false,
             }
@@ -94,12 +84,21 @@ pub fn is_read_only_command_line(command: &str, working_dir: &Path) -> bool {
 }
 
 /// Whether `path`, relative to `working_dir` unless absolute, names a place
-/// inside `working_dir` once symbolic links are followed.
-pub fn path_stays_inside(path: &str, working_dir: &Path) -> bool {
+/// inside `working_dir` once symbolic links are followed, and no credential
+/// file either as written or once resolved.
+pub fn path_reads_freely(path: &str, working_dir: &Path) -> bool {
     let Ok(root) = working_dir.canonicalize() else {
         return false;
     };
-    resolve_inside(path, &root, &root).is_some()
+    readable_inside(path, &root, &root).is_some()
+}
+
+/// [`resolve_inside`], refusing a credential file as written or resolved.
+fn readable_inside(path: &str, cwd: &Path, root: &Path) -> Option<PathBuf> {
+    if looks_like_a_secret(Path::new(path)) {
+        return None;
+    }
+    resolve_inside(path, cwd, root).filter(|resolved| !looks_like_a_secret(resolved))
 }
 
 fn runs_under_a_posix_shell() -> bool {
@@ -233,62 +232,29 @@ fn reads_only(name: &str, arguments: &[String]) -> bool {
         "tail" => !short_cluster_has(&['f', 'F']) && !long_option_is(&["--follow", "--retry"]),
         "tree" => !short_cluster_has(&['o', 'R', 'H']) && !long_option_is(&["--fromfile"]),
         "file" => !short_cluster_has(&['C']) && !long_option_is(&["--compile"]),
-        "git" => git_reads_only(arguments),
         _ => true,
     }
 }
 
-fn git_reads_only(arguments: &[String]) -> bool {
-    let Some(subcommand) = arguments.first() else {
-        return false;
-    };
-    if !GIT_SUBCOMMANDS.contains(&subcommand.as_str()) {
-        return false;
-    }
-    let rest = &arguments[1..];
-    let writes_a_file_or_runs_a_tool = rest.iter().any(|argument| {
-        argument == "-o"
-            || argument.starts_with("--output")
-            || argument == "--ext-diff"
-            || argument.starts_with("--exec")
-    });
-    if writes_a_file_or_runs_a_tool {
-        return false;
-    }
-    if subcommand != "branch" {
-        return true;
-    }
-    let lists = rest
-        .iter()
-        .any(|argument| argument == "--list" || argument == "-l");
-    rest.iter().all(|argument| {
-        if argument.starts_with('-') {
-            GIT_BRANCH_LISTING_OPTIONS.contains(&argument.as_str())
-                || argument.starts_with("--sort=")
-                || argument.starts_with("--format=")
-        } else {
-            lists
-        }
-    })
-}
-
-/// A word naming a path must stay inside the working directory; an option
-/// is checked on the value it carries after `=`, and a short option that
-/// glues a path to itself is refused outright.
+/// A word naming a path must stay inside the working directory and name no
+/// credential file; an option is checked on the value it carries after `=`,
+/// a short option that glues a path to itself is refused outright, and one
+/// that glues a credential file name is refused too.
 fn argument_stays_inside(argument: &str, cwd: &Path, root: &Path) -> bool {
     if argument == "-" || argument == "--" {
         return true;
     }
     if let Some(option) = argument.strip_prefix("--") {
         return match option.split_once('=') {
-            Some((_, value)) if !value.is_empty() => resolve_inside(value, cwd, root).is_some(),
+            Some((_, value)) if !value.is_empty() => readable_inside(value, cwd, root).is_some(),
             _ => true,
         };
     }
     if argument.starts_with('-') {
-        return !argument.contains('/');
+        let glued = argument.get(2..).unwrap_or_default();
+        return !argument.contains('/') && !looks_like_a_secret(Path::new(glued));
     }
-    resolve_inside(argument, cwd, root).is_some()
+    readable_inside(argument, cwd, root).is_some()
 }
 
 /// Resolves `path` against `cwd`, following links in the part that exists,
@@ -336,6 +302,10 @@ mod tests {
         std::fs::write(root.path().join("secret"), "outside").unwrap();
         std::os::unix::fs::symlink(root.path().join("secret"), dir.join("escape")).unwrap();
         std::os::unix::fs::symlink(root.path(), dir.join("up")).unwrap();
+        std::fs::write(dir.join(".env"), "TOKEN=x").unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink(dir.join(".env"), dir.join("innocent.txt")).unwrap();
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
         let dir = dir.canonicalize().unwrap();
         Workspace { _root: root, dir }
     }
@@ -354,14 +324,6 @@ mod tests {
     #[test_case("tail -n 5 README.md"; "tail")]
     #[test_case("wc -l app/server.py README.md"; "wc")]
     #[test_case("pwd"; "pwd")]
-    #[test_case("git status"; "git_status")]
-    #[test_case("git status --short"; "git_status_short")]
-    #[test_case("git diff HEAD~1 -- app"; "git_diff_revision")]
-    #[test_case("git log --oneline -5"; "git_log")]
-    #[test_case("git show HEAD:app/server.py"; "git_show")]
-    #[test_case("git branch --list"; "git_branch_list")]
-    #[test_case("git branch -a -v"; "git_branch_all")]
-    #[test_case("git rev-parse --show-toplevel"; "git_rev_parse")]
     #[test_case("find . -name '*.py' -type f"; "find_quoted_glob")]
     #[test_case("grep -rn \"title\" app | head -20"; "grep_piped_to_head")]
     #[test_case("rg -n validate app; pwd"; "rg_then_pwd")]
@@ -372,6 +334,9 @@ mod tests {
     #[test_case("tree app"; "tree")]
     #[test_case("cat {wd}/README.md"; "absolute_path_inside")]
     #[test_case("  ls    app  "; "irregular_spacing")]
+    #[test_case("cat a.txt"; "plain_file_next_to_secrets")]
+    #[test_case("grep -rn TOKEN ."; "recursive_grep_of_the_working_directory")]
+    #[test_case("rg TOKEN"; "rg_without_a_path")]
     fn reads_inside_the_working_directory(command: &str) {
         assert!(classify(command), "{command} should run without asking");
     }
@@ -425,6 +390,14 @@ mod tests {
     #[test_case("rg -L x"; "rg_follow")]
     #[test_case("tree -o out.txt"; "tree_output")]
     #[test_case("file -C -m magic"; "file_compile")]
+    #[test_case("git status"; "git_status")]
+    #[test_case("git status --short"; "git_status_short")]
+    #[test_case("git diff HEAD~1 -- app"; "git_diff_revision")]
+    #[test_case("git log --oneline -5"; "git_log")]
+    #[test_case("git show HEAD:app/server.py"; "git_show")]
+    #[test_case("git branch --list"; "git_branch_list")]
+    #[test_case("git branch -a -v"; "git_branch_all")]
+    #[test_case("git rev-parse --show-toplevel"; "git_rev_parse")]
     #[test_case("git branch new-feature"; "git_branch_create")]
     #[test_case("git branch -D main"; "git_branch_delete")]
     #[test_case("git diff --output=patch.txt"; "git_diff_output")]
@@ -437,6 +410,21 @@ mod tests {
     #[test_case("ls |& cat"; "pipe_stderr")]
     #[test_case("ls &&"; "dangling_operator")]
     #[test_case("cat {app,README.md}"; "brace_expansion")]
+    #[test_case("cat .env"; "dotenv")]
+    #[test_case("cat .ENV"; "dotenv_other_case")]
+    #[test_case("cat a.txt .env"; "dotenv_after_another_file")]
+    #[test_case("cat app/.env.local"; "dotenv_variant")]
+    #[test_case("cat innocent.txt"; "symlink_to_dotenv")]
+    #[test_case("head -n 3 certs/server.pem"; "pem")]
+    #[test_case("tail Credentials.json"; "credentials_other_case")]
+    #[test_case("grep token config/secrets.yaml"; "grep_secrets_file")]
+    #[test_case("rg password .aws"; "rg_cloud_credentials")]
+    #[test_case("find .ssh"; "find_ssh_directory")]
+    #[test_case("grep -f.env README.md"; "glued_secret_file")]
+    #[test_case("grep --file=.npmrc README.md"; "long_option_secret_file")]
+    #[test_case("cd .ssh && ls"; "cd_into_ssh")]
+    #[test_case("cat id_ed25519"; "ssh_key")]
+    #[test_case("cat .docker/config.json"; "docker_config")]
     fn still_asks(command: &str) {
         assert!(!classify(command), "{command} must still ask");
     }
@@ -466,11 +454,26 @@ mod tests {
     #[test]
     fn paths_resolve_through_links_for_the_read_tool() {
         let workspace = workspace();
-        assert!(path_stays_inside("app/server.py", &workspace.dir));
-        assert!(path_stays_inside("app/new.py", &workspace.dir));
-        assert!(!path_stays_inside("escape", &workspace.dir));
-        assert!(!path_stays_inside("up/secret", &workspace.dir));
-        assert!(!path_stays_inside("/etc/hosts", &workspace.dir));
-        assert!(!path_stays_inside("../secret", &workspace.dir));
+        assert!(path_reads_freely("app/server.py", &workspace.dir));
+        assert!(path_reads_freely("app/new.py", &workspace.dir));
+        assert!(!path_reads_freely("escape", &workspace.dir));
+        assert!(!path_reads_freely("up/secret", &workspace.dir));
+        assert!(!path_reads_freely("/etc/hosts", &workspace.dir));
+        assert!(!path_reads_freely("../secret", &workspace.dir));
+    }
+
+    #[test]
+    fn the_read_tool_does_not_read_credential_files_freely() {
+        let workspace = workspace();
+        for path in [
+            ".env",
+            ".Env",
+            "innocent.txt",
+            "config/secrets.yaml",
+            ".ssh/known_hosts",
+            "certs/server.pem",
+        ] {
+            assert!(!path_reads_freely(path, &workspace.dir), "{path}");
+        }
     }
 }
