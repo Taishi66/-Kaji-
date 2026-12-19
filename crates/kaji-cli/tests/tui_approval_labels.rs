@@ -14,6 +14,7 @@ fn a_whole_tool_grant_is_labelled_in_english() {
         prompt: None,
         origin: None,
         delegated: None,
+        working_dir: None,
     };
     assert_eq!(request.grant_label(), "every tree call");
 }

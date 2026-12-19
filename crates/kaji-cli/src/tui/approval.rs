@@ -580,6 +580,7 @@ mod tests {
         ToolApprovalRequest {
             origin: None,
             delegated: None,
+            working_dir: None,
             id: "r".to_string(),
             tool_name: tool_name.to_string(),
             arguments,

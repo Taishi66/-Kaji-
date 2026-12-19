@@ -1788,6 +1788,7 @@ async fn event_loop(
                         kaji_mode: request.kaji_mode,
                         reason_reaches_model: request.reason_reaches_model,
                     }),
+                    working_dir: None,
                 });
             }
             _ = tick.tick(), if app.turn_active || app.turn_pending || app.seal_unfolded() => {}

@@ -75,6 +75,7 @@ fn shell_approval(command: &str) -> ToolApprovalRequest {
     ToolApprovalRequest {
         origin: None,
         delegated: None,
+        working_dir: None,
         id: "req-1".to_string(),
         tool_name: "shell".to_string(),
         arguments: serde_json::json!({ "command": command })

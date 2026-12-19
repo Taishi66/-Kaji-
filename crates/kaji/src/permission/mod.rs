@@ -4,6 +4,7 @@ pub mod permission_inspector;
 pub mod permission_judge;
 pub mod permission_store;
 pub mod policy_refusal;
+pub mod read_only_commands;
 
 pub use kaji_providers::permission::{Permission, PermissionConfirmation};
 pub mod permission_confirmation {

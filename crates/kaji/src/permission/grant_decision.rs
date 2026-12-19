@@ -3,7 +3,7 @@
 use rmcp::model::JsonObject;
 
 use crate::config::permission::PermissionLevel;
-use crate::permission::grants::derive_grant_spec;
+use crate::permission::grants::derive_grant_spec_in;
 use crate::permission::Permission;
 use crate::tool_inspection::ToolInspectionManager;
 
@@ -24,13 +24,19 @@ pub async fn apply_grant_decision(
     {
         return;
     }
+    let derive = || async {
+        let working_dir = tool_inspection_manager
+            .session_working_dir(session_id)
+            .await;
+        derive_grant_spec_in(tool_name, arguments, working_dir.as_deref())
+    };
     match permission {
         Permission::AllowSession => {
-            let spec = derive_grant_spec(tool_name, arguments);
+            let spec = derive().await;
             tool_inspection_manager.grant_for_session(session_id, tool_name, spec.as_ref());
         }
         Permission::AlwaysAllow => {
-            let spec = derive_grant_spec(tool_name, arguments);
+            let spec = derive().await;
             tool_inspection_manager
                 .add_user_grant(tool_name, spec.as_ref())
                 .await;

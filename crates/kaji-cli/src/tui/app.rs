@@ -23,7 +23,7 @@ use kaji::conversation::message::{
     ActionRequiredData, Message, MessageContentBlock, SystemNotificationType,
 };
 use kaji::conversation::Conversation;
-use kaji::permission::grants::{derive_grant_spec, is_shell_tool};
+use kaji::permission::grants::{derive_grant_spec_in, is_shell_tool};
 use kaji::permission::policy_refusal::policy_refusal_headline;
 use kaji::permission::Permission;
 use kaji::providers::base::ProviderUsage;
@@ -286,6 +286,9 @@ pub struct ToolApprovalRequest {
     pub origin: Option<String>,
     /// Where and how a delegated agent's call runs, when it is one.
     pub delegated: Option<DelegatedCall>,
+    /// The directory the call runs in, set when the dialog opens: a shell
+    /// command opening with `cd` into it is granted without that prefix.
+    pub working_dir: Option<std::path::PathBuf>,
 }
 
 /// A delegated agent's call runs in its own directory, under its own mode;
@@ -301,7 +304,11 @@ impl ToolApprovalRequest {
     /// What `s`/`a` would actually persist, in the same serialized form the
     /// permission lists store — derived by the core, never re-derived here.
     pub fn grant_label(&self) -> String {
-        match derive_grant_spec(&self.tool_name, Some(&self.arguments)) {
+        match derive_grant_spec_in(
+            &self.tool_name,
+            Some(&self.arguments),
+            self.working_dir.as_deref(),
+        ) {
             Some(spec) => spec.to_string(),
             None => format!("every {} call", self.tool_name),
         }
@@ -4084,7 +4091,15 @@ impl App {
     /// been quiet for `approval_guard` since it opened and since the last key,
     /// and, when the composer held unsent text as it opened, only after the
     /// user gave it the keyboard with F4 (Esc still denies).
-    pub fn open_tool_approval(&mut self, request: ToolApprovalRequest) {
+    pub fn open_tool_approval(&mut self, mut request: ToolApprovalRequest) {
+        if request.working_dir.is_none() {
+            request.working_dir = Some(
+                request
+                    .delegated
+                    .as_ref()
+                    .map_or_else(|| self.working_dir.clone(), |call| call.working_dir.clone()),
+            );
+        }
         if self.tool_approval.is_some() {
             self.approval_queue.push_back(request);
             return;
@@ -5490,6 +5505,7 @@ impl App {
                             prompt: prompt.clone(),
                             origin: None,
                             delegated: None,
+                            working_dir: None,
                         });
                     }
                 }
@@ -9850,6 +9866,35 @@ mod tests {
         assert!(app.tool_approval.is_some(), "the modal must stay open");
     }
 
+    /// A model that opens its command with `cd <working dir> &&` gets the
+    /// same rule as without it, as the core stores it; a `cd` elsewhere keeps
+    /// the whole line exact.
+    #[test]
+    fn a_cd_into_the_working_directory_is_left_out_of_the_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let working_dir = root.path().canonicalize().unwrap();
+        let mut app = App::new(None);
+        app.set_working_dir(working_dir.clone());
+        let command = format!("cd {} && cargo test -p kaji", working_dir.display());
+        open_approval(&mut app, "shell", object!({ "command": command }));
+        assert_eq!(
+            app.tool_approval.as_ref().expect("open").grant_label(),
+            "cargo test *"
+        );
+
+        let mut app = App::new(None);
+        app.set_working_dir(working_dir);
+        open_approval(
+            &mut app,
+            "shell",
+            object!({ "command": "cd / && cargo test -p kaji" }),
+        );
+        assert_eq!(
+            app.tool_approval.as_ref().expect("open").grant_label(),
+            "cd / && cargo test -p kaji"
+        );
+    }
+
     /// The label must be the core's own serialized grant, not a TUI
     /// paraphrase: `s`/`a` persist exactly what this line promises.
     #[test]
@@ -9990,6 +10035,7 @@ mod tests {
             prompt: None,
             origin: None,
             delegated: None,
+            working_dir: None,
         };
         let expected = [
             Action::ToolAnswer(Permission::AllowOnce),
@@ -10385,6 +10431,7 @@ mod tests {
                 kaji_mode: KajiMode::Auto,
                 reason_reaches_model: true,
             }),
+            working_dir: None,
         });
         let detail = app.approval_detail.clone().unwrap();
         assert!(

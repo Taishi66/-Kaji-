@@ -4,14 +4,16 @@ use crate::agents::types::SharedProvider;
 use crate::config::permission::PermissionLevel;
 use crate::config::{KajiMode, PermissionManager};
 use crate::conversation::message::{Message, ToolRequest};
-use crate::permission::grants::{call_allowed_by_any, GrantRule, Spec};
+use crate::permission::grants::{call_allowed_by_any, without_cd_prefix, GrantRule, Spec};
 use crate::permission::permission_judge::{detect_read_only_requests, PermissionCheckResult};
 use crate::permission::policy_refusal::{PolicyRefusal, RuleKind};
+use crate::permission::read_only_commands::{is_read_only_command_line, path_stays_inside};
 use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
 use anyhow::Result;
 use async_trait::async_trait;
 use rmcp::model::{JsonObject, Tool};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 /// Permission Inspector that handles tool permission checking
@@ -37,6 +39,50 @@ fn is_process_control(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
         && argument(arguments, "action")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|action| matches!(action, "read" | "wait" | "list" | "stop"))
+}
+
+/// Tools that only change the session's own bookkeeping, never a file or the
+/// outside world.
+const SESSION_STATE_TOOLS: [&str; 1] = ["todo__todo_write"];
+
+fn is_session_state_tool(tool_name: &str) -> bool {
+    SESSION_STATE_TOOLS.contains(&canonical_tool_name(tool_name).as_str())
+}
+
+fn is_read_tool(tool_name: &str) -> bool {
+    canonical_tool_name(tool_name) == "read"
+}
+
+/// A `read` of a file inside the working directory, links followed.
+fn reads_inside(arguments: Option<&JsonObject>, working_dir: Option<&Path>) -> bool {
+    let path = argument(arguments, "path").and_then(serde_json::Value::as_str);
+    match (path, working_dir) {
+        (Some(path), Some(working_dir)) => path_stays_inside(path, working_dir),
+        _ => false,
+    }
+}
+
+/// A foreground `shell` call whose whole command line only reads inside the
+/// working directory.
+fn is_read_only_shell_call(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+    working_dir: Option<&Path>,
+) -> bool {
+    let foreground = ["background", "stdin"].iter().all(|flag| {
+        argument(arguments, flag)
+            .and_then(serde_json::Value::as_bool)
+            .is_none_or(|set| !set)
+    });
+    let command = argument(arguments, "command").and_then(serde_json::Value::as_str);
+    match (command, working_dir) {
+        (Some(command), Some(working_dir)) => {
+            canonical_tool_name(tool_name) == "shell"
+                && foreground
+                && is_read_only_command_line(command, working_dir)
+        }
+        _ => false,
+    }
 }
 
 fn is_background_shell(tool_name: &str, arguments: Option<&JsonObject>) -> bool {
@@ -95,6 +141,34 @@ impl PermissionInspector {
         };
         let rules: Vec<GrantRule> = rules.iter().cloned().collect();
         call_allowed_by_any(&rules, tool_name, arguments)
+    }
+
+    /// Session grants, then persisted grants, on the call as made and on the
+    /// call without a redundant `cd <working dir> &&` prefix.
+    fn granted(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        arguments: Option<&JsonObject>,
+        working_dir: Option<&Path>,
+    ) -> bool {
+        let allows = |arguments: Option<&JsonObject>| {
+            self.session_allows(session_id, tool_name, arguments)
+                || self
+                    .permission_manager
+                    .is_call_allowed(tool_name, arguments)
+        };
+        allows(arguments)
+            || without_cd_prefix(tool_name, arguments, working_dir)
+                .is_some_and(|stripped| allows(Some(&stripped)))
+    }
+
+    pub async fn session_working_dir(&self, session_id: &str) -> Option<std::path::PathBuf> {
+        self.session_manager
+            .get_session(session_id, false)
+            .await
+            .ok()
+            .map(|session| session.working_dir)
     }
 
     // readonly_tools is per-agent to avoid concurrent session clobbering; write-annotated
@@ -226,13 +300,13 @@ impl ToolInspector for PermissionInspector {
             })
             .collect();
         let checked_paths: HashSet<_> = path_requests.iter().map(|(id, _)| id.clone()).collect();
+        let session_working_dir = if kaji_mode == KajiMode::Chat {
+            None
+        } else {
+            self.session_working_dir(session_id).await
+        };
         let path_denials = if kaji_mode != KajiMode::Chat && !path_requests.is_empty() {
-            let working_dir = self
-                .session_manager
-                .get_session(session_id, false)
-                .await
-                .ok()
-                .map(|session| session.working_dir);
+            let working_dir = session_working_dir.clone();
             let manager = Arc::clone(permission_manager);
             let fallback: HashMap<_, _> = path_requests
                 .iter()
@@ -318,24 +392,40 @@ impl ToolInspector for PermissionInspector {
                     KajiMode::Auto => InspectionAction::Allow,
                     KajiMode::Approve | KajiMode::SmartApprove => {
                         // 1. Session grants, then persisted grants
-                        if self.session_allows(session_id, tool_name, arguments)
-                            || permission_manager.is_call_allowed(tool_name, arguments)
-                        {
+                        if self.granted(
+                            session_id,
+                            tool_name,
+                            arguments,
+                            session_working_dir.as_deref(),
+                        ) {
                             InspectionAction::Allow
                         } else if permission_manager.asks_before(tool_name) {
                             InspectionAction::RequireApproval(None)
-                        // 2. Check for a read-only annotation in SmartApprove mode
+                        // 2. In SmartApprove, reads stay unasked only inside the working directory
+                        } else if kaji_mode == KajiMode::SmartApprove && is_read_tool(tool_name) {
+                            if reads_inside(arguments, session_working_dir.as_deref()) {
+                                InspectionAction::Allow
+                            } else {
+                                InspectionAction::RequireApproval(None)
+                            }
+                        // 3. Read-only annotations and local read-only verdicts in SmartApprove mode
                         } else if kaji_mode == KajiMode::SmartApprove
                             && (self.is_readonly_annotated_tool(tool_name)
-                                || is_process_control(tool_name, arguments))
+                                || is_process_control(tool_name, arguments)
+                                || is_session_state_tool(tool_name)
+                                || is_read_only_shell_call(
+                                    tool_name,
+                                    arguments,
+                                    session_working_dir.as_deref(),
+                                ))
                         {
                             InspectionAction::Allow
-                        // 3. Special case for extension management
+                        // 4. Special case for extension management
                         } else if tool_name == MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE {
                             InspectionAction::RequireApproval(Some(
                                 "Extension management requires approval for security".to_string(),
                             ))
-                        // 4. Defer to LLM detection (SmartApprove, uncached or legacy cached allow)
+                        // 5. Defer to LLM detection (SmartApprove, uncached or legacy cached allow)
                         } else if kaji_mode == KajiMode::SmartApprove
                             && matches!(
                                 permission_manager.get_smart_approve_permission(tool_name),
@@ -344,7 +434,7 @@ impl ToolInspector for PermissionInspector {
                         {
                             llm_detect_candidates.push(request);
                             continue;
-                        // 5. Default: require approval for unknown tools
+                        // 6. Default: require approval for unknown tools
                         } else if is_background_shell(tool_name, arguments) {
                             InspectionAction::RequireApproval(Some(
                                 BACKGROUND_SHELL_PROMPT.to_string(),
@@ -365,6 +455,18 @@ impl ToolInspector for PermissionInspector {
                             && is_process_control(tool_name, arguments)
                         {
                             "Reads or stops a process the session started".to_string()
+                        } else if kaji_mode == KajiMode::SmartApprove
+                            && is_session_state_tool(tool_name)
+                        {
+                            "Changes only the session's own state".to_string()
+                        } else if kaji_mode == KajiMode::SmartApprove
+                            && is_read_only_shell_call(
+                                tool_name,
+                                arguments,
+                                session_working_dir.as_deref(),
+                            )
+                        {
+                            "Command only reads inside the working directory".to_string()
                         } else {
                             "User permission allows this tool".to_string()
                         }
@@ -893,5 +995,300 @@ mod connector_write_tests {
                 .await,
             InspectionAction::Deny
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod smart_approve_reads_tests {
+    use super::*;
+    use crate::session::session_manager::SessionType;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::object;
+    use tokio::sync::Mutex;
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        working_dir: std::path::PathBuf,
+        session: String,
+        inspector: PermissionInspector,
+    }
+
+    async fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let working_dir = root.path().join("project");
+        std::fs::create_dir_all(working_dir.join("app")).unwrap();
+        std::fs::write(working_dir.join("README.md"), "readme").unwrap();
+        std::fs::write(root.path().join("secret"), "outside").unwrap();
+        let working_dir = working_dir.canonicalize().unwrap();
+        let permission_manager = Arc::new(PermissionManager::new(root.path().join("config")));
+        let session_manager = Arc::new(crate::session::SessionManager::new(
+            root.path().join("sessions"),
+        ));
+        let session = session_manager
+            .create_session(
+                working_dir.clone(),
+                "smart reads".to_owned(),
+                SessionType::User,
+                KajiMode::SmartApprove,
+            )
+            .await
+            .unwrap()
+            .id;
+        let inspector = PermissionInspector::new(
+            permission_manager,
+            Arc::new(Mutex::new(None)),
+            session_manager,
+        );
+        inspector.apply_tool_annotations(
+            &crate::agents::platform_extensions::developer::DeveloperClient::get_tools(),
+        );
+        Fixture {
+            _root: root,
+            working_dir,
+            session,
+            inspector,
+        }
+    }
+
+    impl Fixture {
+        async fn inspect(
+            &self,
+            tool: &str,
+            arguments: JsonObject,
+            mode: KajiMode,
+        ) -> InspectionAction {
+            let request = ToolRequest {
+                id: "req".into(),
+                tool_call: Ok(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)),
+                metadata: None,
+                tool_meta: None,
+            };
+            self.inspector
+                .inspect(&self.session, &[request], &[], mode)
+                .await
+                .unwrap()
+                .remove(0)
+                .action
+        }
+
+        async fn shell(&self, command: &str, mode: KajiMode) -> InspectionAction {
+            let command = command.replace("{wd}", self.working_dir.to_str().unwrap());
+            self.inspect("shell", object!({ "command": command }), mode)
+                .await
+        }
+    }
+
+    const READS: [&str; 12] = [
+        "ls",
+        "ls -la app",
+        "cat README.md",
+        "head -n 5 README.md",
+        "git status",
+        "git diff",
+        "git log --oneline -3",
+        "find . -name '*.md'",
+        "grep -rn readme . | head -5",
+        "cd {wd} && cat README.md",
+        "cd app && ls",
+        "wc -l README.md; pwd",
+    ];
+
+    const STILL_ASKED: [&str; 18] = [
+        "cat README.md > copy.md",
+        "find . -delete",
+        "git status; rm -rf .",
+        "ls $(rm x)",
+        "cat /etc/shadow",
+        "cd / && ls",
+        "grep -r x . | xargs rm",
+        "cat ../secret",
+        "ls | tee out.txt",
+        "sudo ls",
+        "FOO=1 ls",
+        "git branch topic",
+        "cat ~/.ssh/id_rsa",
+        "ls && rm -rf app",
+        "find . -exec rm -rf x ;",
+        "tail -f README.md",
+        "cat *",
+        "rm README.md",
+    ];
+
+    #[tokio::test]
+    async fn smart_approve_runs_reads_inside_the_working_directory_without_asking() {
+        let fixture = fixture().await;
+        for command in READS {
+            assert_eq!(
+                fixture.shell(command, KajiMode::SmartApprove).await,
+                InspectionAction::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_approve_still_asks_for_everything_else() {
+        let fixture = fixture().await;
+        for command in STILL_ASKED {
+            assert_eq!(
+                fixture.shell(command, KajiMode::SmartApprove).await,
+                InspectionAction::RequireApproval(None),
+                "{command}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn approve_mode_still_asks_for_every_read() {
+        let fixture = fixture().await;
+        for command in READS {
+            assert_eq!(
+                fixture.shell(command, KajiMode::Approve).await,
+                InspectionAction::RequireApproval(None),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            fixture
+                .inspect("read", object!({ "path": "README.md" }), KajiMode::Approve)
+                .await,
+            InspectionAction::RequireApproval(None)
+        );
+        assert_eq!(
+            fixture
+                .inspect(
+                    "todo__todo_write",
+                    object!({ "content": "- step" }),
+                    KajiMode::Approve
+                )
+                .await,
+            InspectionAction::RequireApproval(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_read_still_asks() {
+        let fixture = fixture().await;
+        for flag in ["background", "stdin"] {
+            let mut arguments = object!({ "command": "ls" });
+            arguments.insert(flag.to_string(), true.into());
+            assert!(
+                matches!(
+                    fixture
+                        .inspect("shell", arguments, KajiMode::SmartApprove)
+                        .await,
+                    InspectionAction::RequireApproval(_)
+                ),
+                "{flag}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_never_allow_rule_outranks_the_read_only_list() {
+        let fixture = fixture().await;
+        fixture
+            .inspector
+            .permission_manager
+            .update_user_permission("shell(cat README.md)", PermissionLevel::NeverAllow);
+        fixture
+            .inspector
+            .permission_manager
+            .update_user_permission("read(README.md)", PermissionLevel::NeverAllow);
+        assert_eq!(
+            fixture.shell("cat README.md", KajiMode::SmartApprove).await,
+            InspectionAction::Deny
+        );
+        assert_eq!(
+            fixture
+                .inspect(
+                    "read",
+                    object!({ "path": "README.md" }),
+                    KajiMode::SmartApprove
+                )
+                .await,
+            InspectionAction::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ask_before_set_by_the_user_outranks_the_read_only_list() {
+        let fixture = fixture().await;
+        fixture
+            .inspector
+            .permission_manager
+            .update_user_permission("shell", PermissionLevel::AskBefore);
+        assert_eq!(
+            fixture.shell("ls", KajiMode::SmartApprove).await,
+            InspectionAction::RequireApproval(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn smart_approve_reads_and_tracks_todos_without_asking() {
+        let fixture = fixture().await;
+        assert_eq!(
+            fixture
+                .inspect(
+                    "read",
+                    object!({ "path": "README.md" }),
+                    KajiMode::SmartApprove
+                )
+                .await,
+            InspectionAction::Allow
+        );
+        assert_eq!(
+            fixture
+                .inspect(
+                    "todo__todo_write",
+                    object!({ "content": "- step" }),
+                    KajiMode::SmartApprove
+                )
+                .await,
+            InspectionAction::Allow
+        );
+        for outside in ["../secret", "/etc/hosts"] {
+            assert_eq!(
+                fixture
+                    .inspect("read", object!({ "path": outside }), KajiMode::SmartApprove)
+                    .await,
+                InspectionAction::RequireApproval(None),
+                "{outside}"
+            );
+        }
+    }
+
+    /// A session grant holds whether the model writes `cd <working dir> &&`
+    /// before the command or not, and only for that directory.
+    #[tokio::test]
+    async fn session_grants_ignore_a_cd_into_the_working_directory() {
+        let fixture = fixture().await;
+        fixture.inspector.grant_for_session(
+            &fixture.session,
+            "shell",
+            Some(&Spec::prefix("cargo test")),
+        );
+        for (command, expected) in [
+            ("cd {wd} && cargo test --all", InspectionAction::Allow),
+            ("cd {wd}  &&  cargo   test", InspectionAction::Allow),
+            (
+                "cd {wd}/app && cargo test",
+                InspectionAction::RequireApproval(None),
+            ),
+            (
+                "cd / && cargo test",
+                InspectionAction::RequireApproval(None),
+            ),
+            (
+                "cd {wd} && cargo test && cargo publish",
+                InspectionAction::RequireApproval(None),
+            ),
+        ] {
+            assert_eq!(
+                fixture.shell(command, KajiMode::Approve).await,
+                expected,
+                "{command}"
+            );
+        }
     }
 }
