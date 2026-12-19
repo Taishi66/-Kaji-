@@ -50,6 +50,25 @@ const MAX_FACT_LEN: usize = 4_000;
 /// File (relative to the memory dir) holding the shared cross-session store.
 const SHARED_FILE: &str = "shared.db";
 
+/// Absolute ceiling of the memory block spliced into a system prompt, in
+/// tokens, whatever the model's window.
+pub const MEMORY_MAX_TOKENS_KEY: &str = "KAJI_MEMORY_MAX_TOKENS";
+pub const DEFAULT_MEMORY_MAX_TOKENS: usize = 2_000;
+
+/// Share of the model's context window the memory block may take, in percent.
+const MEMORY_WINDOW_SHARE_PCT: usize = 10;
+
+/// Tokens the memory block may take for a model whose window is
+/// `context_limit`: a tenth of the window, never above
+/// `KAJI_MEMORY_MAX_TOKENS`. A small local window must keep room for the
+/// conversation itself.
+pub fn memory_budget_tokens(context_limit: usize) -> usize {
+    let ceiling = crate::config::Config::global()
+        .get_param::<usize>(MEMORY_MAX_TOKENS_KEY)
+        .unwrap_or(DEFAULT_MEMORY_MAX_TOKENS);
+    (context_limit.saturating_mul(MEMORY_WINDOW_SHARE_PCT) / 100).min(ceiling)
+}
+
 /// Dir holding the shared store. Tests override `KAJI_MEMORY_DIR` for
 /// isolation (the state-machine and bridge tests must not touch the real
 /// user store); otherwise the standard data dir is used.
@@ -117,6 +136,19 @@ pub fn user_facts_dir() -> PathBuf {
     memory_dir().join("user")
 }
 
+/// Key the journal files a turn under: the repository holding `working_dir`,
+/// or the dir itself outside a repository. Recall only reads entries of the
+/// session's own key, so one project's prompts never reach another's.
+pub fn project_scope(working_dir: &Path) -> String {
+    let root = find_git_root(working_dir).unwrap_or(working_dir);
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root)
+    };
+    absolute.to_string_lossy().into_owned()
+}
+
 /// Path of the recall index for `working_dir`. Always derived data under the
 /// memory dir, never inside the repo, even when the facts themselves are.
 pub fn fact_index_path(working_dir: &Path) -> PathBuf {
@@ -140,6 +172,9 @@ fn path_slug(path: &Path) -> String {
 pub struct SessionMemory {
     store: Memory,
     session_id: String,
+    /// Project the handle reads and writes; `None` sees the whole store
+    /// (inspection, migration) and writes unscoped entries.
+    scope: Option<String>,
 }
 
 impl SessionMemory {
@@ -165,25 +200,41 @@ impl SessionMemory {
         SessionMemory {
             store,
             session_id: session_id.to_string(),
+            scope: None,
         }
+    }
+
+    /// [`Self::load`] restricted to the project holding `working_dir`: writes
+    /// are filed under it, recall and curation read nothing else. Entries
+    /// from before scoping carry no project and are never read back here.
+    pub fn for_project(session_id: &str, working_dir: &Path) -> Self {
+        let mut memory = Self::load(session_id);
+        memory.scope = Some(project_scope(working_dir));
+        memory
     }
 
     /// Retrieve the top-k facts relevant to `query`, across all sessions.
     /// Zero LLM tokens spent.
     pub fn recall(&self, query: &str, k: usize) -> RecallResult {
-        self.store.recall(query, k)
+        match &self.scope {
+            Some(scope) => self.store.recall_in_scope(query, k, scope),
+            None => self.store.recall(query, k),
+        }
     }
 
     /// Attach temporal context (window + bookends) around a recall hit, scoped
     /// to the hit's own session so foreign sessions never leak their arc.
     pub fn anchored(&self, hit: &RecallHit, window: usize, bookend: usize) -> Option<Anchored> {
-        self.store.anchored(hit, window, bookend)
+        match &self.scope {
+            Some(scope) => self.store.anchored_in_scope(hit, window, bookend, scope),
+            None => self.store.anchored(hit, window, bookend),
+        }
     }
 
     /// Persist a fact under this handle's session; optional TTL.
     pub fn remember(&mut self, text: &str, entities: &[&str], ttl: Option<Duration>) {
         self.store
-            .remember_in_session(&self.session_id, text, entities, ttl);
+            .remember_scoped(&self.session_id, self.scope.as_deref(), text, entities, ttl);
     }
 
     /// True when the caller's usage ratio crossed the AIAD budget band.
@@ -212,34 +263,45 @@ impl SessionMemory {
     /// Rendered as plain markdown so it can be appended to a system prompt by
     /// either agent-loop path. Returns `None` when nothing relevant is stored.
     pub fn recall_prompt(&self, query: &str, k: usize) -> Option<String> {
+        let items = self.journal_items(query, k);
+        if items.is_empty() {
+            return None;
+        }
+        let mut parts = vec![BLOCK_HEADER.to_string()];
+        for item in items {
+            parts.push(item.hit);
+            parts.extend(item.context);
+        }
+        Some(parts.join("\n"))
+    }
+
+    /// The recalled entries for `query`, best first, each rendered with its
+    /// anchored context kept apart so a tight budget can drop it alone.
+    fn journal_items(&self, query: &str, k: usize) -> Vec<JournalItem> {
         // The instruction being answered is journaled before recall runs and
         // always ranks first against itself; it is already in the conversation.
-        let hits: Vec<_> = self
-            .recall(query, k + 1)
+        self.recall(query, k + 1)
             .hits
             .into_iter()
             .filter(|hit| hit.body != query)
             .take(k)
-            .collect();
-        if hits.is_empty() {
-            return None;
-        }
-        let mut parts = vec![BLOCK_HEADER.to_string()];
-        for (i, hit) in hits.iter().enumerate() {
-            let source = if hit.session_id.is_empty() {
-                String::new()
-            } else {
-                format!("[{}] ", hit.session_id)
-            };
-            parts.push(format!("{i}. {source}{}", hit.body));
-            if let Some(view) = self.anchored(hit, 2, 1) {
-                let context = render_anchored(&view);
-                if !context.is_empty() {
-                    parts.push(context);
+            .enumerate()
+            .map(|(i, hit)| {
+                let source = if hit.session_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] ", hit.session_id)
+                };
+                let context = self
+                    .anchored(&hit, 2, 1)
+                    .map(|view| render_anchored(&view))
+                    .filter(|context| !context.is_empty());
+                JournalItem {
+                    hit: format!("{i}. {source}{}", hit.body),
+                    context,
                 }
-            }
-        }
-        Some(parts.join("\n"))
+            })
+            .collect()
     }
 
     /// Owned snapshot of all entries in the shared store, newest first. Backed
@@ -252,7 +314,10 @@ impl SessionMemory {
     /// recall: a curation run drains whatever the store still owes, whichever
     /// session recorded it.
     pub fn uncurated(&self, limit: usize) -> Vec<Entry> {
-        self.store.uncurated(limit)
+        match &self.scope {
+            Some(scope) => self.store.uncurated_in_scope(limit, scope),
+            None => self.store.uncurated(limit),
+        }
     }
 
     /// Stamp `ids` as curated. Called only once a curation run has fully
@@ -270,6 +335,11 @@ impl SessionMemory {
             None => self.store.forget_where(|_| true),
         }
     }
+}
+
+struct JournalItem {
+    hit: String,
+    context: Option<String>,
 }
 
 /// Import legacy per-session database files (`{session_id}.db`) into the shared
@@ -447,16 +517,82 @@ pub fn splice_memory_block(
     query: &str,
     working_dir: &Path,
 ) -> (String, Option<String>) {
+    splice_memory_block_within(
+        system_prompt,
+        session_id,
+        query,
+        working_dir,
+        memory_budget_tokens(usize::MAX),
+    )
+}
+
+/// [`splice_memory_block`] holding the block to `budget_tokens`: entries go
+/// in best first, curated facts before the raw journal, and whatever does
+/// not fit is left out rather than cut mid-entry.
+pub fn splice_memory_block_within(
+    system_prompt: &str,
+    session_id: &str,
+    query: &str,
+    working_dir: &Path,
+    budget_tokens: usize,
+) -> (String, Option<String>) {
     LEGACY_TXT_MIGRATION.call_once(|| migrate_legacy_txt_memory(working_dir));
-    let mem = SessionMemory::load(session_id);
-    let mut parts = Vec::new();
-    parts.extend(curated_facts_block(working_dir, query, FACTS_TOP_K));
-    parts.extend(mem.recall_prompt(query, 3));
-    if parts.is_empty() {
-        return (system_prompt.to_string(), None);
+    let mem = SessionMemory::for_project(session_id, working_dir);
+    let facts = curated_fact_lines(working_dir, query, FACTS_TOP_K)
+        .into_iter()
+        .map(|line| JournalItem {
+            hit: line,
+            context: None,
+        })
+        .collect();
+    let sections = [
+        (FACTS_HEADER, facts),
+        (BLOCK_HEADER, mem.journal_items(query, 3)),
+    ];
+    match fit_memory_sections(sections, budget_tokens) {
+        Some(block) => (format!("{system_prompt}\n\n{block}"), Some(block)),
+        None => (system_prompt.to_string(), None),
     }
-    let block = parts.join("\n\n");
-    (format!("{system_prompt}\n\n{block}"), Some(block))
+}
+
+/// Render the sections, each item only if the whole block still fits in
+/// `budget_tokens` once it is appended to a prompt. An item whose anchored
+/// context does not fit goes in without it.
+fn fit_memory_sections<const N: usize>(
+    sections: [(&str, Vec<JournalItem>); N],
+    budget_tokens: usize,
+) -> Option<String> {
+    let fits = |block: &str| {
+        crate::token_counter::count_tokens_sync(&format!("\n\n{block}")) <= budget_tokens
+    };
+    let mut blocks: Vec<String> = Vec::new();
+    for (header, items) in sections {
+        let mut lines = vec![header.to_string()];
+        for item in items {
+            let candidates = item
+                .context
+                .iter()
+                .map(|context| format!("{}\n{context}", item.hit))
+                .chain(std::iter::once(item.hit.clone()));
+            for candidate in candidates {
+                let section = [lines.join("\n"), candidate.clone()].join("\n");
+                let block = blocks
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(section))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if fits(&block) {
+                    lines.push(candidate);
+                    break;
+                }
+            }
+        }
+        if lines.len() > 1 {
+            blocks.push(lines.join("\n"));
+        }
+    }
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
 
 /// Le bloc mémoire du tour, appliqué au prompt système : recalculé et
@@ -466,11 +602,13 @@ pub fn splice_memory_block(
 /// donc ni le splice, ni la capture, ni la bascule de rejeu ne peuvent diverger
 /// entre elles (spec
 /// `docs/superpowers/specs/2026-08-27-event-log-v2-replay-exact-design.md`, S3).
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_memory_block(
     system_prompt: String,
     messages: &[crate::conversation::message::Message],
     session_id: &str,
     working_dir: &Path,
+    context_limit: usize,
     recorder: Option<&Arc<crate::replay::record::TurnRecorder>>,
     replay: Option<&crate::replay::source::ReplaySource>,
 ) -> String {
@@ -484,39 +622,48 @@ pub async fn apply_memory_block(
     let Some(query) = latest_user_instruction(messages) else {
         return system_prompt;
     };
-    let (spliced, block) = splice_memory_block(&system_prompt, session_id, &query, working_dir);
+    let (spliced, block) = splice_memory_block_within(
+        &system_prompt,
+        session_id,
+        &query,
+        working_dir,
+        memory_budget_tokens(context_limit),
+    );
     crate::replay::record::record_memory_block(recorder, block.as_deref()).await;
     spliced
 }
 
 /// Top-k curated facts for `query`, both scopes merged into the same bm25
-/// ranking, rendered as a markdown block. `None` when nothing matches.
+/// ranking, one rendered line each. Empty when nothing matches.
 ///
 /// Recall must never break a turn: an unreadable index or a failed rebuild
-/// drops the block and lets the raw journal splice go through.
-fn curated_facts_block(working_dir: &Path, query: &str, k: usize) -> Option<String> {
+/// drops the facts and lets the raw journal splice go through.
+fn curated_fact_lines(working_dir: &Path, query: &str, k: usize) -> Vec<String> {
     let project = FactStore::new(project_facts_dir(working_dir));
     let user = FactStore::new(user_facts_dir());
-    let mut index = FactIndex::open(&fact_index_path(working_dir)).ok()?;
-    index
+    let Ok(mut index) = FactIndex::open(&fact_index_path(working_dir)) else {
+        return Vec::new();
+    };
+    if index
         .rebuild_if_stale(&[("project", &project), ("user", &user)])
-        .ok()?;
-
-    let hits = index.search(query, k);
-    if hits.is_empty() {
-        return None;
+        .is_err()
+    {
+        return Vec::new();
     }
-    let mut parts = vec![FACTS_HEADER.to_string()];
-    for (i, hit) in hits.iter().enumerate() {
-        parts.push(format!(
-            "{}. [{}] {} — {}",
-            i + 1,
-            fact_type_label(&hit.file_name),
-            hit.description,
-            truncate_chars(&hit.body, FACT_BODY_MAX_CHARS)
-        ));
-    }
-    Some(parts.join("\n"))
+    index
+        .search(query, k)
+        .iter()
+        .enumerate()
+        .map(|(i, hit)| {
+            format!(
+                "{}. [{}] {} — {}",
+                i + 1,
+                fact_type_label(&hit.file_name),
+                hit.description,
+                truncate_chars(&hit.body, FACT_BODY_MAX_CHARS)
+            )
+        })
+        .collect()
 }
 
 /// Fact type carried by a fact file name (`{type}-{slug}.md`).
@@ -608,6 +755,9 @@ pub const MEMORY_CURATION_KEY: &str = "KAJI_MEMORY_CURATION";
 /// Off by default: the background curator is a model call of its own, which
 /// competes with the turn on a local model and is billed on a metered one.
 /// `kaji memory curate` still runs on demand.
+///
+/// The same setting turns on the journal the curator reads: without it no
+/// prompt is written to the persistent store on the user's behalf.
 pub fn memory_curation_enabled() -> bool {
     crate::config::Config::global()
         .get_param::<bool>(MEMORY_CURATION_KEY)
@@ -661,11 +811,13 @@ pub fn latest_user_instruction(
         })
 }
 
-/// A message the user wrote. Turn-context events carry the user role but are
-/// composed by the harness from live state: journaling them pollutes memory,
-/// and recalling on them changes the system prompt within a turn.
+/// A message the user wrote, which the user sees. Turn-context events and
+/// compaction summaries carry the user role but are composed for the model
+/// only: journaling them fills memory with the conversation itself, and
+/// recalling on them changes the system prompt within a turn.
 fn is_user_instruction(message: &crate::conversation::message::Message) -> bool {
     crate::conversation::effective_role(message) == crate::conversation::EffectiveRole::User
+        && message.is_user_visible()
         && !message.is_turn_context()
 }
 
@@ -685,11 +837,28 @@ const STOPWORDS: &[&str] = &[
     "fait", "tout", "comme", "plus", "pour", "alors",
 ];
 
+/// End-of-turn journaling, called by both agent loops: files the turn's
+/// instructions under the session's project, and only once the user turned
+/// the journal on with [`MEMORY_CURATION_KEY`].
+pub fn journal_turn(
+    session_id: &str,
+    working_dir: &Path,
+    messages: &[crate::conversation::message::Message],
+) {
+    if memory_curation_enabled() {
+        ingest_turn(session_id, working_dir, messages);
+    }
+}
+
 /// Ingest the latest user instruction(s) of a conversation into session
 /// memory — the write side of the recall loop. Idempotent: already-stored
 /// bodies are skipped.
-pub fn ingest_turn(session_id: &str, messages: &[crate::conversation::message::Message]) {
-    let mut mem = SessionMemory::load(session_id);
+pub fn ingest_turn(
+    session_id: &str,
+    working_dir: &Path,
+    messages: &[crate::conversation::message::Message],
+) {
+    let mut mem = SessionMemory::for_project(session_id, working_dir);
     let instructions = messages
         .iter()
         .filter(|message| is_user_instruction(message))

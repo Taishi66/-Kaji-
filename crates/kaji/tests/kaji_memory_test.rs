@@ -7,9 +7,10 @@ use kaji::config::permission::PermissionManager;
 use kaji::config::KajiMode;
 use kaji::conversation::message::{Message, MessageMetadata};
 use kaji::kaji::{
-    curation_due, fact_index_path, ingest_turn, latest_user_instruction, maybe_spawn_curation,
-    memory_curation_enabled, migrate_legacy_txt_memory, project_facts_dir, run_curation,
-    splice_memory_block, user_facts_dir, SessionMemory, CURATE_DEBOUNCE_SECS, CURATE_MIN_PENDING,
+    curation_due, fact_index_path, ingest_turn, journal_turn, latest_user_instruction,
+    maybe_spawn_curation, memory_budget_tokens, memory_curation_enabled, migrate_legacy_txt_memory,
+    project_facts_dir, run_curation, splice_memory_block, splice_memory_block_within,
+    user_facts_dir, SessionMemory, CURATE_DEBOUNCE_SECS, CURATE_MIN_PENDING,
 };
 use kaji::providers::base::{stream_from_single_message, MessageStream, Provider};
 use kaji::session::session_manager::SessionType;
@@ -39,7 +40,7 @@ fn splice_memory_block_appends_recalled_facts() {
     with_root(|| {
         let workspace = tempfile::tempdir().unwrap();
         {
-            let mut mem = SessionMemory::load("splice-session");
+            let mut mem = SessionMemory::for_project("splice-session", workspace.path());
             mem.remember("Onboarding lives on the PO dashboard", &["po"], None);
         }
         let prompt = "You are KAJI. You have standard PI.";
@@ -125,13 +126,154 @@ fn turn_context_events_are_neither_journaled_nor_used_as_the_recall_query() {
             Some("Fix the flaky heron importer")
         );
 
-        ingest_turn("turn-context-session", &messages);
+        let workspace = tempfile::tempdir().unwrap();
+        ingest_turn("turn-context-session", workspace.path(), &messages);
         let bodies: Vec<_> = SessionMemory::load("turn-context-session")
             .list()
             .into_iter()
             .map(|entry| entry.body)
             .collect();
         assert_eq!(bodies, ["Fix the flaky heron importer"]);
+    })
+}
+
+/// A compaction summary carries the user role but is written for the model
+/// only: journaling it fed every later prompt with the conversation itself.
+#[test]
+fn compaction_summaries_are_never_journaled() {
+    with_root(|| {
+        let workspace = tempfile::tempdir().unwrap();
+        let messages = vec![
+            Message::user()
+                .with_text("Add the done filter")
+                .with_metadata(MessageMetadata::user_only()),
+            Message::user()
+                .with_text("# Conversation Summary\n## User Intent\n- Add the done filter")
+                .with_metadata(MessageMetadata::agent_only()),
+            Message::user()
+                .with_text("Add the done filter")
+                .with_metadata(MessageMetadata::agent_only()),
+        ];
+        ingest_turn("summary-session", workspace.path(), &messages);
+        let bodies: Vec<_> = SessionMemory::load("summary-session")
+            .list()
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect();
+        assert_eq!(bodies, ["Add the done filter"]);
+    })
+}
+
+/// Without `KAJI_MEMORY_CURATION` nothing the user types is kept between
+/// sessions on their behalf.
+#[test]
+fn turns_are_journaled_only_once_the_user_turns_memory_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let messages = [Message::user().with_text("Rotate the staging keys")];
+
+    let guard = env_lock::lock_env([
+        ("KAJI_PATH_ROOT", Some(tmp.path().to_str().unwrap())),
+        ("KAJI_MEMORY_DIR", None),
+        ("KAJI_MEMORY_CURATION", None),
+    ]);
+    journal_turn("journal-off", &workspace, &messages);
+    assert!(SessionMemory::load("journal-off").list().is_empty());
+    drop(guard);
+
+    let _guard = env_lock::lock_env([
+        ("KAJI_PATH_ROOT", Some(tmp.path().to_str().unwrap())),
+        ("KAJI_MEMORY_DIR", None),
+        ("KAJI_MEMORY_CURATION", Some("true")),
+    ]);
+    journal_turn("journal-on", &workspace, &messages);
+    assert_eq!(SessionMemory::load("journal-on").list().len(), 1);
+}
+
+/// One repository's prompts never reach another's system prompt, and the
+/// entries the old code journaled with no project are never injected.
+#[test]
+fn recall_stays_inside_the_project_and_skips_unscoped_entries() {
+    with_scope_root(|root| {
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+        SessionMemory::for_project("session-a", &repo_a).remember(
+            "the heron importer reads the staging bucket",
+            &["heron"],
+            None,
+        );
+        SessionMemory::load("old-session").remember(
+            "# Conversation Summary heron importer summary",
+            &["heron"],
+            None,
+        );
+
+        let (in_b, _) = splice_memory_block("SYSTEM", "session-b", "heron importer", &repo_b);
+        assert_eq!(in_b, "SYSTEM", "repo A's journal stays out of repo B");
+
+        let (in_a, _) = splice_memory_block(
+            "SYSTEM",
+            "session-a2",
+            "heron importer",
+            &repo_a.join("src"),
+        );
+        assert!(
+            in_a.contains("the heron importer reads the staging bucket"),
+            "a subdirectory of the repository is the same project:\n{in_a}"
+        );
+        assert!(
+            !in_a.contains("Conversation Summary"),
+            "an unscoped entry is never injected:\n{in_a}"
+        );
+    })
+}
+
+/// The block holds to its budget: best entries first, the rest left out.
+#[test]
+fn the_memory_block_holds_to_its_budget() {
+    with_scope_root(|root| {
+        let working_dir = root.join("budgeted");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let mut journal = SessionMemory::for_project("earlier", &working_dir);
+        for i in 0..6 {
+            journal.remember(
+                &format!(
+                    "cache note {i}: {}",
+                    "the cache keeps entries warm ".repeat(60)
+                ),
+                &["cache"],
+                None,
+            );
+        }
+
+        let unbounded =
+            splice_memory_block_within("SYSTEM", "now", "cache note", &working_dir, 100_000)
+                .1
+                .expect("a block");
+        let budget = 600;
+        let (spliced, block) =
+            splice_memory_block_within("SYSTEM", "now", "cache note", &working_dir, budget);
+        let block = block.expect("one entry still fits");
+        let tokens = kaji::token_counter::count_tokens_sync(&format!("\n\n{block}"));
+        assert!(tokens <= budget, "{tokens} tokens over a {budget} budget");
+        assert!(block.len() < unbounded.len());
+        assert!(spliced.ends_with(&block));
+        assert_eq!(
+            memory_budget_tokens(16_384),
+            1_638,
+            "a tenth of a 16k window, under the absolute ceiling"
+        );
+        assert_eq!(memory_budget_tokens(1_000_000), 2_000);
+        assert!(
+            splice_memory_block_within("SYSTEM", "now", "cache note", &working_dir, 5)
+                .1
+                .is_none(),
+            "nothing fits: nothing is spliced"
+        );
     })
 }
 
@@ -143,7 +285,8 @@ fn ingest_turn_records_user_instructions_without_duplicating() {
             Message::assistant().with_text("I've set the pipeline up."),
             Message::user().with_text("Kick off the onboarding pipeline"),
         ];
-        ingest_turn("ingest-turn-session", &messages);
+        let workspace = tempfile::tempdir().unwrap();
+        ingest_turn("ingest-turn-session", workspace.path(), &messages);
 
         let mem = SessionMemory::load("ingest-turn-session");
         let hits = mem.recall("onboarding pipeline", 5);
@@ -377,7 +520,7 @@ async fn run_curation_writes_facts_and_stamps_only_on_success() {
     std::fs::create_dir_all(&working_dir).unwrap();
     let model_config = ModelConfig::new("main-model");
 
-    let mut mem = SessionMemory::load(session);
+    let mut mem = SessionMemory::for_project(session, &working_dir);
     for i in 0..CURATE_MIN_PENDING {
         mem.ingest(&format!("journal entry number {i} about the gateway"));
     }
@@ -531,6 +674,7 @@ fn splice_prepends_curated_facts_then_raw_journal() {
         let session = "splice-facts-session";
         ingest_turn(
             session,
+            &working_dir,
             &[Message::user().with_text("le cache doit être vidé à la main")],
         );
 
@@ -566,13 +710,17 @@ fn recall_never_returns_the_instruction_it_was_queried_with() {
     with_scope_root(|root| {
         let working_dir = root.join("workspace");
         std::fs::create_dir_all(&working_dir).unwrap();
-        SessionMemory::load("earlier-session").remember(
+        SessionMemory::for_project("earlier-session", &working_dir).remember(
             "The heron importer reads the staging bucket",
             &["heron", "importer"],
             None,
         );
         let prompt = "Fix the heron importer";
-        ingest_turn("current-session", &[Message::user().with_text(prompt)]);
+        ingest_turn(
+            "current-session",
+            &working_dir,
+            &[Message::user().with_text(prompt)],
+        );
 
         let (out, _) = splice_memory_block("SYSTEM", "current-session", prompt, &working_dir);
         assert!(
@@ -602,10 +750,10 @@ fn splice_without_facts_behaves_like_before() {
         );
 
         {
-            let mut mem = SessionMemory::load("splice-session");
+            let mut mem = SessionMemory::for_project("splice-session", &working_dir);
             mem.remember("Onboarding lives on the PO dashboard", &["po"], None);
         }
-        let block = SessionMemory::load("some-session")
+        let block = SessionMemory::for_project("some-session", &working_dir)
             .recall_prompt("po dashboard", 3)
             .expect("raw journal block");
         assert_eq!(
@@ -721,6 +869,7 @@ fn unopenable_index_drops_facts_and_keeps_the_journal() {
         let session = "broken-index-session";
         ingest_turn(
             session,
+            &working_dir,
             &[Message::user().with_text("le cache doit être vidé à la main")],
         );
 
@@ -979,7 +1128,7 @@ async fn memory_block_seen_by_the_loop(state_machine: Option<&str>) -> String {
             "le TTL du cache est fixé à 60 secondes",
         ))
         .unwrap();
-    SessionMemory::load("earlier-session").remember(
+    SessionMemory::for_project("earlier-session", &working_dir).remember(
         "le cache doit être vidé à la main",
         &["cache"],
         None,

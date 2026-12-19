@@ -44,7 +44,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{object, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -436,8 +436,8 @@ fn compacting_env<'a>(
     ])
 }
 
-fn seed_memory() {
-    let mut memory = SessionMemory::load("golden-seeding-session");
+fn seed_memory(working_dir: &Path) {
+    let mut memory = SessionMemory::for_project("golden-seeding-session", working_dir);
     for (fact, entity) in SEEDED_FACTS {
         memory.remember(fact, &[entity], None);
     }
@@ -476,11 +476,10 @@ async fn record_fixture_switching(
     model_config: ModelConfig,
     switched: Option<ModelConfig>,
 ) -> Result<Fixture> {
-    seed_memory();
-
     let data_dir = tempfile::tempdir()?;
     let working_dir = data_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
+    seed_memory(&working_dir);
     std::fs::write(working_dir.join(AGENTS_MD), RECORDED_HINT)?;
     std::fs::create_dir_all(working_dir.join(SUB_DIR))?;
     std::fs::write(working_dir.join(SUB_DIR).join(AGENTS_MD), RECORDED_SUB_HINT)?;
@@ -911,10 +910,10 @@ async fn assert_a_late_memory_fact_does_not_move_the_replay(
     let fixture = record_fixture(&probe).await?;
     let before = replay_once(&fixture, &label).await?.transcript;
 
-    let mut memory = SessionMemory::load("golden-late-session");
+    let mut memory = SessionMemory::for_project("golden-late-session", &fixture.working_dir);
     memory.remember(LATE_FACT, &["po", "dashboard", "onboarding"], None);
     drop(memory);
-    let fresh_recall = SessionMemory::load("golden-late-session");
+    let fresh_recall = SessionMemory::for_project("golden-late-session", &fixture.working_dir);
     assert!(
         QUERIES.iter().any(|query| fresh_recall
             .recall_prompt(query, 3)

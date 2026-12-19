@@ -140,7 +140,11 @@ async fn assert_hermetic(state_machine: Option<&str>) -> Result<()> {
             "KAJI_PATH_ROOT",
             Some(data_root.path().to_str().expect("utf8 temp path")),
         ),
+        // The journal is the memory write a replay must not repeat; it is
+        // only kept once the user turns memory on.
+        ("KAJI_MEMORY_CURATION", Some("true")),
     ]);
+    kaji::kaji::disable_background_curation();
 
     let temp_dir = tempfile::tempdir()?;
     let working_dir = temp_dir.path().join("workspace");

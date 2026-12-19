@@ -286,13 +286,13 @@ async fn record_fixture_under(
     parent_mode: Option<KajiMode>,
     denial_note: Option<String>,
 ) -> Result<Fixture> {
-    let mut seed = SessionMemory::load("seeding-session");
-    seed.remember(MEMORY_FACT, &["dashboard"], None);
-    drop(seed);
-
     let data_dir = tempfile::tempdir()?;
     let working_dir = data_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
+
+    let mut seed = SessionMemory::for_project("seeding-session", &working_dir);
+    seed.remember(MEMORY_FACT, &["dashboard"], None);
+    drop(seed);
 
     let session_manager = Arc::new(SessionManager::new(data_dir.path().join("data")));
     let agent = new_agent(&session_manager, &data_dir, mode);

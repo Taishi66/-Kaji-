@@ -593,13 +593,23 @@ impl Inference for InferenceRunner<'_> {
             let (fixed_conversation, _) =
                 crate::conversation::fix_conversation(conversation.clone());
             if !self.replay {
-                crate::kaji::ingest_turn(&session.id, fixed_conversation.messages());
+                crate::kaji::journal_turn(
+                    &session.id,
+                    &session.working_dir,
+                    fixed_conversation.messages(),
+                );
             }
+            let context_limit = self
+                .provider
+                .get_context_limit(&model_config)
+                .await
+                .unwrap_or_else(|_| model_config.context_limit());
             system_prompt = crate::kaji::apply_memory_block(
                 system_prompt,
                 fixed_conversation.messages(),
                 &session.id,
                 &session.working_dir,
+                context_limit,
                 self.turn_recorder().as_ref(),
                 self.replay_source.as_ref(),
             )
@@ -648,11 +658,6 @@ impl Inference for InferenceRunner<'_> {
                 }
             }
 
-            let context_limit = self
-                .provider
-                .get_context_limit(&model_config)
-                .await
-                .unwrap_or_else(|_| model_config.context_limit());
             let turn = messages_since_kickoff(conversation)?;
             let turn_start = turn
                 .first()

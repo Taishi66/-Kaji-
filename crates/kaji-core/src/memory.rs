@@ -82,6 +82,20 @@ fn migrate_curated_at(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Add the scope column to a pre-scope database. Rows written before it
+/// existed keep a NULL scope: nothing recorded which project they came from,
+/// so a scoped recall never returns them.
+fn migrate_scope(conn: &Connection) -> rusqlite::Result<()> {
+    let mut columns = conn.prepare("PRAGMA table_info(memory_entries)")?;
+    let names = columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !names.iter().any(|name| name == "scope") {
+        conn.execute_batch("ALTER TABLE memory_entries ADD COLUMN scope TEXT")?;
+    }
+    Ok(())
+}
+
 /// `as_of` is in seconds in the API but the DB compares in milliseconds.
 fn as_of_ms(as_of_secs: u64) -> i64 {
     (as_of_secs as i64).saturating_mul(1000)
@@ -153,7 +167,8 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     ts INTEGER NOT NULL,
     ttl_ms INTEGER,
     session_id TEXT NOT NULL DEFAULT '',
-    curated_at INTEGER
+    curated_at INTEGER,
+    scope TEXT
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     text, entities, body,
@@ -206,6 +221,7 @@ impl Memory {
         conn.execute_batch(SCHEMA)?;
         migrate_session_id(&conn)?;
         migrate_curated_at(&conn)?;
+        migrate_scope(&conn)?;
         Ok(Memory { conn })
     }
 
@@ -223,6 +239,19 @@ impl Memory {
         entities: &[&str],
         ttl: Option<Duration>,
     ) -> u64 {
+        self.remember_scoped(session_id, None, text, entities, ttl)
+    }
+
+    /// `remember_in_session` also tagged with the project it belongs to, the
+    /// key a scoped recall filters on. `None` leaves the entry unscoped.
+    pub fn remember_scoped(
+        &mut self,
+        session_id: &str,
+        scope: Option<&str>,
+        text: &str,
+        entities: &[&str],
+        ttl: Option<Duration>,
+    ) -> u64 {
         self.sweep_stale(now_secs());
         let ts_ms = now_secs() as i64 * 1000;
         let entities_joined = entities
@@ -234,9 +263,9 @@ impl Memory {
         let ttl = ttl_ms(ttl);
         self.conn
             .execute(
-                "INSERT INTO memory_entries (text, entities, body, ts, ttl_ms, session_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![text, entities_joined, body, ts_ms, ttl, session_id],
+                "INSERT INTO memory_entries (text, entities, body, ts, ttl_ms, session_id, scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![text, entities_joined, body, ts_ms, ttl, session_id, scope],
             )
             .expect("memory_entries insert");
         self.conn.last_insert_rowid() as u64
@@ -245,7 +274,13 @@ impl Memory {
     /// Zero-token recall : FTS5 BM25 (entities weighted 5x). Top-k ranked by
     /// relevance, ties broken by id.
     pub fn recall(&self, query: &str, k: usize) -> RecallResult {
-        self.recall_at(query, k, now_secs())
+        self.recall_at(query, k, now_secs(), None)
+    }
+
+    /// `recall` restricted to the entries recorded under `scope`. Unscoped
+    /// entries never match.
+    pub fn recall_in_scope(&self, query: &str, k: usize, scope: &str) -> RecallResult {
+        self.recall_at(query, k, now_secs(), Some(scope))
     }
 
     /// Enrich one hit with its temporal neighborhood : `window` entries closest
@@ -256,6 +291,28 @@ impl Memory {
     /// after) + bookends (goal / outcome) are attached for the prompt. All pure
     /// SQL (no LLM tokens). Returns `None` when the entry is gone (swept).
     pub fn anchored(&self, hit: &RecallHit, window: usize, bookend: usize) -> Option<Anchored> {
+        self.anchored_where(hit, window, bookend, None)
+    }
+
+    /// `anchored` whose neighbours also share `scope`: a session that spans
+    /// the scope migration keeps its unscoped entries out of the view.
+    pub fn anchored_in_scope(
+        &self,
+        hit: &RecallHit,
+        window: usize,
+        bookend: usize,
+        scope: &str,
+    ) -> Option<Anchored> {
+        self.anchored_where(hit, window, bookend, Some(scope))
+    }
+
+    fn anchored_where(
+        &self,
+        hit: &RecallHit,
+        window: usize,
+        bookend: usize,
+        scope: Option<&str>,
+    ) -> Option<Anchored> {
         let ts = self.get(hit.id)?.ts;
         // All temporal neighborhoods are scoped to the hit's own session, so a
         // cross-session recall doesn't drag in foreign narrative context.
@@ -264,6 +321,7 @@ impl Memory {
                           WHERE id != ?1
                             AND session_id = ?2
                             AND (ttl_ms IS NULL OR ts + ttl_ms >= ?3)
+                            AND (?6 IS NULL OR scope = ?6)
                           ORDER BY ABS(ts - ?4) ASC, id ASC
                           LIMIT ?5";
         let w = self
@@ -276,7 +334,8 @@ impl Memory {
                     hit.session_id,
                     as_of_ms(now_secs()),
                     (ts as i64) * 1000,
-                    window as i64
+                    window as i64,
+                    scope
                 ],
                 row_to_entry,
             )
@@ -289,6 +348,7 @@ impl Memory {
                         WHERE session_id = ?1
                           AND id != ?2
                           AND (ttl_ms IS NULL OR ts + ttl_ms >= ?3)
+                          AND (?5 IS NULL OR scope = ?5)
                         ORDER BY {dir} LIMIT ?4";
         let opening = self
             .conn
@@ -299,7 +359,8 @@ impl Memory {
                     hit.session_id,
                     hit.id as i64,
                     as_of_ms(now_secs()),
-                    bookend as i64
+                    bookend as i64,
+                    scope
                 ],
                 row_to_entry,
             )
@@ -316,7 +377,8 @@ impl Memory {
                     hit.session_id,
                     hit.id as i64,
                     as_of_ms(now_secs()),
-                    bookend as i64
+                    bookend as i64,
+                    scope
                 ],
                 row_to_entry,
             )
@@ -334,7 +396,7 @@ impl Memory {
         })
     }
 
-    fn recall_at(&self, query: &str, k: usize, as_of: u64) -> RecallResult {
+    fn recall_at(&self, query: &str, k: usize, as_of: u64, scope: Option<&str>) -> RecallResult {
         let stale_dropped = self.count_stale(as_of);
         let match_expr = fts_query(query);
         if match_expr.is_empty() {
@@ -350,6 +412,7 @@ impl Memory {
                    JOIN memory_entries e ON e.id = f.rowid
                    WHERE memory_fts MATCH ?4
                      AND (e.ttl_ms IS NULL OR e.ts + e.ttl_ms >= ?5)
+                     AND (?7 IS NULL OR e.scope = ?7)
                    ORDER BY score ASC, e.id ASC
                    LIMIT ?6";
 
@@ -366,7 +429,7 @@ impl Memory {
         let as_of = as_of_ms(as_of);
         let hits = stmt
             .query_map(
-                rusqlite::params![WEIGHTS[0], WEIGHTS[1], WEIGHTS[2], match_expr, as_of, k],
+                rusqlite::params![WEIGHTS[0], WEIGHTS[1], WEIGHTS[2], match_expr, as_of, k, scope],
                 |row| {
                     Ok(RecallHit {
                         id: row.get::<_, i64>(0)? as u64,
@@ -452,17 +515,27 @@ impl Memory {
 
     /// Entries a curator hasn't processed yet, oldest first.
     pub fn uncurated(&self, limit: usize) -> Vec<Entry> {
+        self.uncurated_where(limit, None)
+    }
+
+    /// `uncurated` restricted to the entries recorded under `scope`.
+    pub fn uncurated_in_scope(&self, limit: usize, scope: &str) -> Vec<Entry> {
+        self.uncurated_where(limit, Some(scope))
+    }
+
+    fn uncurated_where(&self, limit: usize, scope: Option<&str>) -> Vec<Entry> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT id, text, entities, body, ts, ttl_ms, session_id
                  FROM memory_entries
                  WHERE curated_at IS NULL
+                   AND (?2 IS NULL OR scope = ?2)
                  ORDER BY ts ASC, id ASC
                  LIMIT ?1",
             )
             .expect("prepare uncurated select");
-        stmt.query_map([limit], row_to_entry)
+        stmt.query_map(rusqlite::params![limit, scope], row_to_entry)
             .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default()
     }
@@ -557,4 +630,76 @@ fn fts_query(query: &str) -> String {
         .map(|t| format!("\"{t}\""))
         .collect();
     tokens.join(" OR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scoped_recall_only_returns_entries_of_its_scope() {
+        let mut memory = Memory::new();
+        memory.remember_scoped("s1", Some("repo-a"), "the heron importer", &[], None);
+        memory.remember_scoped("s2", Some("repo-b"), "the heron exporter", &[], None);
+        memory.remember_in_session("s3", "the heron backlog", &[], None);
+
+        let bodies = |result: RecallResult| {
+            result
+                .hits
+                .into_iter()
+                .map(|hit| hit.body)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bodies(memory.recall_in_scope("heron", 10, "repo-a")),
+            ["the heron importer"]
+        );
+        assert_eq!(memory.recall("heron", 10).hits.len(), 3);
+        assert_eq!(
+            memory
+                .uncurated_in_scope(10, "repo-b")
+                .into_iter()
+                .map(|entry| entry.body)
+                .collect::<Vec<_>>(),
+            ["the heron exporter"]
+        );
+    }
+
+    #[test]
+    fn rows_written_before_the_scope_column_stay_out_of_scoped_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memory_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    entities TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    ttl_ms INTEGER,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    curated_at INTEGER
+                );
+                CREATE VIRTUAL TABLE memory_fts USING fts5(
+                    text, entities, body, content='memory_entries', content_rowid='id'
+                );
+                INSERT INTO memory_entries (text, body, ts, session_id)
+                    VALUES ('# Conversation Summary heron', '# Conversation Summary heron', 1, 'old');
+                INSERT INTO memory_fts(rowid, text, entities, body)
+                    VALUES (1, '# Conversation Summary heron', '', '# Conversation Summary heron');",
+            )
+            .unwrap();
+        }
+
+        let mut memory = Memory::open(&path).unwrap();
+        assert_eq!(memory.len(), 1, "the migration keeps every row");
+        assert!(memory.recall_in_scope("heron", 5, "repo-a").hits.is_empty());
+        memory.remember_scoped("new", Some("repo-a"), "heron today", &[], None);
+        assert_eq!(
+            memory.recall_in_scope("heron", 5, "repo-a").hits[0].body,
+            "heron today"
+        );
+    }
 }

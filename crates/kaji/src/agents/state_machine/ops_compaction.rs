@@ -11,7 +11,9 @@ use crate::agents::state_machine::operation::{
     yielded_with, Emitter, Operation, OperationResult, SlashCommand, StateEffect,
 };
 use crate::agents::state_machine::ops_llm::{chat_span, record_chat_usage};
-use crate::context_mgmt::compact_messages;
+use crate::context_mgmt::{
+    compact_messages, compactions_this_turn, CONTEXT_STILL_TOO_LONG, MAX_COMPACTIONS_PER_TURN,
+};
 use crate::conversation::message::{Message, MessageErrorKind, SystemNotificationType};
 use crate::conversation::{Conversation, EffectiveRole};
 use crate::providers::base::Provider;
@@ -254,6 +256,14 @@ impl Operation for CompactionOperation {
         );
 
         if reactive_context_error {
+            if compactions_this_turn(conversation.messages()) >= MAX_COMPACTIONS_PER_TURN {
+                emit.message(Message::assistant().with_system_notification(
+                    SystemNotificationType::InlineMessage,
+                    CONTEXT_STILL_TOO_LONG,
+                ))
+                .await;
+                return yielded();
+            }
             let context_errors = messages
                 .iter()
                 .filter(|message| {

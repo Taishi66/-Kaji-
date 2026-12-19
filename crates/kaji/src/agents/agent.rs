@@ -1538,13 +1538,21 @@ impl Agent {
         // (zero-token, anchored context). Both agent-loop paths do this so the
         // memory behavior stays in parity.
         if !self.is_replay() {
-            crate::kaji::ingest_turn(session_id, conversation.messages());
+            crate::kaji::journal_turn(session_id, working_dir, conversation.messages());
         }
+        let context_limit = match self.provider().await {
+            Ok(provider) => provider
+                .get_context_limit(&model_config)
+                .await
+                .unwrap_or_else(|_| model_config.context_limit()),
+            Err(_) => kaji_providers::model::DEFAULT_CONTEXT_LIMIT,
+        };
         system_prompt = crate::kaji::apply_memory_block(
             system_prompt,
             conversation.messages(),
             session_id,
             working_dir,
+            context_limit,
             self.turn_recorder().as_ref(),
             self.replay_source().as_ref(),
         )
@@ -1564,13 +1572,6 @@ impl Agent {
         let tool_call_cut_off = match Config::global().get_param::<usize>("KAJI_TOOL_CALL_CUTOFF") {
             Ok(v) => v,
             Err(_) => {
-                let context_limit = match self.provider().await {
-                    Ok(provider) => provider
-                        .get_context_limit(&model_config)
-                        .await
-                        .unwrap_or_else(|_| model_config.context_limit()),
-                    Err(_) => kaji_providers::model::DEFAULT_CONTEXT_LIMIT,
-                };
                 let compaction_threshold = Config::global()
                     .get_param::<f64>("KAJI_AUTO_COMPACT_THRESHOLD")
                     .unwrap_or(crate::context_mgmt::DEFAULT_COMPACTION_THRESHOLD);
@@ -4535,12 +4536,15 @@ impl Agent {
                             crate::posthog::emit_error(provider_err.telemetry_type(), &provider_err.to_string());
                             compaction_attempts += 1;
 
-                            if compaction_attempts >= 2 {
+                            if compaction_attempts >= 2
+                                || crate::context_mgmt::compactions_this_turn(conversation.messages())
+                                    >= crate::context_mgmt::MAX_COMPACTIONS_PER_TURN
+                            {
                                 error!("Context limit exceeded after compaction - prompt too large");
                                 yield AgentEvent::Message(
                                     Message::assistant().with_system_notification(
                                         SystemNotificationType::InlineMessage,
-                                        "Unable to continue: Context limit still exceeded after compaction. Try using a shorter message, a model with a larger context window, or start a new session."
+                                        crate::context_mgmt::CONTEXT_STILL_TOO_LONG,
                                     )
                                 );
                                 break;

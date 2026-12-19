@@ -15,7 +15,12 @@ async fn recall_query_spans_merged_user_messages_like_the_legacy_loop() -> Resul
     const FACT: &str = "quokka-handoff staging cluster eu-west-3";
 
     let (pipeline, api) = test_pipeline().await?;
-    SessionMemory::load("memory-parity-fixture").remember(FACT, &["quokka"], None);
+    let working_dir = pipeline.session().await?.working_dir;
+    SessionMemory::for_project("memory-parity-fixture", &working_dir).remember(
+        FACT,
+        &["quokka"],
+        None,
+    );
 
     pipeline
         .seed([

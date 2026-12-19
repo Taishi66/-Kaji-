@@ -40,6 +40,40 @@ pub(crate) fn tool_pair_summarization_enabled() -> bool {
 
 pub const TOOL_PAIR_SUMMARIZATION_KEY: &str = "KAJI_TOOL_PAIR_SUMMARIZATION";
 
+/// Compactions one user turn may run, threshold and overflow recovery
+/// together. A conversation that two summaries could not bring back under
+/// the window will not fit after a third: the fixed part (system prompt,
+/// tools, memory) is what fills it.
+pub const MAX_COMPACTIONS_PER_TURN: usize = 2;
+
+/// Shown when the turn stops because compacting no longer helps.
+pub const CONTEXT_STILL_TOO_LONG: &str = "The conversation still does not fit in the model's context window, even after compacting it. Run /clear to start a fresh conversation, or switch to a model with a larger context window.";
+
+const COMPACTED_MARKER_TEXT: &str = "* Compacted";
+
+/// The user-visible marker each compaction leaves in the transcript.
+fn is_compaction_marker(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.is_user_visible()
+        && !message.is_agent_visible()
+        && message.as_concat_text() == COMPACTED_MARKER_TEXT
+}
+
+/// Compactions run since the user's latest message: the markers they left
+/// after the last message the user typed and sees.
+pub fn compactions_this_turn(messages: &[Message]) -> usize {
+    let kickoff = messages
+        .iter()
+        .rposition(|message| {
+            message.role == Role::User && message.is_user_visible() && !message.is_tool_response()
+        })
+        .unwrap_or(0);
+    messages[kickoff..]
+        .iter()
+        .filter(|message| is_compaction_marker(message))
+        .count()
+}
+
 const CONVERSATION_CONTINUATION_TEXT: &str =
     "Your context was compacted. The previous message contains a summary of the conversation so far.
 Do not mention that you read a summary or that conversation summarization occurred.
@@ -211,7 +245,7 @@ pub async fn compact_messages(
     // created_timestamp) keeps it right after the summary and before the
     // preserved prompt.
     let mut compacted_marker = Message::assistant()
-        .with_text("* Compacted")
+        .with_text(COMPACTED_MARKER_TEXT)
         .with_metadata(MessageMetadata::user_only());
     compacted_marker.created = continuation_created;
     final_messages.push(compacted_marker);

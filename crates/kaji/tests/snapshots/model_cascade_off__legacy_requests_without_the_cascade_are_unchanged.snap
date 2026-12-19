@@ -375,15 +375,6 @@ When numeric proportions or comparisons are clearer as a visual, use a fenced
 
 Use `type: "bar"` for absolute values and `type: "pie"` for parts of a whole. Add an
 optional `"title"` string to label the chart.
-
-## KAJI memory — recalled across sessions
-0. [<session>] fix the build
-   — opening:
-     * now the tests
-   — nearby:
-     * now the tests
-   — resolution:
-     * now the tests
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-0","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 3"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-0","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 3","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":3},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-1","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 4"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-1","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 4","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":4},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-2","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"echo ok"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-2","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"ok","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"ok","stderr":"","exit_code":0},"isError":false}}}]},{"role":"assistant","content":[{"type":"text","text":"done"}]},{"role":"user","content":[{"type":"text","text":"now the tests"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]}]
 tools: aa8d435b13183e7d81670365079a440582a08e9dc4e06c062007158c32b8d932
 ## kinds
@@ -392,7 +383,6 @@ llm_request
 llm_response
 log_meta
 mcp_notification
-memory_block
 message
 message_usage
 tool_inspection

@@ -401,13 +401,13 @@ async fn run_memory_turn(state_machine: Option<&str>) -> Result<Vec<SessionEvent
         ),
     ]);
 
-    let mut seed = SessionMemory::load("seeding-session");
-    seed.remember(MEMORY_FACT, &["dashboard"], None);
-    drop(seed);
-
     let temp_dir = tempfile::tempdir()?;
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
+
+    let mut seed = SessionMemory::for_project("seeding-session", &working_dir);
+    seed.remember(MEMORY_FACT, &["dashboard"], None);
+    drop(seed);
     let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("data")));
     let agent = agent_for(&session_manager, temp_dir.path().join("config"));
     let session = session_manager

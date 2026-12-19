@@ -1241,7 +1241,11 @@ impl Message {
                 format!("{err}\n\nPlease resend your message to try again.")
             }
             ProviderError::ContextLengthExceeded(_) => {
-                format!("{err}\n\nThe conversation is too long for the model's context window.")
+                format!(
+                    "{err}\n\nThe conversation is too long for the model's context window. \
+                     Run /clear to start a fresh conversation, or switch to a model with a \
+                     larger context window."
+                )
             }
             ProviderError::Refusal { details, category } => {
                 let category = category

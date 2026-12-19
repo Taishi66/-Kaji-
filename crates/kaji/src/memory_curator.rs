@@ -189,7 +189,8 @@ pub async fn curator_model(provider_name: &str, model_config: &ModelConfig) -> R
     }
 }
 
-/// Curate this session's uncurated journal entries into facts.
+/// Curate the uncurated journal entries of the project holding `working_dir`
+/// into facts. Another project's entries never reach this project's facts.
 ///
 /// Entries are only stamped as curated once every op landed on disk and the
 /// recall index is refreshed; any failure — propagated or counted in
@@ -201,7 +202,7 @@ pub async fn curate(
     session_id: &str,
     working_dir: &Path,
 ) -> Result<CurationOutcome> {
-    let mut memory = SessionMemory::load(session_id);
+    let mut memory = SessionMemory::for_project(session_id, working_dir);
     let entries = memory.uncurated(UNCURATED_BATCH);
     if entries.is_empty() {
         return Ok(CurationOutcome::default());

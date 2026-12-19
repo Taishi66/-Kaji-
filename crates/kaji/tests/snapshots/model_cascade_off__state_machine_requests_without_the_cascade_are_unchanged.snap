@@ -400,15 +400,6 @@ Use write and edit to efficiently make changes. Test and verify as appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
 
-
-## KAJI memory — recalled across sessions
-0. [<session>] fix the build
-   — opening:
-     * now the tests
-   — nearby:
-     * now the tests
-   — resolution:
-     * now the tests
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-0","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 3"}}}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-0","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 3","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":3},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-1","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 4"}}}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-1","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 4","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":4},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-2","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"echo ok"}}}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-2","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"ok","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"ok","stderr":"","exit_code":0},"isError":false}}}]},{"role":"assistant","content":[{"type":"text","text":"done"}]},{"role":"user","content":[{"type":"text","text":"now the tests"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]}]
 tools: af58f1c73d2c1a445f65903c19da8eea2a12382520a6c21b6c16d50a26a306ca
 ## kinds
@@ -417,7 +408,6 @@ llm_request
 llm_response
 log_meta
 mcp_notification
-memory_block
 message
 message_usage
 tool_inspection
