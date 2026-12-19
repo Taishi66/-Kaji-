@@ -148,7 +148,7 @@ Every key below may go under `defaults:` or `locked:` (except `never_allow`:
 | `KAJI_RECOMMENDED_MODELS` | list of model ids shown first on the model screen |
 | `KAJI_FAST_MODEL`, `KAJI_SUBAGENT_MODEL`, `KAJI_MEMORY_CURATOR_MODEL`, `KAJI_PLANNER_MODEL`, `KAJI_CASCADE_FAST_MODEL` | model id for one role: side tasks (compaction, summaries, names), delegated agents, memory curation, `/plan`, the fast tier of the cascade. With `KAJI_MODEL` locked, a role runs the model its own key locks, or else the locked `KAJI_MODEL`; a default, a user setting or an environment variable never gets past the lock |
 | `KAJI_CASCADE` | `off` (default) or `auto`: send routine model calls to the fast tier and move up to the session model when a turn starts failing |
-| `KAJI_TOOL_PAIR_SUMMARIZATION`, `KAJI_MEMORY_CURATION` | `true` or `false` (default `false`). Each turns on extra model calls that run without being asked: summaries of old tool calls (one call per call summarized, in batches of 10) and background memory curation. On a local model they hold the turn up, on a metered one they are billed. Context compaction at the threshold stays on either way, and `kaji memory curate` curates on demand |
+| `KAJI_TOOL_PAIR_SUMMARIZATION`, `KAJI_MEMORY_CURATION`, `KAJI_MODEL_SESSION_NAMING` | `true` or `false` (default `false`). Each turns on extra model calls that run without being asked: summaries of old tool calls (one call per call summarized, in batches of 10), background memory curation, and session titles written by the model (the first user messages are sent to the session's model). On a local model they hold the turn up, on a metered one they are billed. `KAJI_MEMORY_CURATION` also turns on the journal the curator reads: without it, no prompt is kept between sessions on the user's behalf. Context compaction at the threshold stays on either way, `kaji memory curate` curates on demand, `/remember` stores a fact whatever the setting, and without `KAJI_MODEL_SESSION_NAMING` the title is the start of the first message |
 | `ANTHROPIC_HOST`, `OPENAI_HOST`, `OPENAI_BASE_URL`, `LITELLM_HOST`, `AZURE_OPENAI_ENDPOINT`, `AZURE_FOUNDRY_ENDPOINT`, `OPENROUTER_HOST`, `GOOGLE_HOST`, `DATABRICKS_HOST`, `SNOWFLAKE_HOST`, `XAI_HOST`, `GITHUB_COPILOT_HOST` | `http://` or `https://` address |
 | `OLLAMA_HOST` | address or `host:port` |
 | `OPENAI_BASE_PATH`, `OPENAI_ORGANIZATION`, `OPENAI_PROJECT`, `LITELLM_BASE_PATH`, `AZURE_OPENAI_DEPLOYMENT_NAME`, `AZURE_OPENAI_API_VERSION`, `AZURE_FOUNDRY_API_VERSION`, `AZURE_FOUNDRY_MODEL`, `GCP_PROJECT_ID`, `GCP_LOCATION`, `AWS_REGION`, `AWS_PROFILE` | text |
@@ -194,6 +194,36 @@ first run asks for its token with a "Skip for now" row, and
 way to skip, `kaji configure --check` reports it missing as `fail`, and no
 session starts until it is set; kaji names the token and the command that
 stores it (`kaji configure secret set <NAME>`, value on stdin).
+
+### Local models: context window
+
+A local model served by Ollama runs with the window the server gives it,
+whatever the model could take (`ollama ps` shows it in the `CONTEXT` column).
+Below 32,000 tokens, kaji's tool definitions and system prompt take a large
+share of each request and the conversation is compacted often; `kaji doctor`
+and `kaji configure --check` then show a `warn  Context window` line with the
+window measured. To give the model a larger window, on the machine that runs
+Ollama, either:
+
+- start `ollama serve` with `OLLAMA_CONTEXT_LENGTH=32768` in its environment
+  (for the systemd service: `sudo systemctl edit ollama`, add
+  `Environment="OLLAMA_CONTEXT_LENGTH=32768"` under `[Service]`, then
+  `sudo systemctl restart ollama`), or
+- create a variant of the model with a Modelfile holding the two lines
+  `FROM <model>` and `PARAMETER num_ctx 32768`, run
+  `ollama create <model>-32k -f Modelfile`, and select it with
+  `kaji configure set KAJI_MODEL <model>-32k`.
+
+A larger window needs more memory on the Ollama machine. Before the model is
+loaded, kaji reads the window from `/api/show`; when the server does not tell
+it, `/context` shows `unknown until first reply` and kaji assumes 4,096 tokens
+until the first reply.
+
+The memory block kaji adds to each request (facts and journal entries that
+match the request) is held to a tenth of the window, and never more than
+`KAJI_MEMORY_MAX_TOKENS` tokens (default 2,000). A turn compacts the
+conversation at most twice; when it still does not fit, the turn stops and
+says so: run `/clear`, or use a model with a larger window.
 
 ### Shell sandbox prerequisites
 

@@ -427,8 +427,87 @@ async fn provider_items(
         );
     }
     let (item, listed) = contact_provider(&provider, &name, model.as_deref()).await;
+    let answered = item.status == Status::Ok;
     let model_item = model_item(&provider, model.as_deref(), listed.as_deref());
-    (vec![item, model_item], listed)
+    let mut items = vec![item, model_item];
+    if let Some(model) = model.as_deref().filter(|_| answered) {
+        items.extend(context_window_item(&provider, model).await);
+    }
+    (items, listed)
+}
+
+/// Below this window kaji's fixed part (system prompt, tool definitions,
+/// memory) leaves too little room for a working conversation.
+pub const RECOMMENDED_CONTEXT_WINDOW: usize = 32_000;
+
+/// Read-only: the window the provider applies to `model`, warned about when
+/// it is too small or the server will not tell it.
+async fn context_window_item(provider: &str, model: &str) -> Option<CheckItem> {
+    let client = kaji::providers::create(provider, Vec::new()).await.ok()?;
+    let model_config = kaji::model_config::model_config_from_user_config(provider, model).ok()?;
+    let window = tokio::time::timeout(PROVIDER_TIMEOUT, client.get_context_limit(&model_config))
+        .await
+        .ok()?
+        .ok()?;
+    let provisional = client.context_limit_is_provisional(&model_config.model_name);
+    context_window_check(provider, model, window, provisional)
+}
+
+pub fn context_window_check(
+    provider: &str,
+    model: &str,
+    window: usize,
+    provisional: bool,
+) -> Option<CheckItem> {
+    let ollama_fix = format!(
+        "start `ollama serve` with OLLAMA_CONTEXT_LENGTH=32768 in its environment and restart it, \
+         or give {model} a Modelfile with `PARAMETER num_ctx 32768` and run `ollama create`"
+    );
+    let fix = if provider == "ollama" {
+        ollama_fix
+    } else {
+        "kaji configure set KAJI_MODEL <id of a model with a window of 32,000 tokens or more>"
+            .to_string()
+    };
+    if provisional {
+        return Some(
+            CheckItem::new(
+                "context-window",
+                "Context window",
+                Status::Warn,
+                format!(
+                    "{model}: the server does not tell the window it will apply before the model is loaded; kaji assumes {} tokens until the first reply",
+                    group_thousands(window)
+                ),
+            )
+            .fix(fix),
+        );
+    }
+    (window < RECOMMENDED_CONTEXT_WINDOW).then(|| {
+        CheckItem::new(
+            "context-window",
+            "Context window",
+            Status::Warn,
+            format!(
+                "{model}: {} tokens, under the {} kaji needs: its tools and system prompt take a large share, and the conversation is compacted often",
+                group_thousands(window),
+                group_thousands(RECOMMENDED_CONTEXT_WINDOW)
+            ),
+        )
+        .fix(fix)
+    })
+}
+
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// One read-only call: the provider lists its models. A provider that
@@ -835,5 +914,39 @@ pub fn telemetry_item(config: &Config) -> CheckItem {
             format!("{endpoint} is not an http:// or https:// address"),
         )
         .fix("kaji configure set otel_exporter_otlp_endpoint http://<collector>:4318"),
+    }
+}
+
+#[cfg(test)]
+mod context_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_window_warns_with_the_measured_size_and_the_command() {
+        let item = context_window_check("ollama", "local-model", 16_384, false).unwrap();
+        assert_eq!(item.status, Status::Warn);
+        assert!(item.detail.contains("16,384 tokens"), "{}", item.detail);
+        assert!(item.detail.contains("32,000"), "{}", item.detail);
+        let fix = item.fix.unwrap();
+        assert!(fix.contains("OLLAMA_CONTEXT_LENGTH=32768"), "{fix}");
+        assert!(fix.contains("PARAMETER num_ctx 32768"), "{fix}");
+
+        assert!(context_window_check("ollama", "local-model", 32_768, false).is_none());
+        let other = context_window_check("openai", "small-model", 8_192, false).unwrap();
+        assert!(other
+            .fix
+            .unwrap()
+            .starts_with("kaji configure set KAJI_MODEL"));
+    }
+
+    #[test]
+    fn an_unknown_window_warns_instead_of_showing_a_number() {
+        let item = context_window_check("ollama", "local-model", 4_096, true).unwrap();
+        assert_eq!(item.status, Status::Warn);
+        assert!(
+            item.detail.contains("assumes 4,096 tokens"),
+            "{}",
+            item.detail
+        );
     }
 }
