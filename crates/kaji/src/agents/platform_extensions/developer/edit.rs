@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 const NO_MATCH_PREVIEW_LINES: usize = 20;
 const MAX_SYMLINK_HOPS: usize = 40;
-const UNCHANGED_EDIT: &str = "The file was not changed: `before` and `after` are identical. Read the file again to see its current content, then retry with the text you actually want to change.";
+pub(crate) const UNCHANGED_EDIT: &str = "The file was not changed: `before` and `after` are identical. Read the file again to see its current content, then retry with the text you actually want to change.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReadParams {

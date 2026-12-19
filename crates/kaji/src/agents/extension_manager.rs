@@ -2032,8 +2032,8 @@ impl ExtensionManager {
     }
 
     /// The refusal [`Self::dispatch_tool_call`] would give this call under the
-    /// workspace sandbox, so it can be refused before anyone is asked to
-    /// approve it.
+    /// workspace sandbox, or the error a call bound to fail would return, so
+    /// it can be answered before anyone is asked to approve it.
     pub(crate) async fn sandbox_refusal(
         &self,
         session_id: &str,
@@ -2041,6 +2041,13 @@ impl ExtensionManager {
         working_dir: Option<&Path>,
     ) -> Option<String> {
         let resolved = self.resolve_tool(session_id, &tool_call.name).await.ok()?;
+        if let Some(refusal) = crate::agents::platform_extensions::developer::preflight_refusal(
+            &resolved.extension_name,
+            &resolved.actual_tool_name,
+            tool_call.arguments.as_ref(),
+        ) {
+            return Some(refusal);
+        }
         crate::agents::platform_extensions::developer::sandbox::tool_call_refusal(
             &resolved.extension_name,
             &resolved.actual_tool_name,

@@ -48,7 +48,7 @@ cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
 and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
+content. Then use read to gather the context you need, always reading before editing.
 Use write and edit to efficiently make changes. Test and verify as appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
@@ -76,7 +76,7 @@ When numeric proportions or comparisons are clearer as a visual, use a fenced
 Use `type: "bar"` for absolute values and `type: "pie"` for parts of a whole. Add an
 optional `"title"` string to label the chart.
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]}]
-tools: aa8d435b13183e7d81670365079a440582a08e9dc4e06c062007158c32b8d932
+tools: 8a5e30da8472276432ba17eaf4d5a569a77b2a6b25659fad2075bfbeadfbdf2a
 ## call 1
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
 system: You are a general-purpose AI agent called kaji.
@@ -123,7 +123,7 @@ cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
 and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
+content. Then use read to gather the context you need, always reading before editing.
 Use write and edit to efficiently make changes. Test and verify as appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
@@ -151,7 +151,7 @@ When numeric proportions or comparisons are clearer as a visual, use a fenced
 Use `type: "bar"` for absolute values and `type: "pie"` for parts of a whole. Add an
 optional `"title"` string to label the chart.
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-0","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 3"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-0","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 3","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":3},"isError":true}}}]}]
-tools: aa8d435b13183e7d81670365079a440582a08e9dc4e06c062007158c32b8d932
+tools: 8a5e30da8472276432ba17eaf4d5a569a77b2a6b25659fad2075bfbeadfbdf2a
 ## call 2
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
 system: You are a general-purpose AI agent called kaji.
@@ -198,7 +198,7 @@ cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
 and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
+content. Then use read to gather the context you need, always reading before editing.
 Use write and edit to efficiently make changes. Test and verify as appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
@@ -226,7 +226,7 @@ When numeric proportions or comparisons are clearer as a visual, use a fenced
 Use `type: "bar"` for absolute values and `type: "pie"` for parts of a whole. Add an
 optional `"title"` string to label the chart.
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-0","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 3"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-0","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 3","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":3},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-1","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 4"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-1","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 4","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":4},"isError":true}}}]}]
-tools: aa8d435b13183e7d81670365079a440582a08e9dc4e06c062007158c32b8d932
+tools: 8a5e30da8472276432ba17eaf4d5a569a77b2a6b25659fad2075bfbeadfbdf2a
 ## call 3
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
 system: You are a general-purpose AI agent called kaji.
@@ -273,7 +273,7 @@ cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
 and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
+content. Then use read to gather the context you need, always reading before editing.
 Use write and edit to efficiently make changes. Test and verify as appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
@@ -301,7 +301,7 @@ When numeric proportions or comparisons are clearer as a visual, use a fenced
 Use `type: "bar"` for absolute values and `type: "pie"` for parts of a whole. Add an
 optional `"title"` string to label the chart.
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-0","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 3"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-0","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 3","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":3},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-1","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 4"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-1","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 4","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":4},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-2","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"echo ok"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-2","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"ok","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"ok","stderr":"","exit_code":0},"isError":false}}}]}]
-tools: aa8d435b13183e7d81670365079a440582a08e9dc4e06c062007158c32b8d932
+tools: 8a5e30da8472276432ba17eaf4d5a569a77b2a6b25659fad2075bfbeadfbdf2a
 ## call 4
 config: {"model_name":"strong-model","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}
 system: You are a general-purpose AI agent called kaji.
@@ -348,7 +348,7 @@ cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
 and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
+content. Then use read to gather the context you need, always reading before editing.
 Use write and edit to efficiently make changes. Test and verify as appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
@@ -376,7 +376,7 @@ When numeric proportions or comparisons are clearer as a visual, use a fenced
 Use `type: "bar"` for absolute values and `type: "pie"` for parts of a whole. Add an
 optional `"title"` string to label the chart.
 messages: [{"role":"user","content":[{"type":"text","text":"fix the build"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-0","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 3"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-0","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 3","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":3},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-1","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"exit 4"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-1","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"(no output)\n\nCommand exited with code 4","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"","stderr":"","exit_code":4},"isError":true}}}]},{"role":"assistant","content":[{"type":"toolRequest","id":"call-2","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"echo ok"}}},"_meta":{"kaji_extension":"developer"}}]},{"role":"user","content":[{"type":"toolResponse","id":"call-2","toolResult":{"status":"success","value":{"resultType":"complete","content":[{"type":"text","text":"ok","annotations":{"priority":0.0}}],"structuredContent":{"stdout":"ok","stderr":"","exit_code":0},"isError":false}}}]},{"role":"assistant","content":[{"type":"text","text":"done"}]},{"role":"user","content":[{"type":"text","text":"now the tests"},{"type":"text","text":"<turn-context>\n<current-time><date></current-time>\n<working-directory><root>/workspace</working-directory>\n</turn-context>"}]}]
-tools: aa8d435b13183e7d81670365079a440582a08e9dc4e06c062007158c32b8d932
+tools: 8a5e30da8472276432ba17eaf4d5a569a77b2a6b25659fad2075bfbeadfbdf2a
 ## kinds
 clock_reads
 llm_request

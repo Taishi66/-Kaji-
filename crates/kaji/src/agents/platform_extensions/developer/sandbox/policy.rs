@@ -27,6 +27,11 @@ enum Guard<'a> {
         path: &'a str,
         session_relative: bool,
     },
+    /// A file the developer read tool would show; it runs in kaji's own
+    /// process, so the workspace bounds what it reads.
+    Read {
+        path: &'a str,
+    },
 }
 
 fn argument<'a>(arguments: Option<&'a JsonObject>, key: &str) -> Option<&'a str> {
@@ -45,6 +50,7 @@ fn guard<'a>(extension: &str, tool: &str, arguments: Option<&'a JsonObject>) -> 
     };
     match (extension, tool) {
         ("developer", "write" | "edit") => write("path", true),
+        ("developer", "read") => argument(arguments, "path").map(|path| Guard::Read { path }),
         ("summon", "delegate") => write("working_dir", true),
         ("computercontroller", "automation_script") => Some(Guard::Refuse(
             "computercontroller automation_script runs scripts on the host, outside the workspace sandbox; use the shell tool, which runs inside it",
@@ -121,6 +127,12 @@ fn refusal(guard: Guard<'_>, working_dir: Option<&Path>, how_to_turn_off: &str) 
                 .err()?
                 .to_string()
         }
+        Guard::Read { path } => {
+            let target = resolve_path(path, working_dir);
+            check_workspace_read(&target, working_dir)
+                .err()?
+                .to_string()
+        }
     };
     Some(format!(
         "{REFUSAL_PREFIX} (workspace): {reason}. To turn the shell sandbox off, {how_to_turn_off}."
@@ -152,6 +164,23 @@ pub(crate) fn check_workspace_write(target: &Path, working_dir: Option<&Path>) -
         }
     }
     Ok(())
+}
+
+/// Allows `target` only inside the session workspace once symbolic links are
+/// resolved. The shell sandbox reads a few system directories besides; the
+/// read tool has no need for them.
+pub(crate) fn check_workspace_read(target: &Path, working_dir: Option<&Path>) -> Result<()> {
+    let workspace = resolve_workspace(working_dir)?;
+    let resolved = resolve_existing_prefix(target)?;
+    if resolved.starts_with(&workspace) {
+        Ok(())
+    } else {
+        bail!(
+            "{} is outside the workspace {}",
+            target.display(),
+            workspace.display()
+        )
+    }
 }
 
 /// Canonicalizes the longest prefix of `target` that exists and appends the
@@ -260,6 +289,30 @@ mod tests {
         )
         .unwrap();
         check(&project, project.workspace.join("dangling")).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_read_tool_reads_only_inside_the_workspace() {
+        let project = project();
+        std::fs::write(project.outside.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(
+            project.outside.join("secret"),
+            project.workspace.join("link"),
+        )
+        .unwrap();
+        let read = |target: PathBuf| check_workspace_read(&target, Some(&project.workspace));
+        read(project.workspace.join("src/main.rs")).unwrap();
+        read(project.workspace.join(".git/config")).unwrap();
+        read(project.outside.join("secret")).unwrap_err();
+        read(project.workspace.join("../outside/secret")).unwrap_err();
+        read(project.workspace.join("link")).unwrap_err();
+        assert!(guard(
+            "developer",
+            "read",
+            Some(&arguments(serde_json::json!({ "path": "x" })))
+        )
+        .is_some());
     }
 
     #[test]

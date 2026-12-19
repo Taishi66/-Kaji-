@@ -235,6 +235,13 @@ impl ToolInspectionManager {
         }
     }
 
+    /// Where the session's calls run, as the permission inspector knows it.
+    pub async fn session_working_dir(&self, session_id: &str) -> Option<std::path::PathBuf> {
+        self.get_permission_inspector()?
+            .session_working_dir(session_id)
+            .await
+    }
+
     pub fn grant_for_session(
         &self,
         session_id: &str,
@@ -264,6 +271,7 @@ impl ToolInspectionManager {
 /// the same way whatever loop runs the turn.
 fn journal_refusals(denied: &[ToolRequest], inspection_results: &[InspectionResult]) {
     use crate::agents::platform_extensions::developer::sandbox::inspector::SANDBOX_INSPECTOR;
+    use crate::agents::platform_extensions::developer::sandbox::REFUSAL_PREFIX as SANDBOX_REFUSAL_PREFIX;
     use crate::permission::policy_refusal::policy_refusal_of;
     for request in denied {
         let tool = request
@@ -278,7 +286,14 @@ fn journal_refusals(denied: &[ToolRequest], inspection_results: &[InspectionResu
             })
             .map_or("permission", |result| result.inspector_name.as_str());
         if refuser == SANDBOX_INSPECTOR {
-            crate::error_journal::sandbox_refusal(None, &tool);
+            let by_the_sandbox = inspection_results.iter().any(|result| {
+                result.tool_request_id == request.id
+                    && result.inspector_name == SANDBOX_INSPECTOR
+                    && result.reason.starts_with(SANDBOX_REFUSAL_PREFIX)
+            });
+            if by_the_sandbox {
+                crate::error_journal::sandbox_refusal(None, &tool);
+            }
         } else if let Some(refusal) = policy_refusal_of(&request.id, inspection_results) {
             crate::error_journal::permission_refusal(
                 None,

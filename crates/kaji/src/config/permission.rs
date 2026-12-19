@@ -1,7 +1,7 @@
 use crate::agents::extension_manager::canonical_tool_name;
 use crate::config::paths::Paths;
 use crate::permission::grants::{
-    call_allowed_by_any, call_denied_by_any, evaluates_argument, is_path_tool, GrantRule, Spec,
+    call_allowed_by_any, call_denied_by_any, evaluates_argument, path_rule_applies, GrantRule, Spec,
 };
 use crate::permission::policy_refusal::{PolicyRefusal, RuleKind};
 use rmcp::model::{JsonObject, Tool};
@@ -344,10 +344,10 @@ impl PermissionManager {
 
     pub(crate) fn has_path_denials(&self, tool_name: &str) -> bool {
         let tool_name = canonical_tool_name(tool_name);
-        is_path_tool(&tool_name)
-            && self.denial_rules().iter().any(|rule| {
-                canonical_tool_name(&rule.tool_name) == tool_name && rule.spec.is_some()
-            })
+        self.denial_rules().iter().any(|rule| {
+            rule.spec.is_some()
+                && path_rule_applies(&canonical_tool_name(&rule.tool_name), &tool_name)
+        })
     }
 
     fn rules_of(&self, list: impl Fn(&PermissionConfig) -> &Vec<String>) -> Vec<GrantRule> {

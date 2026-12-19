@@ -170,6 +170,18 @@ impl WebClient {
     }
 }
 
+/// What `web_fetch` answers for a local path or a `file:` address, which a
+/// model sends when it means to read a file of the project.
+pub fn local_path_refusal(url: &str) -> Option<String> {
+    let url = url.trim();
+    let local = !url.contains("://") || url.to_ascii_lowercase().starts_with("file:");
+    local.then(|| {
+        format!(
+            "web_fetch takes an http(s) URL, and `{url}` is a local path. To read a local file, use the read tool."
+        )
+    })
+}
+
 /// Le seul endroit où le nom de la variable d'ouverture est prononcé au moment
 /// d'un refus : le journal de l'opérateur, hors de portée du prompt.
 fn log_for_the_operator(error: &WebError) {
@@ -218,7 +230,17 @@ impl McpClientTrait for WebClient {
     ) -> Result<CallToolResult, Error> {
         let outcome = match name {
             WEB_SEARCH_TOOL => Self::handle_search(arguments).await,
-            WEB_FETCH_TOOL => Self::handle_fetch(arguments).await,
+            WEB_FETCH_TOOL => {
+                let local_path = arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.get("url"))
+                    .and_then(|url| url.as_str())
+                    .and_then(local_path_refusal);
+                if let Some(refusal) = local_path {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]));
+                }
+                Self::handle_fetch(arguments).await
+            }
             other => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "Unknown tool: {other}"
@@ -259,6 +281,22 @@ mod tests {
                 tool.name
             );
             assert_eq!(annotations.open_world_hint, Some(true));
+        }
+    }
+
+    #[test]
+    fn a_local_path_is_sent_to_the_read_tool() {
+        for path in [
+            "README.md",
+            "./app/server.py",
+            "/etc/hosts",
+            "file:///etc/hosts",
+        ] {
+            let refusal = local_path_refusal(path).expect(path);
+            assert!(refusal.contains("use the read tool"), "{refusal}");
+        }
+        for url in ["https://example.com/a", "http://localhost:8765/stats"] {
+            assert_eq!(local_path_refusal(url), None, "{url}");
         }
     }
 

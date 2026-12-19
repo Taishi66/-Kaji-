@@ -1198,3 +1198,153 @@ async fn legacy_engine_denies_other_spellings_of_an_existing_file() {
 async fn state_machine_denies_other_spellings_of_an_existing_file() {
     assert_engine_denies_other_spellings(Some("1")).await;
 }
+
+fn read_denied(rules: &[GrantRule], call: &Path, cwd: &Path) -> bool {
+    call_denied_by_any(
+        rules,
+        "read",
+        Some(&object!({ "path": call.to_str().unwrap() })),
+        Some(cwd),
+    )
+}
+
+/// The read tool shows a file's content: every path rule that keeps the file
+/// from `write`, `edit` or `read`, and every `shell` rule that would refuse
+/// `cat` of it, refuses the read too, whatever the spelling or link used.
+#[cfg(unix)]
+#[test]
+fn reads_are_refused_by_the_rules_of_the_editor_and_the_shell() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("real")).unwrap();
+    std::fs::write(root.path().join("real/secret.env"), "TOKEN=x").unwrap();
+    symlink("real/secret.env", root.path().join("file-link")).unwrap();
+    symlink("real", root.path().join("dir-link")).unwrap();
+
+    for tool in [
+        "read",
+        "developer__read",
+        "write",
+        "developer__write",
+        "edit",
+        "developer__edit",
+    ] {
+        let rules = [GrantRule::new(tool, Some(Spec::exact("real/secret.env")))];
+        for spelling in [
+            "real/secret.env",
+            "./real/secret.env",
+            "real/../real/secret.env",
+            "file-link",
+            "dir-link/secret.env",
+        ] {
+            assert!(
+                read_denied(&rules, Path::new(spelling), root.path()),
+                "{tool} rule, read of {spelling}"
+            );
+            assert!(
+                call_denied_by_any(
+                    &rules,
+                    "developer__read",
+                    Some(&object!({ "path": spelling })),
+                    Some(root.path())
+                ),
+                "{tool} rule, developer__read of {spelling}"
+            );
+        }
+        assert!(
+            read_denied(&rules, &root.path().join("real/secret.env"), root.path()),
+            "{tool} rule, absolute read"
+        );
+        assert_eq!(
+            read_denied(&rules, Path::new("real/other.txt"), root.path()),
+            tool.ends_with("read"),
+            "a read rule bars the whole tool; an editor rule bars only its file"
+        );
+    }
+
+    for rule in ["cat real/secret.env", "cat *"] {
+        let rules = [GrantRule::parse(&format!("shell({rule})"))];
+        assert!(
+            read_denied(&rules, Path::new("real/secret.env"), root.path()),
+            "shell({rule})"
+        );
+    }
+    let unrelated = [GrantRule::parse("shell(rm *)")];
+    assert!(!read_denied(
+        &unrelated,
+        Path::new("real/secret.env"),
+        root.path()
+    ));
+}
+
+#[test]
+fn a_tool_wide_denial_of_the_editor_does_not_bar_reading() {
+    let root = TempDir::new().unwrap();
+    for tool in ["write", "edit", "shell"] {
+        assert!(!read_denied(
+            &[GrantRule::new(tool, None)],
+            Path::new("notes.md"),
+            root.path()
+        ));
+    }
+    assert!(read_denied(
+        &[GrantRule::new("read", None)],
+        Path::new("notes.md"),
+        root.path()
+    ));
+}
+
+impl Fixture {
+    fn read_request(&self, id: &str, path: impl AsRef<Path>) -> ToolRequest {
+        ToolRequest {
+            id: id.into(),
+            tool_call: Ok(CallToolRequestParams::new("read")
+                .with_arguments(object!({ "path": path.as_ref().to_str().unwrap() }))),
+            metadata: None,
+            tool_meta: None,
+        }
+    }
+}
+
+/// `write(secret)` keeps `secret` from the read tool in every mode, Auto and
+/// SmartApprove included, while a read of another file of the working
+/// directory needs no approval in SmartApprove and still needs one in Approve.
+#[tokio::test]
+async fn a_write_denial_bars_the_read_tool_in_every_mode() {
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.session.working_dir.join("other"), "fine").unwrap();
+    for mode in [KajiMode::Auto, KajiMode::Approve, KajiMode::SmartApprove] {
+        for path in [
+            PathBuf::from("./secret"),
+            fixture.session.working_dir.join("secret"),
+        ] {
+            assert_eq!(
+                fixture
+                    .inspect(&fixture.session.id, fixture.read_request("r", path), mode)
+                    .await,
+                InspectionAction::Deny,
+                "{mode:?}"
+            );
+        }
+    }
+    assert_eq!(
+        fixture
+            .inspect(
+                &fixture.session.id,
+                fixture.read_request("ok", "other"),
+                KajiMode::SmartApprove
+            )
+            .await,
+        InspectionAction::Allow
+    );
+    assert_eq!(
+        fixture
+            .inspect(
+                &fixture.session.id,
+                fixture.read_request("ok", "other"),
+                KajiMode::Approve
+            )
+            .await,
+        InspectionAction::RequireApproval(None)
+    );
+}

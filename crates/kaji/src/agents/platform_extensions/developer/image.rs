@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::edit::resolve_path;
+use super::read::{has_image_extension, looks_binary};
 
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -80,6 +81,28 @@ impl Default for ImageTool {
     }
 }
 
+fn is_remote(source: &str) -> bool {
+    let source = source.trim().to_ascii_lowercase();
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+fn text_file_refusal(source: &str) -> String {
+    format!(
+        "read_image reads png, jpeg, gif and webp images, and `{source}` is not one. To read a text file, use the read tool."
+    )
+}
+
+/// What `read_image` answers, before reading anything, for a local file whose
+/// name says it is no image.
+pub fn not_an_image(source: &str) -> Option<String> {
+    if is_remote(source) {
+        return None;
+    }
+    let path = Path::new(source.strip_prefix("file://").unwrap_or(source));
+    path.extension()?;
+    (!has_image_extension(path)).then(|| text_file_refusal(source))
+}
+
 #[derive(Debug)]
 struct LoadedImage {
     data: String,
@@ -122,7 +145,12 @@ async fn load_image(
     ensure_image_size(bytes.len() as u64)?;
 
     let format = image::guess_format(&bytes).map_err(|_| {
-        "unsupported image format; supported formats are png, jpeg, gif, and webp".to_string()
+        let head = &bytes[..bytes.len().min(8192)];
+        if !is_remote(&params.source) && !looks_binary(head) {
+            text_file_refusal(&params.source)
+        } else {
+            "unsupported image format; supported formats are png, jpeg, gif, and webp".to_string()
+        }
     })?;
     let mime_type = mime_type(format)?;
     let image = image::load_from_memory_with_format(&bytes, format)
@@ -258,5 +286,44 @@ fn mime_type(format: image::ImageFormat) -> Result<&'static str, String> {
         _ => Err(
             "unsupported image format; supported formats are png, jpeg, gif, and webp".to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_file_name_is_sent_to_the_read_tool() {
+        for source in ["app/validation.py", "README.md", "file:///tmp/notes.txt"] {
+            let refusal = not_an_image(source).expect(source);
+            assert!(refusal.contains("use the read tool"), "{refusal}");
+        }
+        for source in [
+            "shot.PNG",
+            "photo.jpeg",
+            "no-extension",
+            "https://example.com/a.py",
+        ] {
+            assert_eq!(not_an_image(source), None, "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_file_read_as_an_image_names_the_read_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes"), "plain text").unwrap();
+        let result = ImageTool::new()
+            .image_read_with_cwd(
+                ImageReadParams {
+                    source: "notes".to_string(),
+                    crop: None,
+                },
+                Some(dir.path()),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.contains("use the read tool"), "{text}");
     }
 }

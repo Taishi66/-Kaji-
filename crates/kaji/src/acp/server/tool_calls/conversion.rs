@@ -205,7 +205,7 @@ fn extract_tool_locations_from_request(tool_request: &ToolRequest) -> Vec<ToolCa
         "read" => tool_call
             .arguments
             .as_ref()
-            .and_then(|arguments| arguments.get("line"))
+            .and_then(|arguments| arguments.get("line").or_else(|| arguments.get("offset")))
             .and_then(json_u32),
         "write" | "edit" => Some(1),
         _ => return Vec::new(),

@@ -11,6 +11,13 @@ use crate::agents::extension_manager::canonical_tool_name;
 
 const SHELL_TOOLS: [&str; 2] = ["shell", "developer__shell"];
 const PATH_TOOLS: [&str; 4] = ["write", "developer__write", "edit", "developer__edit"];
+/// A `read(...)` rule with an argument keeps denying the read tool as a whole,
+/// as it did before the tool evaluated paths; the path rules of the editor and
+/// the shell are evaluated on its calls besides.
+const READ_TOOL: &str = "read";
+/// Tools whose path rules also bar `read`: editing a file shows its content,
+/// and a file kept from writes is kept from reads alike.
+const WRITING_PATH_TOOLS: [&str; 2] = ["write", "edit"];
 
 const PREFIX_GLOB: &str = " *";
 const ESCAPED_STAR: &str = "\\*";
@@ -187,6 +194,45 @@ pub(crate) fn is_path_tool(tool_name: &str) -> bool {
     PATH_TOOLS.contains(&tool_name)
 }
 
+/// Whether a `never_allow` rule naming `rule_tool` bears on the path of a call
+/// to `call_tool`, both in canonical form.
+pub(crate) fn path_rule_applies(rule_tool: &str, call_tool: &str) -> bool {
+    if call_tool == READ_TOOL {
+        return rule_tool == READ_TOOL
+            || WRITING_PATH_TOOLS.contains(&rule_tool)
+            || is_shell_tool(rule_tool);
+    }
+    is_path_tool(call_tool) && rule_tool == call_tool
+}
+
+/// A `read` call is refused by every path rule of `write` and `edit`, and by a
+/// `shell` rule that would refuse `cat` of the same path: no rule that keeps a
+/// file from the shell or the editor lets the read tool show it.
+fn read_denied_by_shell_rules(
+    rules: &[GrantRule],
+    arguments: Option<&JsonObject>,
+    working_dir: Option<&Path>,
+) -> bool {
+    let shell_rules: Vec<GrantRule> = rules
+        .iter()
+        .filter(|rule| is_shell_tool(&rule.tool_name) && rule.spec.is_some())
+        .cloned()
+        .collect();
+    let Some(path) = arguments
+        .and_then(|arguments| arguments.get("path"))
+        .and_then(|path| path.as_str())
+    else {
+        return false;
+    };
+    !shell_rules.is_empty()
+        && call_denied_by_any(
+            &shell_rules,
+            SHELL_TOOLS[0],
+            Some(&rmcp::object!({ "command": format!("cat {path}") })),
+            working_dir,
+        )
+}
+
 /// `process` with action `input` writes a command line to a running program,
 /// so it answers to the `shell(...)` rules on its text. Missing text yields no
 /// command, which a `shell(...)` deny rule refuses.
@@ -235,6 +281,62 @@ pub fn derive_grant_spec(tool_name: &str, arguments: Option<&JsonObject>) -> Opt
     } else {
         Some(Spec::Exact(argument))
     }
+}
+
+/// [`derive_grant_spec`] for a call that runs in `working_dir`: a shell command
+/// that opens with `cd <working_dir> &&` is granted as the command after it,
+/// the form [`without_cd_prefix`] gives the calls the grant is checked on.
+pub fn derive_grant_spec_in(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+    working_dir: Option<&Path>,
+) -> Option<Spec> {
+    match without_cd_prefix(tool_name, arguments, working_dir) {
+        Some(stripped) => derive_grant_spec(tool_name, Some(&stripped)),
+        None => derive_grant_spec(tool_name, arguments),
+    }
+}
+
+/// The arguments of a shell call that opens with `cd <working_dir> &&`, with
+/// that redundant prefix removed: the shell already starts there, so the rest
+/// runs exactly as it would on its own. `None` when there is no such prefix.
+pub fn without_cd_prefix(
+    tool_name: &str,
+    arguments: Option<&JsonObject>,
+    working_dir: Option<&Path>,
+) -> Option<JsonObject> {
+    if !is_shell_tool(&canonical_tool_name(tool_name)) {
+        return None;
+    }
+    let arguments = arguments?;
+    let command = arguments.get("command")?.as_str()?;
+    let rest = strip_cd_prefix(command, working_dir?)?;
+    let mut stripped = arguments.clone();
+    stripped.insert("command".to_string(), rest.into());
+    Some(stripped)
+}
+
+fn strip_cd_prefix(command: &str, working_dir: &Path) -> Option<String> {
+    let (head, rest) = command.trim_start().split_once("&&")?;
+    if head.contains(STAGE_SEPARATORS) {
+        return None;
+    }
+    let words = shell_words::split(head).ok()?;
+    let [cd, directory] = words.as_slice() else {
+        return None;
+    };
+    let rest = rest.trim();
+    if cd != "cd" || rest.is_empty() || !Path::new(directory).is_absolute() {
+        return None;
+    }
+    let same_directory = match (
+        Path::new(directory).canonicalize(),
+        working_dir.canonicalize(),
+    ) {
+        (Ok(directory), Ok(working_dir)) => directory == working_dir,
+        _ => false,
+    };
+    same_directory.then(|| rest.to_string())
 }
 
 /// Widens a shell command to its two-token prefix, unless the command carries an
@@ -421,6 +523,23 @@ pub fn call_denied_by_any(
         .iter()
         .map(|rule| GrantRule::new(&canonical_tool_name(&rule.tool_name), rule.spec.clone()))
         .collect();
+    if tool_name == READ_TOOL {
+        if read_denied_by_shell_rules(&rules, arguments, working_dir) {
+            return true;
+        }
+        let editor_rules: Vec<GrantRule> = rules
+            .iter()
+            .filter(|rule| {
+                rule.spec.is_some() && WRITING_PATH_TOOLS.contains(&rule.tool_name.as_str())
+            })
+            .map(|rule| GrantRule::new(WRITING_PATH_TOOLS[0], rule.spec.clone()))
+            .collect();
+        if !editor_rules.is_empty()
+            && call_denied_by_any(&editor_rules, WRITING_PATH_TOOLS[0], arguments, working_dir)
+        {
+            return true;
+        }
+    }
     let specs = match collect_specs(&rules, tool_name) {
         SpecSet::ToolWide => return true,
         SpecSet::None => return false,
@@ -646,6 +765,48 @@ mod tests {
     fn a_derived_grant_allows_the_command_it_came_from(command: &str) {
         let derived = rule(derive_shell_grant(command));
         assert!(call_allowed_by(&derived, SHELL, Some(&shell(command))));
+    }
+
+    #[test]
+    fn a_cd_into_the_working_directory_is_left_out_of_the_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let working_dir = root.path().canonicalize().unwrap();
+        std::fs::create_dir(working_dir.join("sub")).unwrap();
+        let wd = working_dir.display();
+        let derive = |command: &str| {
+            derive_grant_spec_in(SHELL, Some(&shell(command)), Some(&working_dir))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            derive(&format!("cd {wd} && cargo test -p x")),
+            "cargo test *"
+        );
+        assert_eq!(
+            derive(&format!("cd {wd}/ &&   cat README.md")),
+            "cat README.md *"
+        );
+        assert_eq!(
+            derive(&format!("cd {wd} && cargo test && cargo publish")),
+            "cargo test && cargo publish"
+        );
+        for elsewhere in [
+            format!("cd {wd}/sub && cargo test -p x"),
+            "cd / && cargo test -p x".to_string(),
+            "cd sub && cargo test -p x".to_string(),
+            format!("cd {wd}; cargo test -p x"),
+        ] {
+            assert_eq!(derive(&elsewhere), elsewhere, "{elsewhere}");
+        }
+        let prefixed = shell(&format!("cd {wd} && cargo test -p x"));
+        assert_eq!(
+            derive_grant_spec_in(SHELL, Some(&prefixed), None),
+            derive_grant_spec(SHELL, Some(&prefixed))
+        );
+        assert_eq!(
+            without_cd_prefix("write", Some(&prefixed), Some(&working_dir)),
+            None
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod edit;
 pub mod image;
 pub mod process;
+pub mod read;
 pub mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
@@ -15,6 +16,7 @@ use edit::{EditTools, FileEditParams, FileWriteParams};
 use image::{ImageReadParams, ImageTool};
 use indoc::indoc;
 use process::ProcessParams;
+use read::{ReadParams, ReadTool};
 use rmcp::model::{
     Annotations, CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject,
     ListToolsResult, ServerCapabilities, TextContent, Tool, ToolAnnotations,
@@ -28,6 +30,30 @@ use tree::{TreeParams, TreeTool};
 
 pub static EXTENSION_NAME: &str = "developer";
 
+const READ_DESCRIPTION: &str = "Read a text file as numbered lines: number, tab, text. The numbers are not part of the file. Reads 400 lines from offset (1-based) by default; a last line says how to read on.";
+
+/// Why a call is bound to fail before it does anything, so it is answered
+/// at once instead of being put to the user for approval first.
+pub(crate) fn preflight_refusal(
+    extension: &str,
+    tool: &str,
+    arguments: Option<&JsonObject>,
+) -> Option<String> {
+    let text = |key: &str| {
+        arguments
+            .and_then(|arguments| arguments.get(key))
+            .and_then(Value::as_str)
+    };
+    match (extension, tool) {
+        ("developer", "edit") => {
+            (text("before")? == text("after")?).then(|| edit::UNCHANGED_EDIT.to_string())
+        }
+        ("developer", "read_image") => image::not_an_image(text("source")?),
+        ("web", super::web::WEB_FETCH_TOOL) => super::web::local_path_refusal(text("url")?),
+        _ => None,
+    }
+}
+
 fn visible_text(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(
         TextContent::new(text).with_annotations(Annotations::default().with_priority(0.0)),
@@ -38,6 +64,7 @@ pub struct DeveloperClient {
     info: InitializeResult,
     shell_tool: Arc<ShellTool>,
     edit_tools: Arc<EditTools>,
+    read_tool: Arc<ReadTool>,
     tree_tool: Arc<TreeTool>,
     image_tool: Arc<ImageTool>,
 }
@@ -54,7 +81,7 @@ fn developer_instructions() -> &'static str {
 
             For editing software, prefer the flow of using tree to understand the codebase structure
             and file sizes. When you need to search, prefer findstr or Select-String (via shell).
-            Then use type or Get-Content to gather the context you need, always reading before
+            Then use read to gather the context you need, always reading before
             editing. Use write and edit to efficiently make changes. Test and verify as appropriate.
         "}
     } else {
@@ -68,7 +95,7 @@ fn developer_instructions() -> &'static str {
 
             For editing software, prefer the flow of using tree to understand the codebase structure
             and file sizes. When you need to search, prefer rg which correctly respects gitignored
-            content. Then use cat or sed to gather the context you need, always reading before editing.
+            content. Then use read to gather the context you need, always reading before editing.
             Use write and edit to efficiently make changes. Test and verify as appropriate.
 
             When running Python scripts or commands, always use `python3` instead of `python`.
@@ -86,6 +113,7 @@ impl DeveloperClient {
             info,
             shell_tool: Arc::new(ShellTool::new(context.use_login_shell_path)?),
             edit_tools: Arc::new(EditTools::new()),
+            read_tool: Arc::new(ReadTool::new()),
             tree_tool: Arc::new(TreeTool::new()),
             image_tool: Arc::new(ImageTool::new()),
         })
@@ -110,6 +138,18 @@ impl DeveloperClient {
 
     pub(crate) fn get_tools() -> Vec<Tool> {
         vec![
+            Tool::new(
+                "read".to_string(),
+                READ_DESCRIPTION.to_string(),
+                Self::schema::<ReadParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Read".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
             Tool::new(
                 "write".to_string(),
                 "Create a new file or overwrite an existing file. Creates parent directories if needed.".to_string(),
@@ -245,6 +285,12 @@ impl McpClientTrait for DeveloperClient {
                     "Error: {error}"
                 ))])),
             },
+            "read" => match Self::parse_args::<ReadParams>(arguments) {
+                Ok(params) => Ok(self.read_tool.read_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
                 Ok(params) => Ok(self.edit_tools.file_write_with_cwd(params, working_dir)),
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
@@ -327,8 +373,67 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["write", "edit", "shell", "process", "tree", "read_image"]
+            vec![
+                "read",
+                "write",
+                "edit",
+                "shell",
+                "process",
+                "tree",
+                "read_image"
+            ]
         );
+    }
+
+    #[test]
+    fn read_is_annotated_read_only() {
+        let read = DeveloperClient::get_tools()
+            .into_iter()
+            .find(|tool| tool.name == "read")
+            .unwrap();
+        let annotations = read.annotations.unwrap();
+
+        assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.open_world_hint, Some(false));
+    }
+
+    /// Every request carries the tool definitions: on a small local model's
+    /// window the read tool must stay cheap.
+    #[tokio::test]
+    async fn the_read_tool_adds_few_tokens_to_every_request() {
+        let counter = crate::token_counter::create_token_counter().await.unwrap();
+        let read = DeveloperClient::get_tools()
+            .into_iter()
+            .find(|tool| tool.name == "read")
+            .unwrap();
+
+        let description = counter.count_tokens(READ_DESCRIPTION);
+        let definition = counter.count_tokens_for_tools(std::slice::from_ref(&read));
+        assert!(description < 120, "description: {description} tokens");
+        assert!(definition < 200, "definition: {definition} tokens");
+    }
+
+    #[tokio::test]
+    async fn developer_client_reads_relative_to_the_working_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = DeveloperClient::new(test_context(temp.path().join("sessions"))).unwrap();
+        let cwd = temp.path().join("workspace");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(cwd.join("notes.txt"), "first\nsecond\n").unwrap();
+
+        let ctx = ToolCallContext::new("session".to_owned(), Some(cwd), None);
+        let read = client
+            .call_tool(
+                &ctx,
+                "read",
+                Some(object!({ "path": "notes.txt", "offset": 2 })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.is_error, Some(false));
+        assert_eq!(first_text(&read), "2\tsecond\n");
     }
 
     #[test]
