@@ -137,6 +137,49 @@ fn streak(calls: &[Call]) -> u32 {
     count
 }
 
+/// Cycle lengths watched besides a single call repeated: a model alternating
+/// two or three calls is as stuck as one repeating a single call.
+const CYCLE_PERIODS: [usize; 2] = [2, 3];
+
+/// The longest run of the same short cycle of calls ending with the last
+/// call: its period and how many times in a row it came round. The cycles
+/// must follow one another with nothing in between, every call giving the
+/// same result each time; a cycle of one call repeated is left to [`streak`].
+fn cycle(calls: &[Call]) -> Option<(usize, u32)> {
+    CYCLE_PERIODS
+        .iter()
+        .filter_map(|&period| {
+            let pattern = calls.get(calls.len().checked_sub(period)?..)?;
+            if pattern.iter().all(|call| *call == pattern[0]) {
+                return None;
+            }
+            let rounds = calls
+                .rchunks_exact(period)
+                .take_while(|chunk| *chunk == pattern)
+                .count() as u32;
+            Some((period, rounds))
+        })
+        .max_by_key(|(_, rounds)| *rounds)
+}
+
+fn cycle_notice(names: &[&str], rounds: u32, limit: u32) -> ContentBlock {
+    let names = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ContentBlock::Text(
+        TextContent::new(format!(
+            "{NOTICE_PREFIX} you have gone through the same calls ({names}) {rounds} times in \
+             a row, with the same arguments and the same results each time. Going round \
+             again will not change anything: change your approach (check the current state \
+             again, or try something different). The turn stops after {} rounds.",
+            limit * 2
+        ))
+        .with_annotations(Annotations::default().with_audience(vec![Role::Assistant])),
+    )
+}
+
 fn notice(name: &str, count: u32, limit: u32) -> ContentBlock {
     ContentBlock::Text(
         TextContent::new(format!(
@@ -172,10 +215,20 @@ pub fn annotate<'a>(
         };
         calls.push(call_of(request, &tool_response.tool_result));
         let count = streak(&calls);
-        if count < limit {
-            continue;
-        }
-        let warning = notice(&request.name, count, limit);
+        let warning = if count >= limit {
+            notice(&request.name, count, limit)
+        } else {
+            match cycle(&calls) {
+                Some((period, rounds)) if rounds >= limit => {
+                    let names: Vec<&str> = calls[calls.len() - period..]
+                        .iter()
+                        .map(|call| call.name.as_str())
+                        .collect();
+                    cycle_notice(&names, rounds, limit)
+                }
+                _ => continue,
+            }
+        };
         tool_response.tool_result = match std::mem::replace(
             &mut tool_response.tool_result,
             Ok(CallToolResult::success(Vec::new())),
@@ -193,11 +246,15 @@ pub fn annotate<'a>(
 }
 
 /// Whether the turn must stop: the conversation ends on a response that
-/// repeats the same call and result twice `limit` times.
+/// repeats the same call and result, or the same short cycle of calls and
+/// results, twice `limit` times.
 pub fn exceeded(messages: &[Message], limit: u32) -> bool {
-    limit > 0
-        && messages.last().is_some_and(Message::is_tool_response)
-        && streak(&calls(&run_messages(messages.iter())).0) >= limit.saturating_mul(2)
+    if limit == 0 || !messages.last().is_some_and(Message::is_tool_response) {
+        return false;
+    }
+    let calls = calls(&run_messages(messages.iter())).0;
+    let stop = limit.saturating_mul(2);
+    streak(&calls) >= stop || cycle(&calls).is_some_and(|(_, rounds)| rounds >= stop)
 }
 
 #[cfg(test)]
@@ -359,6 +416,133 @@ mod tests {
         let mut answer = response("again", result);
         annotate(history.iter(), &mut answer, 3);
         assert_eq!(texts(&answer).len(), 1);
+    }
+
+    fn read_call(command: &str, output: &str) -> (&'static str, Value, CallToolResult) {
+        (
+            "developer__shell",
+            serde_json::json!({ "command": command }),
+            CallToolResult::success(vec![ContentBlock::text(output.to_string())]),
+        )
+    }
+
+    fn alternating(period: usize, rounds: usize) -> Vec<(&'static str, Value, CallToolResult)> {
+        let cycle: Vec<_> = (0..period)
+            .map(|index| read_call(&format!("cat file{index}.py"), &format!("content {index}")))
+            .collect();
+        cycle
+            .iter()
+            .cloned()
+            .cycle()
+            .take(period * rounds)
+            .collect()
+    }
+
+    /// The verdict after each round of a cycle: whether its last call was
+    /// warned and whether the turn would stop.
+    fn per_round(verdicts: &[(bool, bool)], period: usize) -> Vec<(bool, bool)> {
+        verdicts
+            .chunks(period)
+            .map(|round| round[period - 1])
+            .collect()
+    }
+
+    #[test]
+    fn two_calls_alternating_with_the_same_results_are_warned_then_stopped() {
+        let verdicts = run(&alternating(2, 6), 3);
+        assert_eq!(
+            per_round(&verdicts, 2),
+            vec![
+                (false, false),
+                (false, false),
+                (true, false),
+                (true, false),
+                (true, false),
+                (true, true),
+            ]
+        );
+        assert!(
+            verdicts[..5]
+                .iter()
+                .all(|verdict| *verdict == (false, false)),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn three_calls_going_round_are_caught_too() {
+        let verdicts = run(&alternating(3, 6), 3);
+        assert_eq!(per_round(&verdicts, 3)[2], (true, false));
+        assert_eq!(verdicts.last(), Some(&(true, true)));
+        assert!(
+            !verdicts[..8].iter().any(|(warned, _)| *warned),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn the_cycle_warning_names_the_calls() {
+        let mut history = vec![Message::user().with_text("go")];
+        let mut last = Message::user();
+        for (index, (name, arguments, result)) in alternating(2, 3).into_iter().enumerate() {
+            let id = format!("call-{index}");
+            history.push(request(&id, name, arguments));
+            last = response(&id, result);
+            annotate(history.iter(), &mut last, 3);
+            history.push(last.clone());
+        }
+        let warning = texts(&last).pop().unwrap();
+        assert!(warning.starts_with(NOTICE_PREFIX), "{warning}");
+        assert!(warning.contains("3 times"), "{warning}");
+        assert!(warning.contains("`developer__shell`"), "{warning}");
+    }
+
+    /// Watching a log grow while checking on the process is progress: the
+    /// log read gives a new result every round.
+    #[test]
+    fn reading_a_growing_log_between_checks_is_not_a_cycle() {
+        let calls: Vec<_> = (0..12)
+            .flat_map(|round| {
+                [
+                    read_call("tail -n 5 build.log", &format!("compiled {round} crates")),
+                    read_call("ls target", "debug"),
+                ]
+            })
+            .collect();
+        assert!(run(&calls, 3)
+            .iter()
+            .all(|verdict| *verdict == (false, false)));
+    }
+
+    #[test]
+    fn a_result_that_changes_restarts_the_cycle_count() {
+        let mut calls = alternating(2, 4);
+        calls.push(read_call("cat file0.py", "content 0, edited"));
+        calls.extend(alternating(2, 2));
+        let verdicts = run(&calls, 3);
+        assert!(
+            verdicts[8..].iter().all(|(warned, _)| !warned),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn a_different_successful_call_between_rounds_breaks_the_cycle() {
+        let fix = |n: usize| {
+            (
+                "developer__edit",
+                serde_json::json!({ "path": "stats.py", "before": n, "after": n + 1 }),
+                CallToolResult::success(vec![ContentBlock::text("Edited stats.py")]),
+            )
+        };
+        let mut calls = Vec::new();
+        for round in 0..6 {
+            calls.extend(alternating(2, 2));
+            calls.push(fix(round));
+        }
+        assert!(run(&calls, 3)
+            .iter()
+            .all(|verdict| *verdict == (false, false)));
     }
 
     #[test]

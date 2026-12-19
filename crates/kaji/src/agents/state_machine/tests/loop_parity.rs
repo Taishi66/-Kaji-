@@ -40,6 +40,7 @@ enum Answer {
     FinalOutput,
     Text(&'static str),
     Add(i64),
+    Multiply(i64),
     Unknown,
     CreditsExhausted,
 }
@@ -130,6 +131,17 @@ impl Provider for ScriptedProvider {
                     Message::assistant().with_tool_request(
                         format!("add-{call}"),
                         Ok(CallToolRequestParams::new(ADD).with_arguments(arguments)),
+                    ),
+                    usage(),
+                ))
+            }
+            Answer::Multiply(factor) => {
+                let arguments = value(factor).as_object().cloned().unwrap_or_default();
+                Ok(stream_from_single_message(
+                    Message::assistant().with_tool_request(
+                        format!("multiply-{call}"),
+                        Ok(CallToolRequestParams::new("calculator__multiply")
+                            .with_arguments(arguments)),
                     ),
                     usage(),
                 ))
@@ -772,6 +784,42 @@ async fn identical_calls_to_a_missing_tool_are_warned_then_stopped_in_both_engin
             turn.emitted.last().map(Message::as_concat_text).as_deref(),
             Some(crate::agents::repetition::REPEATED_TOOL_CALLS_MESSAGE),
             "{engine}"
+        );
+    }
+    Ok(())
+}
+
+/// A model alternating two calls that keep giving the same results is as
+/// stuck as one repeating a single call: warned from the third round and
+/// stopped at the sixth, in both engines.
+#[tokio::test]
+async fn alternating_identical_calls_are_warned_then_stopped_in_both_engines() -> Result<()> {
+    for state_machine in [None, Some("1")] {
+        let _guard = env_lock::lock_env([
+            ("KAJI_STATE_MACHINE", state_machine),
+            (crate::agents::repetition::MAX_TOOL_REPETITIONS_KEY, None),
+        ]);
+        let engine = format!("engine={state_machine:?}");
+        let provider = ScriptedProvider::new(
+            [Answer::Add(0), Answer::Multiply(1)]
+                .into_iter()
+                .cycle()
+                .take(40),
+            Answer::Text("done"),
+        );
+        let (agent, session_id, _root) = agent_with_provider(provider.clone()).await?;
+        let calculator = add_calculator(&agent).await;
+
+        let turn = run_turn(&agent, &session_id, 40).await?;
+
+        assert_eq!(provider.calls(), 12, "{engine}");
+        assert_eq!(calculator.total(), 0, "{engine}");
+        assert_eq!(repetition_warnings(&turn), 7, "{engine}");
+        assert_eq!(
+            turn.emitted.last().map(Message::as_concat_text).as_deref(),
+            Some(crate::agents::repetition::REPEATED_TOOL_CALLS_MESSAGE),
+            "{engine}: {:?}",
+            turn.emitted
         );
     }
     Ok(())
